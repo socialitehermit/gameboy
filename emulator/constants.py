@@ -5,7 +5,8 @@ MAGIC_BYTES = b"GBDMG001"
 MAGIC_U64 = int.from_bytes(MAGIC_BYTES, "little")
 
 # Account minimum/maximum sizes
-ROM_SIZE = 32768      # 32 KB minimum .gb ROM (MBC0 or MBC1)
+MIN_ROM_SIZE = 2048   # 2 KB minimum compact ROM (padded with 0x00 on read)
+ROM_SIZE = 32768      # 32 KB standard .gb ROM (MBC0 or MBC1)
 MAX_ROM_SIZE = 524288 # 512 KB maximum (32 banks of 16 KB)
 
 # StateAcct layout (all offsets fit in signed i16 <= 32767!)

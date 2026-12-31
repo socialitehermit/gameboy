@@ -128,3 +128,8 @@ node gen_tx_fixtures.mjs
 python3 test_and_demo.py --emit
 node run_live_agave.mjs
 ```
+
+## 3D Model Credits
+
+- **ModRetro Chromatic shell & buttons (`docs/assets/modretro.glb`):** Converted from ModRetro's open-source Chromatic CAD release.
+- **Game Boy cartridge (`docs/assets/cartridge.glb`):** [Gameboy Cartridge](https://sketchfab.com/3d-models/gameboy-cartridge-7c0160c8097a43e0a5e146bf4d7e01a1) by Karolina D, licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).

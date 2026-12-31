@@ -7,7 +7,7 @@ from pathlib import Path
 from PIL import Image
 
 from constants import (
-    MAGIC_BYTES, MAGIC_U64, ROM_SIZE, MAX_ROM_SIZE, STATE_SIZE,
+    MAGIC_BYTES, MAGIC_U64, MIN_ROM_SIZE, ROM_SIZE, MAX_ROM_SIZE, STATE_SIZE,
     OFF_MAGIC, OFF_C, OFF_B, OFF_BC, OFF_E, OFF_D, OFF_DE,
     OFF_L, OFF_H, OFF_HL, OFF_F, OFF_A, OFF_AF, OFF_SP, OFF_PC,
     OFF_IME, OFF_HALTED, OFF_EI_DELAY, OFF_JOYP_SEL,
@@ -40,7 +40,7 @@ class RefGameBoy:
 
     def __init__(self, rom: bytes | bytearray, state: bytearray | None = None):
         self.rom = bytearray(rom)
-        assert len(self.rom) >= ROM_SIZE
+        assert len(self.rom) >= MIN_ROM_SIZE
         self.state = bytearray(STATE_SIZE) if state is None else state
         assert len(self.state) >= STATE_SIZE
 
@@ -70,7 +70,8 @@ class RefGameBoy:
 
     def init(self) -> int:
         n_rom = len(self.rom)
-        if (n_rom < ROM_SIZE or n_rom > MAX_ROM_SIZE or (n_rom & 0x3FFF) != 0
+        if (n_rom < MIN_ROM_SIZE or n_rom > MAX_ROM_SIZE
+                or (n_rom >= ROM_SIZE and (n_rom & 0x3FFF) != 0)
                 or len(self.state) < STATE_SIZE):
             return ERR_BAD_ACCT
         if bytes(self.rom[0x0104:0x0134]) != NINTENDO_LOGO:
@@ -101,10 +102,13 @@ class RefGameBoy:
         addr &= 0xFFFF
         if addr < 0x8000:
             if addr < 0x4000:
-                return self.rom[addr]
-            num_banks = len(self.rom) >> 14
+                return self.rom[addr] if addr < len(self.rom) else 0
+            if len(self.rom) <= 0x4000:
+                return 0
+            num_banks = max(1, len(self.rom) >> 14)
             bank = self.state[OFF_ROM_BANK] % num_banks
-            return self.rom[(bank << 14) + (addr - 0x4000)]
+            off = (bank << 14) + (addr - 0x4000)
+            return self.rom[off] if off < len(self.rom) else 0
         if addr < 0xA000:
             return self.state[OFF_VRAM + (addr - 0x8000)]
         if addr < 0xC000:

@@ -23,6 +23,8 @@ def addrCheckExactEnd   : Nat := 0x01E0
 def addrCompactU16      : Nat := 0x0200
 def addrApprovalGate    : Nat := 0x0260
 def addrMain            : Nat := 0x02A0
+def addrMultiLens       : Nat := 0x3FB0  -- 4 x u16 LE slot lengths (slots 0..3 at 0x4000+k*0x400)
+def addrMultiMagic      : Nat := 0x3FB8  -- "M4" (0x4D, 0x34) enables 4-in-1 multi-tx ROM mode
 def addrWalletSeed      : Nat := 0x3FBC
 def addrWalletPubkey    : Nat := 0x3FDC
 def addrTxLen           : Nat := 0x3FFE
@@ -195,6 +197,8 @@ def wramActiveDataOff  : Nat := 0xC078  -- 2 bytes u16 LE
 def wramActiveDataLen  : Nat := 0xC07A  -- 2 bytes u16 LE
 def wramActiveProgId8  : Nat := 0xC07C  -- 8 bytes (0xC07C..0xC083)
 def wramPrevPad        : Nat := 0xC084  -- 1 byte (rising-edge joypad debounce)
+def wramTxBase         : Nat := 0xC086  -- 2 bytes u16 LE (active tx start in ROM: 0x4000+slot*0x400)
+def wramTxLen          : Nat := 0xC088  -- 2 bytes u16 LE (active tx length)
 
 /-- 16 x 64-byte instruction summary slots at `0xC140..0xC53F`. -/
 def ixSlotBase : Nat := 0xC140
@@ -366,18 +370,46 @@ private def emitMainHeader (b0 : Builder) : Builder :=
     |>.lbl "boot_dmg"
     |>.emit [0x3E, 0xE4, 0xE0, 0x47]          -- DMG BGP = 0xE4
     |>.emit [0xAF, 0xE0, 0x42, 0xE0, 0x43]    -- SCY = 0, SCX = 0
-    -- Clear WRAM 0xC000..0xC084 (133 bytes)
+    -- Clear WRAM 0xC000..0xC089 (138 bytes)
     |>.emit (0x21 :: u16le wramStatus)
-    |>.emit [0x06, 133, 0xAF]
+    |>.emit [0x06, 138, 0xAF]
     |>.lbl "clr_wram"
     |>.emit [0x22, 0x05]
     |>.jrNZ "clr_wram"
     |>.emit [0x3E, 0xFF]
     |>.emit (0xEA :: u16le wramVer)
     |>.emit (0xEA :: u16le wramProgKind)
-    -- Load DE = txLen at 0x3FFE; require 4 <= txLen <= 0x1000 (4,096 B)
+    -- Default single-tx slot: txBase = 0x4000, txLen = *(u16*)0x3FFE
+    |>.emit (0x21 :: u16le addrTxPayload)
+    |> stHL wramTxBase
     |>.emit (0x21 :: u16le addrTxLen)
-    |>.emit [0x2A, 0x5F, 0x7E, 0x57]          -- E = lo, D = hi
+    |>.emit [0x2A, 0x5F, 0x7E, 0x57]          -- DE = txLen
+    -- Optional 4-in-1 multi-tx ROM mode ("M4" at 0x3FB8): D-pad selects slot 0..3 at 0x4000 + slot*0x400
+    |>.emit (0xFA :: u16le addrMultiMagic)
+    |>.emit [0xFE, 0x4D] |>.jrNZ "slot_done"
+    |>.emit (0xFA :: u16le (addrMultiMagic + 1))
+    |>.emit [0xFE, 0x34] |>.jrNZ "slot_done"
+    -- Read D-pad (active-high low nibble: b0=R->slot1, b1=L->slot2, b2=U->slot3, else slot0)
+    |>.emit [0x3E, 0x20, 0xE0, 0x00, 0xF0, 0x00, 0xF0, 0x00, 0x2F, 0xE6, 0x0F]
+    |>.emit [0x06, 0]                         -- B = slot (0..3)
+    |>.emit [0xCB, 0x47] |>.jrZ "ms_chk2" |>.emit [0x06, 1] |>.jr "ms_apply"
+    |>.lbl "ms_chk2"
+    |>.emit [0xCB, 0x4F] |>.jrZ "ms_chk3" |>.emit [0x06, 2] |>.jr "ms_apply"
+    |>.lbl "ms_chk3"
+    |>.emit [0xCB, 0x57] |>.jrZ "ms_apply" |>.emit [0x06, 3]
+    |>.lbl "ms_apply"
+    -- txBase = 0x4000 + (B << 10) -> H = 0x40 + B*4, L = 0
+    |>.emit [0x78, 0x87, 0x87, 0xC6, 0x40, 0x67, 0x2E, 0x00]
+    |> stHL wramTxBase
+    -- DE = *(u16*)(addrMultiLens + B*2)
+    |>.emit [0x78, 0x87]                      -- A = B*2
+    |>.emit (0x21 :: u16le addrMultiLens)
+    |>.emit [0x85, 0x6F, 0x30, 0x01, 0x24]    -- HL += A
+    |>.emit [0x2A, 0x5F, 0x7E, 0x57]          -- DE = slot len
+    |>.lbl "slot_done"
+    -- Save DE into wramTxLen; require 4 <= txLen <= 0x1000 (4,096 B)
+    |>.emit [0x7B] |>.emit (0xEA :: u16le wramTxLen)
+    |>.emit [0x7A] |>.emit (0xEA :: u16le (wramTxLen + 1))
     |>.emit [0x7A, 0xB7]                      -- hi == 0?
     |>.jrNZ "len_hi_nz"
     |>.emit [0x7B, 0xFE, 4]                   -- lo < 4?
@@ -390,12 +422,13 @@ private def emitMainHeader (b0 : Builder) : Builder :=
     |>.emit [0x7B, 0xB7]
     |>.jpNZ "mark_invalid"
     |>.lbl "len_ok"
-    -- wramMsgEnd = 0x4000 + txLen
-    |>.emit (0x21 :: u16le addrTxPayload)
-    |>.emit [0x19]                            -- HL = 0x4000 + DE
+    -- wramMsgEnd = wramTxBase + DE
+    |> ldHL wramTxBase
+    |>.emit [0x19]                            -- HL = txBase + DE
     |> stHL wramMsgEnd
     -- Classify version via verified routine @ 0x0160
-    |>.emit (0xFA :: u16le addrTxPayload)
+    |> ldHL wramTxBase
+    |>.emit [0x7E]                            -- A = *(wramTxBase)
     |>.callAddr addrVersionDispatch
     |>.jpC "mark_invalid"
     |>.emit (0xEA :: u16le wramVer)
@@ -405,7 +438,7 @@ private def emitMainHeader (b0 : Builder) : Builder :=
 /-- Parse Legacy (ver=0) and V0 (ver=1) headers, static keys, blockhash, and numIx. -/
 private def emitParseLegacyV0 (b0 : Builder) : Builder :=
   b0
-    |>.emit (0x21 :: u16le addrTxPayload)
+    |> ldHL wramTxBase
     |>.emit (0xFA :: u16le wramVer)
     |>.emit [0xFE, 1]
     |>.jrNZ "leg_hdr"
@@ -493,14 +526,15 @@ private def emitParseLegacyV0 (b0 : Builder) : Builder :=
     -- Parse V1 (0x81) and V2 PQ (0x82) header, configMask, blockhash, keys, cfgVals, ixHeaders
     |>.lbl "parse_v1v2"
     -- Require txLen >= 42
-    |>.emit (0xFA :: u16le (addrTxLen + 1))
+    |>.emit (0xFA :: u16le (wramTxLen + 1))
     |>.emit [0xB7]
     |>.jrNZ "v12_len_ok"
-    |>.emit (0xFA :: u16le addrTxLen)
+    |>.emit (0xFA :: u16le wramTxLen)
     |>.emit [0xFE, 42]
     |>.jpC "mark_invalid"
     |>.lbl "v12_len_ok"
-    |>.emit (0x21 :: u16le (addrTxPayload + 1))
+    |> ldHL wramTxBase
+    |>.emit [0x23]                            -- HL = txBase + 1
     |>.emit [0x2A]                            -- numReqSigs
     |>.emit (0xEA :: u16le wramNumSigs)
     |>.emit [0xB7]
@@ -513,29 +547,32 @@ private def emitParseLegacyV0 (b0 : Builder) : Builder :=
     |>.jpC "mark_invalid"
     |>.emit [0x2A]                            -- numRoUnsigned
     |>.emit (0xEA :: u16le wramNumRoUnsigned)
-    -- Validate 4-byte configMask at addrTxPayload + 4 via verified routine @ 0x0180
+    -- Validate 4-byte configMask at txBase + 4 via verified routine @ 0x0180
     |>.emit [0x7E]                            -- m0 = (HL)
     |>.emit (0xEA :: u16le wramCfgMask)
     |>.callAddr addrConfigMaskCheck
     |>.jpC "mark_invalid"
     |>.emit (0xEA :: u16le wramCfgLen)
-    -- HL now at addrTxPayload + 8 (blockhash); copy 8 bytes to wramBh
+    -- HL now at txBase + 8 (blockhash); copy 8 bytes to wramBh (advances HL to txBase + 16)
     |>.emit (0x11 :: u16le wramBh)
     |>.emit [0x06, 8]
     |>.callLbl "copy_hl_de_b"
-    -- Read numIx at +40, numKeys at +41
-    |>.emit (0xFA :: u16le (addrTxPayload + 40))
+    -- Advance HL + 24 -> txBase + 40 (numIx), +41 (numKeys), +42 (keysPtr)
+    |>.emit [0x11, 24, 0, 0x19]
+    |>.emit [0x2A]                            -- numIx at +40
     |>.emit [0xB7]
     |>.jpZ "mark_invalid"
     |>.emit [0xFE, 17]
     |>.jpNC "mark_invalid"
     |>.emit (0xEA :: u16le wramNumIx)
-    |>.emit (0xFA :: u16le (addrTxPayload + 41))
+    |>.emit [0x2A]                            -- numKeys at +41
     |>.emit [0xB7]
     |>.jpZ "mark_invalid"
     |>.emit (0xEA :: u16le wramNumStatic)
     |>.emit (0xEA :: u16le wramNumKeys)
     |>.emit (0xEA :: u16le wramTotalKeys)
+    -- HL is now keysPtr = txBase + 42! Save it before checking counts
+    |> stHL wramKeysPtr
     -- Check numReqSigs + numRoUnsigned <= numStatic
     |>.emit (0xFA :: u16le wramNumSigs)
     |>.emit [0x47]
@@ -546,10 +583,8 @@ private def emitParseLegacyV0 (b0 : Builder) : Builder :=
     |>.emit (0xFA :: u16le wramNumStatic)
     |>.emit [0xB8]
     |>.jpC "mark_invalid"
-    -- keysPtr = addrTxPayload + 42
-    |>.emit (0x21 :: u16le (addrTxPayload + 42))
-    |> stHL wramKeysPtr
     -- Advance by numStatic * 32
+    |> ldHL wramKeysPtr
     |>.emit [0xE5]
     |>.emit (0xFA :: u16le wramNumStatic)
     |>.emit [0x6F, 0x26, 0x00]
@@ -1318,10 +1353,9 @@ private def emitDrawAndLoop (b0 : Builder) : Builder :=
     |>.emit [0xAF, 0xE0, 0x40]
     |>.callLbl "draw_status_row"              -- displays SIGNING ED25519...
     |>.emit [0x3E, 0x91, 0xE0, 0x40]
-    -- Call clean-room 8-bit LR35902 RFC 8032 Ed25519 signer (HL=0x4000, BC=txLen -> sig @ 0xC100)
-    |>.emit (0x21 :: u16le addrTxPayload)
-    |>.emit (0xFA :: u16le addrTxLen) |>.emit [0x4F]
-    |>.emit (0xFA :: u16le (addrTxLen + 1)) |>.emit [0x47]
+    -- Call clean-room 8-bit LR35902 RFC 8032 Ed25519 signer (HL=wramTxBase, BC=wramTxLen -> sig @ 0xC100)
+    |> ldHL wramTxBase
+    |> ldBC wramTxLen
     |>.callLbl "ed25519_sign"
     -- Mark approved & signed (0xA1), display signature hex on screen
     |>.emit [0x3E, 0xA1]

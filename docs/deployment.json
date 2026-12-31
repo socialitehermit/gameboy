@@ -2,66 +2,59 @@
   "cluster": "devnet",
   "rpcUrl": "https://api.devnet.solana.com",
   "explorerCluster": "?cluster=devnet",
-  "deployedAt": "2026-12-31T17:08:52.907Z",
-  "programId": "ySxmtB3MF4hf6fsoPqd1A8K5JP1naVPKDQ4koENiVJ8",
-  "elfBytes": 20752,
-  "templateStateAcct": "AqZXJpZzZRYP7T4Gf4a1eVNukJC6n8vgEz4BT31offc2",
+  "deployedAt": "2026-12-31T18:52:24.593Z",
+  "programId": "7EJJdtnQdTLM4fGrTi2ufWDe6Vi9SqBVP5AC55heACLU",
+  "elfBytes": 21400,
+  "templateStateAcct": "3hDrJqH4c77LknJXk6CJ6AthYyybaiAJs9krtwbzwTjq",
   "roms": {
     "v2_pq": {
-      "pubkey": "wQQXApha7Lp4NUFGmznR48SnmTCt4y2c91oTfY4BSCG",
-      "file": "signer_v2_pq.gb",
+      "pubkey": "9Hou17rXBkqmuMf4PWupa2H8j422FZuvZtHBb4u2RPDa",
+      "file": "signer_multi4.gb",
+      "downloadFile": "signer_v2_pq.gb",
+      "slot": 0,
+      "bootJoy": 0,
       "size": 32768,
-      "sha256": "61557d739228062bc9f294f11564e7a72f63374f688b5231bdedfdc416478d09",
-      "bootCu": 616192
+      "sha256": "23f600cad84c605f93ed7b0eff7d227daa21f8eadc073c4a667cd8aece77da94",
+      "bootCu": 630764
     },
     "legacy_multi_danger": {
-      "pubkey": "5fGUKyha3pDXWQdGfPG1iUuQmq6rWLZtouinoJXmdgxV",
-      "file": "signer_legacy_multi_danger.gb",
+      "pubkey": "9Hou17rXBkqmuMf4PWupa2H8j422FZuvZtHBb4u2RPDa",
+      "file": "signer_multi4.gb",
+      "downloadFile": "signer_legacy_multi_danger.gb",
+      "slot": 1,
+      "bootJoy": 1,
       "size": 32768,
-      "sha256": "9f9e481747ef450caf81c106af790c1e071e8e5691e95f8c553a45107c8868d0",
-      "bootCu": 624825
+      "sha256": "23f600cad84c605f93ed7b0eff7d227daa21f8eadc073c4a667cd8aece77da94",
+      "bootCu": 639624
     },
     "v0_alt": {
-      "pubkey": "CGgNtURmSUTz45acFDHdCeYWiFRq7hz8is72xkx9DwGP",
-      "file": "signer_v0_alt.gb",
+      "pubkey": "9Hou17rXBkqmuMf4PWupa2H8j422FZuvZtHBb4u2RPDa",
+      "file": "signer_multi4.gb",
+      "downloadFile": "signer_v0_alt.gb",
+      "slot": 2,
+      "bootJoy": 2,
       "size": 32768,
-      "sha256": "9086cc819047c29510f472b52b3947ec2349a1d4f1cc441561f425043a616cef",
-      "bootCu": 603868
+      "sha256": "23f600cad84c605f93ed7b0eff7d227daa21f8eadc073c4a667cd8aece77da94",
+      "bootCu": 618262
     },
     "v1": {
-      "pubkey": "jGu9VwzVe49LPtvRrXEgM5msCp6eGoyFbShntugjLZS",
-      "file": "signer_v1.gb",
+      "pubkey": "9Hou17rXBkqmuMf4PWupa2H8j422FZuvZtHBb4u2RPDa",
+      "file": "signer_multi4.gb",
+      "downloadFile": "signer_v1.gb",
+      "slot": 3,
+      "bootJoy": 4,
       "size": 32768,
-      "sha256": "a68c3432dcac327c73f56e54d63bc81d1d04cb7e45444d328338d4088fb57aeb",
-      "bootCu": 620957
-    },
-    "attack_notsigner": {
-      "pubkey": "HjBZaZvjTVBsHFxvAH2Acief3s7jHSgTzJNoyDb5VoJu",
-      "file": "signer_attack_notsigner.gb",
-      "size": 32768,
-      "sha256": "52051d17519308e35f5ffdc16d781678c4d6e4119ec81de0937b8647ba022bad",
-      "bootCu": 533808
-    },
-    "attack_trailing": {
-      "pubkey": "9dn8he9QyZQZmfSigG4tNzpkNXHdhmGcfcaJUkNt6CHG",
-      "file": "signer_attack_trailing.gb",
-      "size": 32768,
-      "sha256": "f8fe49d91eb08e8f04829032eede06a5420359486907418e69232b18661e2d8d",
-      "bootCu": 532710
-    },
-    "attack_badmask": {
-      "pubkey": "BSk9ac1fGXw1mBJuzqQzokwdqa2GDaiBqK8eRgaq5LBH",
-      "file": "signer_attack_badmask.gb",
-      "size": 32768,
-      "sha256": "6ab71f89669f7893f41af0ced70b435d1f00f25a6e539bc6c60f129c74a7cfab",
-      "bootCu": 488869
+      "sha256": "23f600cad84c605f93ed7b0eff7d227daa21f8eadc073c4a667cd8aece77da94",
+      "bootCu": 635654
     },
     "invaders": {
-      "pubkey": "AGqMKhdify8mgSPTA5WL6QxqgfaTKpDqCEQq9HLtmSXv",
-      "file": "gb_invaders.gb",
-      "size": 32768,
-      "sha256": "bf3c06eada64941cccffebef71ceb54ba944a967fcaf46e658142832c37236ac",
-      "bootCu": 703254
+      "pubkey": "5utGqjZqpe2NfyzFtZ9DrbsP4p9NfoshHXFE23oseQyN",
+      "file": "gb_invaders_2kb.gb",
+      "downloadFile": "gb_invaders.gb",
+      "bootJoy": 0,
+      "size": 2048,
+      "sha256": "fef5e81e27f5d55f1a45f894bdb2d104526b6890b94541eda0c675f459d01373",
+      "bootCu": 719773
     }
   }
 }

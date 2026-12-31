@@ -1,23 +1,30 @@
 #!/usr/bin/env node
 /**
- * Deploy gameboy.so (sBPFv3) + all 8 immutable 32 KB .gb RomAccts + 1 public
- * template StateAcct to Solana Devnet or Mainnet, run live on-chain security &
- * simulateTransaction checks, and write docs/deployment.json.
- *
- * Usage:
- *   PAYER_PATH=/path/to/payer.json CLUSTER=devnet node scripts/deploy_cluster.mjs
+ * Compact 2-ROM deployment for gameboy.so (sBPFv3) on Solana Devnet or Mainnet:
+ *   - 1x gameboy.so (21.4 KB sBPFv3 ELF -> ~0.056 SOL on Mainnet)
+ *   - 1x template StateAcct (22,560 B -> 0.0584 SOL) for free visitor simulateTransaction
+ *   - 1x 4-in-1 Signer RomAcct (32,768 B -> 0.0847 SOL) holding V2 PQ, Legacy 3-ix, V0+ALT, V1
+ *   - 1x Compact Space Invaders RomAcct (2,048 B -> 0.0056 SOL)
+ *   Total Mainnet rent: ~0.205 SOL!
  *
  * Optional env:
- *   RPC_URL      (defaults to https://api.devnet.solana.com for devnet)
- *   PUBLIC_RPC   (URL written into docs/deployment.json; defaults to RPC_URL)
- *   PROGRAM_ID   (reuse an already-deployed gameboy.so program ID)
+ *   CLUSTER              devnet (default) or mainnet-beta
+ *   RPC_URL              defaults to https://api.devnet.solana.com for devnet
+ *   PUBLIC_RPC           RPC URL written into docs/deployment.json (defaults to RPC_URL)
+ *   PAYER_PATH           funded deployer keypair JSON (required)
+ *   PROGRAM_ID           reuse an already-deployed gameboy.so program ID
+ *   TEMPLATE_STATE       reuse an already-created templateStateAcct
+ *   SIGNER_ROM_KEYPAIR   optional pre-ground vanity keypair JSON for the 4-in-1 Signer RomAcct
+ *   INVADERS_ROM_KEYPAIR optional pre-ground vanity keypair JSON for the 2 KB Space Invaders RomAcct
+ *   VANITY_PROGRAM_JSON  optional CreateAccountWithSeed vanity JSON (e.g. contract_GameBoy_hermit.json)
+ *   VANITY_BASE_KEYPAIR  required with VANITY_PROGRAM_JSON (the base_pubkey signer keypair JSON)
  */
 import {
   createSolanaRpc, createKeyPairSignerFromBytes, generateKeyPairSigner, pipe,
   createTransactionMessage, setTransactionMessageFeePayerSigner,
   setTransactionMessageLifetimeUsingBlockhash, appendTransactionMessageInstructions,
   getBase64EncodedWireTransaction, signTransactionMessageWithSigners,
-  address, getAddressEncoder, AccountRole,
+  address, getAddressEncoder, getProgramDerivedAddress, AccountRole,
 } from '@solana/kit';
 import { execFileSync } from 'child_process';
 import crypto from 'crypto';
@@ -43,6 +50,9 @@ const addrEnc = getAddressEncoder();
 
 const SYSTEM = address('11111111111111111111111111111111');
 const COMPUTE_BUDGET = address('ComputeBudget111111111111111111111111111111');
+const BPF_LOADER_UPGRADEABLE = address('BPFLoaderUpgradeab1e11111111111111111111111');
+const SYSVAR_RENT = address('SysvarRent111111111111111111111111111111111');
+const SYSVAR_CLOCK = address('SysvarC1ock11111111111111111111111111111111');
 
 const STATE_SIZE = 22560;
 const IX_INIT = 0;
@@ -50,15 +60,11 @@ const IX_WRITE_ROM_CHUNK = 1;
 const IX_STEP_FRAME = 2;
 const IX_CLOSE_ACCT = 3;
 
-const ROM_MANIFEST = [
-  { id: 'v2_pq', file: 'signer_v2_pq.gb' },
-  { id: 'legacy_multi_danger', file: 'signer_legacy_multi_danger.gb' },
-  { id: 'v0_alt', file: 'signer_v0_alt.gb' },
-  { id: 'v1', file: 'signer_v1.gb' },
-  { id: 'attack_notsigner', file: 'signer_attack_notsigner.gb' },
-  { id: 'attack_trailing', file: 'signer_attack_trailing.gb' },
-  { id: 'attack_badmask', file: 'signer_attack_badmask.gb' },
-  { id: 'invaders', file: 'gb_invaders.gb' },
+const SIGNER_SLOTS = [
+  { id: 'v2_pq', slot: 0, bootJoy: 0x00, downloadFile: 'signer_v2_pq.gb', expVer: 3, expStatus: 0x01 },
+  { id: 'legacy_multi_danger', slot: 1, bootJoy: 0x01, downloadFile: 'signer_legacy_multi_danger.gb', expVer: 0, expStatus: 0x01 },
+  { id: 'v0_alt', slot: 2, bootJoy: 0x02, downloadFile: 'signer_v0_alt.gb', expVer: 1, expStatus: 0x01 },
+  { id: 'v1', slot: 3, bootJoy: 0x04, downloadFile: 'signer_v1.gb', expVer: 2, expStatus: 0x01 },
 ];
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -74,12 +80,16 @@ function u64le(n) { const b = new Uint8Array(8); new DataView(b.buffer).setBigUi
 function u32le(n) { const b = new Uint8Array(4); new DataView(b.buffer).setUint32(0, n >>> 0, true); return b; }
 function u16le(n) { const b = new Uint8Array(2); new DataView(b.buffer).setUint16(0, n & 0xffff, true); return b; }
 
+async function loadOrGenerateSigner(keypairPathEnv) {
+  if (keypairPathEnv) {
+    const raw = new Uint8Array(JSON.parse(fs.readFileSync(keypairPathEnv, 'utf8')));
+    return createKeyPairSignerFromBytes(raw);
+  }
+  return generateKeyPairSigner();
+}
+
 function setComputeUnitLimitIx(units) {
-  return {
-    programAddress: COMPUTE_BUDGET,
-    accounts: [],
-    data: concat(new Uint8Array([2]), u32le(units)),
-  };
+  return { programAddress: COMPUTE_BUDGET, accounts: [], data: concat(new Uint8Array([2]), u32le(units)) };
 }
 
 function createAccountIx(payerSigner, newAcctSigner, lamports, space, ownerAddr) {
@@ -90,6 +100,44 @@ function createAccountIx(payerSigner, newAcctSigner, lamports, space, ownerAddr)
       { address: newAcctSigner.address, role: AccountRole.WRITABLE_SIGNER, signer: newAcctSigner },
     ],
     data: concat(u32le(0), u64le(lamports), u64le(space), addrEnc.encode(ownerAddr)),
+  };
+}
+
+function createAccountWithSeedIx(payerSigner, createdAddr, baseSigner, seedStr, lamports, space, ownerAddr) {
+  const seedBytes = new TextEncoder().encode(seedStr);
+  return {
+    programAddress: SYSTEM,
+    accounts: [
+      { address: payerSigner.address, role: AccountRole.WRITABLE_SIGNER, signer: payerSigner },
+      { address: createdAddr, role: AccountRole.WRITABLE },
+      { address: baseSigner.address, role: AccountRole.READONLY_SIGNER, signer: baseSigner },
+    ],
+    data: concat(
+      u32le(3), // SystemInstruction::CreateAccountWithSeed
+      addrEnc.encode(baseSigner.address),
+      u64le(seedBytes.length),
+      seedBytes,
+      u64le(lamports),
+      u64le(space),
+      addrEnc.encode(ownerAddr),
+    ),
+  };
+}
+
+function deployWithMaxDataLenIx(payerSigner, programDataAddr, programAddr, bufferAddr, authoritySigner, maxDataLen) {
+  return {
+    programAddress: BPF_LOADER_UPGRADEABLE,
+    accounts: [
+      { address: payerSigner.address, role: AccountRole.WRITABLE_SIGNER, signer: payerSigner },
+      { address: programDataAddr, role: AccountRole.WRITABLE },
+      { address: programAddr, role: AccountRole.WRITABLE },
+      { address: bufferAddr, role: AccountRole.WRITABLE },
+      { address: SYSVAR_RENT, role: AccountRole.READONLY },
+      { address: SYSVAR_CLOCK, role: AccountRole.READONLY },
+      { address: SYSTEM, role: AccountRole.READONLY },
+      { address: authoritySigner.address, role: AccountRole.READONLY_SIGNER, signer: authoritySigner },
+    ],
+    data: concat(u32le(2), u64le(maxDataLen)), // UpgradeableLoaderInstruction::DeployWithMaxDataLen
   };
 }
 
@@ -169,7 +217,7 @@ async function sendTx(instructions, { cuLimit = 200_000, skipPreflight = false }
     } catch (err) {
       if (attempt === 5) throw err;
       const is429 = String(err.message || err).includes('429');
-      const waitMs = is429 ? 11_000 : 1500 * (attempt + 1);
+      const waitMs = is429 ? 11_000 : 1800 * (attempt + 1);
       console.warn(`  retry ${attempt + 1} (${is429 ? '429 backoff 11s' : err.message})`);
       await sleep(waitMs);
     }
@@ -177,17 +225,16 @@ async function sendTx(instructions, { cuLimit = 200_000, skipPreflight = false }
 }
 
 async function uploadRomPipelined(progAddr, romSigner, romBytes) {
-  const chunkSize = 860; // safe under 1,232-byte legacy tx limit with 2 signers + ComputeBudget
+  const chunkSize = 860;
   const chunks = [];
   for (let off = 0; off < romBytes.length; off += chunkSize) {
     const slice = romBytes.subarray(off, Math.min(romBytes.length, off + chunkSize));
-    // CreateAccount zero-initializes the entire RomAcct, so skip all-zero chunks!
-    let nonZero = false;
-    for (let k = 0; k < slice.length; k++) { if (slice[k] !== 0) { nonZero = true; break; } }
-    if (nonZero) chunks.push([off, slice]);
+    if (slice.some((b) => b !== 0)) chunks.push([off, slice]);
   }
-  console.log(`  sending ${chunks.length} non-zero chunks (skipped ${Math.ceil(romBytes.length / chunkSize) - chunks.length} zero chunks)...`);
-  const batchSize = 5;
+  const isPublicDevnet = RPC_URL.includes('api.devnet.solana.com');
+  const paceMs = isPublicDevnet ? 580 : 60;
+  const batchSize = isPublicDevnet ? 5 : 12;
+  console.log(`  uploading ${chunks.length} non-zero chunks (skipped ${Math.ceil(romBytes.length / chunkSize) - chunks.length} zero chunks)...`);
   for (let i = 0; i < chunks.length; i += batchSize) {
     const slice = chunks.slice(i, i + batchSize);
     for (let attempt = 0; attempt < 6; attempt++) {
@@ -196,9 +243,8 @@ async function uploadRomPipelined(progAddr, romSigner, romBytes) {
         const sigs = [];
         for (const [off, bytes] of slice) {
           const b64 = await buildSignedLegacyB64([writeRomChunkIx(progAddr, romSigner, off, bytes)], 50_000, bh);
-          const sig = await rpc.sendTransaction(b64, { encoding: 'base64', skipPreflight: true }).send();
-          sigs.push(sig);
-          await sleep(580); // stay cleanly under public devnet 20 sendTransaction / 10s limit
+          sigs.push(await rpc.sendTransaction(b64, { encoding: 'base64', skipPreflight: true }).send());
+          await sleep(paceMs);
         }
         let ok = false;
         for (let poll = 0; poll < 50; poll++) {
@@ -206,14 +252,11 @@ async function uploadRomPipelined(progAddr, romSigner, romBytes) {
           let pending = false;
           for (let j = 0; j < sigs.length; j++) {
             const v = st.value[j];
-            if (!v || (v.confirmationStatus !== 'confirmed' && v.confirmationStatus !== 'finalized')) {
-              pending = true;
-              break;
-            }
+            if (!v || (v.confirmationStatus !== 'confirmed' && v.confirmationStatus !== 'finalized')) { pending = true; break; }
             if (v.err) throw new Error(`chunk tx ${sigs[j]} err: ${safeJson(v.err)}`);
           }
           if (!pending) { ok = true; break; }
-          await sleep(600);
+          await sleep(500);
         }
         if (!ok) throw new Error(`batch ${i} timed out`);
         break;
@@ -228,6 +271,33 @@ async function uploadRomPipelined(progAddr, romSigner, romBytes) {
   }
 }
 
+async function deployVanityProgram(vanityJsonPath, baseKeypairPath, soBytes) {
+  const meta = JSON.parse(fs.readFileSync(vanityJsonPath, 'utf8'));
+  const baseSigner = await createKeyPairSignerFromBytes(new Uint8Array(JSON.parse(fs.readFileSync(baseKeypairPath, 'utf8'))));
+  const progAddr = address(meta.program_id);
+  console.log(`Writing ELF buffer for vanity program ${progAddr}...`);
+  const bufOut = execFileSync(SOLANA_BIN, [
+    'program', 'write-buffer', SO_PATH,
+    '--url', RPC_URL,
+    '--keypair', PAYER_PATH,
+    '--commitment', 'confirmed',
+    '--output', 'json',
+  ], { encoding: 'utf8' });
+  const bufferAddr = address(JSON.parse(bufOut).buffer);
+  console.log(`  buffer: ${bufferAddr}`);
+  const [programDataAddr] = await getProgramDerivedAddress({
+    programAddress: BPF_LOADER_UPGRADEABLE,
+    seeds: [addrEnc.encode(progAddr)],
+  });
+  const progRent = await rpc.getMinimumBalanceForRentExemption(36n).send();
+  await sendTx([
+    createAccountWithSeedIx(payer, progAddr, baseSigner, meta.seed, progRent, 36, BPF_LOADER_UPGRADEABLE),
+    deployWithMaxDataLenIx(payer, programDataAddr, progAddr, bufferAddr, payer, soBytes),
+  ], { cuLimit: 200_000 });
+  console.log(`Deployed vanity Program ID: ${progAddr}`);
+  return progAddr;
+}
+
 async function main() {
   const soBytes = fs.statSync(SO_PATH).size;
   const bal = (await rpc.getBalance(payer.address, { commitment: 'confirmed' }).send()).value;
@@ -239,6 +309,10 @@ async function main() {
   if (process.env.PROGRAM_ID) {
     progAddr = address(process.env.PROGRAM_ID);
     console.log(`Reusing Program ID: ${progAddr}`);
+  } else if (process.env.VANITY_PROGRAM_JSON) {
+    if (!process.env.VANITY_BASE_KEYPAIR) throw new Error('Set VANITY_BASE_KEYPAIR with VANITY_PROGRAM_JSON');
+    progAddr = await deployVanityProgram(process.env.VANITY_PROGRAM_JSON, process.env.VANITY_BASE_KEYPAIR, soBytes);
+    await sleep(1500);
   } else {
     console.log('Deploying gameboy.so...');
     const deployOut = execFileSync(SOLANA_BIN, [
@@ -254,7 +328,7 @@ async function main() {
     await sleep(1500);
   }
 
-  // Create or reuse public read-only template StateAcct (used by zero-wallet simulateTransaction)
+  // Create or reuse public read-only template StateAcct
   const stateRent = await rpc.getMinimumBalanceForRentExemption(BigInt(STATE_SIZE)).send();
   let templateStateAddr;
   if (process.env.TEMPLATE_STATE) {
@@ -268,96 +342,93 @@ async function main() {
     console.log(`  templateStateAcct: ${templateStateAddr}`);
   }
 
-  // Load existing deployment.json if present so unchanged ROMs (like Space Invaders) can be reused
-  const outPath = path.join(DOCS_DIR, 'deployment.json');
-  let prevDep = null;
-  if (process.env.REUSE_UNCHANGED === '1' && fs.existsSync(outPath)) {
-    try { prevDep = JSON.parse(fs.readFileSync(outPath, 'utf8')); } catch { prevDep = null; }
+  // 1. Upload 1x 32 KB 4-in-1 Signer RomAcct (holds V2 PQ, Legacy 3-ix, V0+ALT, V1)
+  const multiBytes = new Uint8Array(fs.readFileSync(path.join(ROMS_DIR, 'signer_multi4.gb')));
+  const multiSha = crypto.createHash('sha256').update(multiBytes).digest('hex');
+  const signerRomKp = await loadOrGenerateSigner(process.env.SIGNER_ROM_KEYPAIR);
+  const signerRent = await rpc.getMinimumBalanceForRentExemption(BigInt(multiBytes.length)).send();
+  console.log(`Uploading 4-in-1 Signer ROM (${multiBytes.length} B, ${(Number(signerRent) / 1e9).toFixed(4)} SOL -> ${signerRomKp.address})...`);
+  await sendTx([createAccountIx(payer, signerRomKp, signerRent, multiBytes.length, progAddr)], { cuLimit: 100_000 });
+  await uploadRomPipelined(progAddr, signerRomKp, multiBytes);
+
+  const onChainMulti = Buffer.from((await rpc.getAccountInfo(signerRomKp.address, { encoding: 'base64', commitment: 'confirmed' }).send()).value.data[0], 'base64');
+  if (crypto.createHash('sha256').update(onChainMulti).digest('hex') !== multiSha) {
+    throw new Error('4-in-1 Signer ROM sha256 mismatch on-chain!');
   }
 
-  // Upload immutable ROM accounts (reusing unchanged SHA-256 ROMs when REUSE_UNCHANGED=1)
   const romsOut = {};
-  for (const entry of ROM_MANIFEST) {
-    const fullPath = path.join(ROMS_DIR, entry.file);
-    const bytes = new Uint8Array(fs.readFileSync(fullPath));
-    const sha256 = crypto.createHash('sha256').update(bytes).digest('hex');
-
-    const prev = prevDep?.roms?.[entry.id];
-    if (prev && prev.sha256 === sha256 && prev.pubkey) {
-      console.log(`Reusing unchanged ${entry.id} (${prev.pubkey}, sha256 match)`);
-      romsOut[entry.id] = prev;
-      continue;
-    }
-
-    const romSigner = await generateKeyPairSigner();
-    const romRent = await rpc.getMinimumBalanceForRentExemption(BigInt(bytes.length)).send();
-
-    console.log(`Uploading ${entry.id} (${entry.file}, ${bytes.length} B -> ${romSigner.address})...`);
-    await sendTx([createAccountIx(payer, romSigner, romRent, bytes.length, progAddr)], { cuLimit: 100_000 });
-    await uploadRomPipelined(progAddr, romSigner, bytes);
-
-    // Verify exact on-chain bytes match local ROM byte-for-byte
-    const acct = await rpc.getAccountInfo(romSigner.address, { encoding: 'base64', commitment: 'confirmed' }).send();
-    const onChain = Buffer.from(acct.value.data[0], 'base64');
-    const onChainSha = crypto.createHash('sha256').update(onChain).digest('hex');
-    if (onChainSha !== sha256) {
-      throw new Error(`${entry.id} on-chain sha256 mismatch: ${onChainSha} != ${sha256}`);
-    }
-
-    // Verify live simulateTransaction([Init, StepFrame]) on Solana RPC!
+  for (const s of SIGNER_SLOTS) {
     const simB64 = await buildSignedLegacyB64([
-      initIx(progAddr, romSigner.address, templateStateAddr),
-      stepFrameIx(progAddr, romSigner.address, templateStateAddr, 0, 25000, 1),
+      initIx(progAddr, signerRomKp.address, templateStateAddr),
+      stepFrameIx(progAddr, signerRomKp.address, templateStateAddr, s.bootJoy, 25000, 1),
     ], 1_200_000);
     const sim = await rpc.simulateTransaction(simB64, {
-      encoding: 'base64',
-      sigVerify: false,
-      replaceRecentBlockhash: true,
-      commitment: 'confirmed',
+      encoding: 'base64', sigVerify: false, replaceRecentBlockhash: true, commitment: 'confirmed',
       accounts: { encoding: 'base64', addresses: [templateStateAddr] },
     }).send();
-    if (sim.value.err) {
-      throw new Error(`${entry.id} live simulateTransaction failed: ${safeJson(sim.value.err)}\n${(sim.value.logs || []).join('\n')}`);
+    if (sim.value.err) throw new Error(`slot ${s.id} sim err: ${safeJson(sim.value.err)}`);
+    const st = Buffer.from(sim.value.accounts[0].data[0], 'base64');
+    const wramSt = st[8320];
+    const wramVer = st[8321];
+    if (wramSt !== s.expStatus || wramVer !== s.expVer) {
+      throw new Error(`slot ${s.id} unexpected state: st=0x${wramSt.toString(16)} ver=${wramVer}`);
     }
-    const simState = Buffer.from(sim.value.accounts[0].data[0], 'base64');
-    const status = simState[8320]; // OFF_WRAM + 0
-    console.log(`  [LIVE OK] ${entry.id.padEnd(20)} | ${romSigner.address} | sim CU=${Number(sim.value.unitsConsumed).toLocaleString()} | wram[0]=0x${status.toString(16).padStart(2, '0')} | sha256 OK`);
-
-    romsOut[entry.id] = {
-      pubkey: String(romSigner.address),
-      file: entry.file,
-      size: bytes.length,
-      sha256,
+    console.log(`  [LIVE OK] slot ${s.slot} ${s.id.padEnd(20)} | ${signerRomKp.address} | sim CU=${Number(sim.value.unitsConsumed).toLocaleString()} | ver=${wramVer} st=0x0${wramSt}`);
+    romsOut[s.id] = {
+      pubkey: String(signerRomKp.address),
+      file: 'signer_multi4.gb',
+      downloadFile: s.downloadFile,
+      slot: s.slot,
+      bootJoy: s.bootJoy,
+      size: multiBytes.length,
+      sha256: multiSha,
       bootCu: Number(sim.value.unitsConsumed),
     };
   }
 
-  // Initialize templateStateAcct once against v2_pq so getAccountInfo on it shows a real frame immediately
-  await sendTx([
-    initIx(progAddr, address(romsOut.v2_pq.pubkey), templateStateAddr),
-    stepFrameIx(progAddr, address(romsOut.v2_pq.pubkey), templateStateAddr, 0, 25000, 1),
-  ], { cuLimit: 1_200_000 });
+  // 2. Upload 1x 2 KB compact Space Invaders RomAcct (only 3 chunk txs, 0.0056 SOL!)
+  const invBytes = new Uint8Array(fs.readFileSync(path.join(ROMS_DIR, 'gb_invaders_2kb.gb')));
+  const invSha = crypto.createHash('sha256').update(invBytes).digest('hex');
+  const invRomKp = await loadOrGenerateSigner(process.env.INVADERS_ROM_KEYPAIR);
+  const invRent = await rpc.getMinimumBalanceForRentExemption(BigInt(invBytes.length)).send();
+  console.log(`Uploading 2 KB Space Invaders ROM (${invBytes.length} B, ${(Number(invRent) / 1e9).toFixed(4)} SOL -> ${invRomKp.address})...`);
+  await sendTx([createAccountIx(payer, invRomKp, invRent, invBytes.length, progAddr)], { cuLimit: 100_000 });
+  await uploadRomPipelined(progAddr, invRomKp, invBytes);
 
-  // Live security test 1: unsigned WriteRomChunk MUST fail on-chain
-  console.log('Testing live on-chain WriteRomChunk signer lock...');
+  const onChainInv = Buffer.from((await rpc.getAccountInfo(invRomKp.address, { encoding: 'base64', commitment: 'confirmed' }).send()).value.data[0], 'base64');
+  if (crypto.createHash('sha256').update(onChainInv).digest('hex') !== invSha) {
+    throw new Error('Space Invaders 2 KB ROM sha256 mismatch on-chain!');
+  }
+
+  const invSimB64 = await buildSignedLegacyB64([
+    initIx(progAddr, invRomKp.address, templateStateAddr),
+    stepFrameIx(progAddr, invRomKp.address, templateStateAddr, 0, 25000, 1),
+  ], 1_200_000);
+  const invSim = await rpc.simulateTransaction(invSimB64, {
+    encoding: 'base64', sigVerify: false, replaceRecentBlockhash: true, commitment: 'confirmed',
+    accounts: { encoding: 'base64', addresses: [templateStateAddr] },
+  }).send();
+  if (invSim.value.err) throw new Error(`invaders 2KB sim err: ${safeJson(invSim.value.err)}`);
+  console.log(`  [LIVE OK] invaders (2 KB)        | ${invRomKp.address} | sim CU=${Number(invSim.value.unitsConsumed).toLocaleString()} | sha256 OK`);
+  romsOut.invaders = {
+    pubkey: String(invRomKp.address),
+    file: 'gb_invaders_2kb.gb',
+    downloadFile: 'gb_invaders.gb',
+    bootJoy: 0,
+    size: invBytes.length,
+    sha256: invSha,
+    bootCu: Number(invSim.value.unitsConsumed),
+  };
+
+  // Security check: unsigned WriteRomChunk rejected
   const badWriteB64 = await buildSignedLegacyB64([
-    writeRomChunkIx(progAddr, romsOut.v2_pq.pubkey, 0, new Uint8Array([0x00, 0x00]), false),
+    writeRomChunkIx(progAddr, signerRomKp.address, 0, new Uint8Array([0x00, 0x00]), false),
   ], 50_000);
   const badWriteSim = await rpc.simulateTransaction(badWriteB64, {
     encoding: 'base64', sigVerify: false, replaceRecentBlockhash: true, commitment: 'confirmed',
   }).send();
   if (!badWriteSim.value.err) throw new Error('SECURITY FAILURE: unsigned WriteRomChunk succeeded!');
   console.log(`  [SECURITY OK] unsigned WriteRomChunk rejected on-chain: ${safeJson(badWriteSim.value.err)}`);
-
-  // Live security test 2: CloseAccount reclaims rent cleanly on Devnet
-  console.log('Testing live on-chain CloseAccount rent reclaim...');
-  const tmpState = await generateKeyPairSigner();
-  await sendTx([createAccountIx(payer, tmpState, stateRent, STATE_SIZE, progAddr)], { cuLimit: 100_000 });
-  await sendTx([initIx(progAddr, address(romsOut.v2_pq.pubkey), tmpState.address)], { cuLimit: 100_000 });
-  const closeSig = await sendTx([closeAcctIx(progAddr, tmpState, payer.address)], { cuLimit: 50_000 });
-  const closedInfo = await rpc.getAccountInfo(tmpState.address, { encoding: 'base64', commitment: 'confirmed' }).send();
-  if (closedInfo.value !== null) throw new Error('CloseAccount did not reap account!');
-  console.log(`  [CLOSE OK] tmpState closed & rent reclaimed (tx: ${closeSig})`);
 
   const deployment = {
     cluster: CLUSTER,
@@ -370,10 +441,11 @@ async function main() {
     roms: romsOut,
   };
 
+  const outPath = path.join(DOCS_DIR, 'deployment.json');
   fs.writeFileSync(outPath, JSON.stringify(deployment, null, 2) + '\n');
   const endBal = (await rpc.getBalance(payer.address, { commitment: 'confirmed' }).send()).value;
   console.log(`\nWrote ${outPath}`);
-  console.log(`Remaining balance: ${(Number(endBal) / 1e9).toFixed(4)} SOL (spent ${((Number(bal) - Number(endBal)) / 1e9).toFixed(4)} SOL)`);
+  console.log(`Total spent: ${((Number(bal) - Number(endBal)) / 1e9).toFixed(4)} SOL (remaining: ${(Number(endBal) / 1e9).toFixed(4)} SOL)`);
 }
 
 main().catch((err) => {

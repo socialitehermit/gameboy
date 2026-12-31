@@ -3,16 +3,30 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>lean-gb-signer · Live On-Chain Solana Game Boy Signer</title>
-  <meta name="description" content="A Game Boy emulator running inside a Solana program. Pick a transaction, page through it, sign it on-chain, or load an attack cartridge and watch it get refused." />
+  <title>Chromatic Solana Signer</title>
+  <meta name="description" content="A Game Boy emulator running inside a Solana program. Pick a transaction, page through it, sign it on-chain, or play Space Invaders on the same emulator." />
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+    }
+  }
+  </script>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="style.css?v=2" />
+  <link rel="stylesheet" href="style.css?v=9" />
+  <link rel="preload" href="assets/modretro.glb?v=4" as="fetch" crossorigin />
+  <link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js" />
+  <link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/loaders/GLTFLoader.js" />
+  <link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/controls/OrbitControls.js" />
+  <link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/environments/RoomEnvironment.js" />
+  <link rel="modulepreload" href="viewer3d.js?v=7" />
+  <link rel="modulepreload" href="cartridge_art.js?v=7" />
 </head>
 <body>
   <header class="topbar">
-    <h1 class="brand">lean-gb-signer</h1>
     <nav class="top-links" aria-label="Project links">
       <a id="explorerProgramLink" href="#" target="_blank" rel="noopener">Solana Program</a>
       <a href="https://github.com/socialitehermit/gameboy" target="_blank" rel="noopener">GitHub</a>
@@ -20,107 +34,9 @@
   </header>
 
   <main class="workbench">
-    <section id="handheldCol" class="handheld-col" aria-label="Interactive ModRetro Chromatic">
-      <div id="stage3d" class="stage-3d" role="group" aria-label="Interactive 3D ModRetro Chromatic">
-        <div id="viewer3dMount" class="stage3d-mount"></div>
-        <div id="stage3dStatus" class="stage3d-status" role="status">Loading 3D Chromatic…</div>
-        <div class="stage3d-hint" aria-hidden="true"><span class="hint-fine">Drag to orbit · Scroll to zoom · Click buttons</span><span class="hint-touch">Drag to orbit · Pinch to zoom · Tap buttons</span></div>
-        <button type="button" id="resetViewBtn" class="chip-btn stage-reset-btn">Reset view</button>
-      </div>
-
-      <div id="lcdFallback" class="lcd-fallback" hidden>
-        <canvas id="lcd" width="480" height="432" aria-label="160 by 144 ModRetro Chromatic IPS display"></canvas>
-      </div>
-
-      <div id="buttonBar" class="button-bar" role="group" aria-label="Tactile controls">
-        <button type="button" class="bar-btn bar-dir" data-btn="left" aria-label="Left">◀</button>
-        <button type="button" class="bar-btn bar-dir" data-btn="right" aria-label="Right">▶</button>
-        <button type="button" id="barABtn" class="bar-btn bar-sign" data-btn="a" aria-label="A, sign"><span class="bar-key">A</span> <span id="barALabel">Sign</span></button>
-        <button type="button" id="barBBtn" class="bar-btn" data-btn="b" aria-label="B, reject"><span class="bar-key">B</span> <span id="barBLabel">Reject</span></button>
-      </div>
-
-      <div class="hint-row">
-        <div class="key-hint">
-          Keys: <kbd>←</kbd> <kbd>→</kbd> page · <kbd>Enter</kbd>/<kbd>Z</kbd> sign · <kbd>Esc</kbd>/<kbd>X</kbd> reject
-        </div>
-        <button type="button" id="downloadRomBtn" class="link-btn">Download .gb</button>
-      </div>
-    </section>
-
-    <section class="panel-col">
-      <div class="intro">
-        <h2>Clear-sign Solana transactions on a 32 KB Game Boy cartridge.</h2>
-        <p>
-          Every pixel on this Chromatic comes from a Game Boy emulator running inside a Solana program. Pick a transaction, page through it, and press A to sign it, or load an attack cartridge and watch it get refused.
-        </p>
-      </div>
-
-      <div class="chain-bar">
-        <div class="chain-top">
-          <div class="chain-status">
-            <span id="chainDot" class="chain-dot"></span>
-            <strong id="chainLabel">Solana Devnet</strong>
-            <span id="execModePill" class="tag tag-ok">FREE SIMULATION</span>
-          </div>
-          <div class="chain-actions">
-            <button type="button" id="startSessionBtn" class="chip-btn chip-primary">Start On-Chain Session</button>
-            <button type="button" id="closeSessionBtn" class="chip-btn" hidden>Close &amp; Reclaim Rent</button>
-          </div>
-        </div>
-
-        <div id="sessionDrawer" class="session-drawer" hidden>
-          <p class="note">
-            <strong>Full On-Chain Mode</strong> creates your own personal <code>StateAcct</code> on <span id="sessionCluster">Solana Devnet</span> (~0.058 SOL refundable rent) and sends real transactions for every button press, Space Invaders frame, and the full ~1,120-tx 8-bit Ed25519 signature, with zero wallet popups.
-          </p>
-          <div class="session-key-row">
-            <span>Session wallet: <code id="sessionPubkey">generating…</code></span>
-            <span id="sessionBalance" class="tag">0.0000 SOL</span>
-          </div>
-          <div class="session-btns">
-            <button type="button" id="fundWalletBtn" class="btn btn-primary" style="flex:0 0 auto">Fund 0.15 SOL via Wallet</button>
-            <button type="button" id="airdropBtn" class="btn">Try Devnet Airdrop</button>
-            <a id="faucetLink" class="btn" href="https://faucet.solana.com/" target="_blank" rel="noopener">Open Devnet Faucet ↗</a>
-            <button type="button" id="refreshBalBtn" class="btn">Refresh &amp; Boot On-Chain</button>
-          </div>
-          <div id="sessionMsg" class="session-msg"></div>
-        </div>
-      </div>
-
-      <div id="cartGrid" class="cart-grid" role="group" aria-label="Select cartridge"></div>
-
-      <div class="spec-box">
-        <div class="telemetry-row">
-          <div class="metric">
-            <span class="metric-k">Status</span>
-            <span id="mStatus" class="metric-v">BOOTING…</span>
-          </div>
-          <div class="metric">
-            <span class="metric-k" id="mPageLabel">Page</span>
-            <span id="mPage" class="metric-v">-</span>
-          </div>
-          <div class="metric">
-            <span class="metric-k">Compute units</span>
-            <span id="mCu" class="metric-v">-</span>
-          </div>
-        </div>
-
-        <div id="receiptRow" class="receipt-row">
-          <span id="receiptText">Connecting to Solana…</span>
-          <a id="receiptLink" href="#" target="_blank" rel="noopener" hidden>Explorer ↗</a>
-        </div>
-
-        <div id="signProgress" class="progress-track" aria-label="On-chain Ed25519 signing progress">
-          <div id="signProgressFill" class="progress-fill"></div>
-        </div>
-
-        <div id="sigBlock" class="sig-block" hidden>
-          <div class="sig-head">
-            <strong id="sigHeadLabel">Ed25519 signature</strong>
-            <span id="verifyBadge" class="verify-badge"></span>
-          </div>
-          <pre id="sigHex" class="mono-box"></pre>
-        </div>
-      </div>
+    <aside class="col-left" aria-label="Cartridges and proofs">
+      <div id="cartGrid" class="cart-grid" role="group" aria-label="Select signature cartridge"></div>
+      <div id="invadersSlot" class="invaders-slot"></div>
 
       <details class="proofs">
         <summary>19 Lean proofs</summary>
@@ -140,17 +56,87 @@
           </table>
         </div>
       </details>
+    </aside>
+
+    <section id="handheldCol" class="handheld-col" aria-label="Interactive ModRetro Chromatic">
+      <div id="stage3d" class="stage-3d" role="group" aria-label="Interactive 3D ModRetro Chromatic">
+        <div id="viewer3dMount" class="stage3d-mount"></div>
+        <div id="stage3dStatus" class="stage3d-status" role="status">Loading 3D Chromatic…</div>
+      </div>
+
+      <div id="lcdFallback" class="lcd-fallback" hidden>
+        <canvas id="lcd" width="480" height="432" aria-label="160 by 144 ModRetro Chromatic IPS display"></canvas>
+      </div>
+
+      <button type="button" id="modeSwitchBtn" class="mode-switch" data-mode="sim" role="switch" aria-checked="false" aria-label="Toggle between Simulate and On-Chain mode">
+        <span class="ms-opt ms-left"><span class="ms-dot"></span>Simulate</span>
+        <span class="ms-track" aria-hidden="true"><span class="ms-thumb"></span></span>
+        <span class="ms-opt ms-right">On-Chain</span>
+      </button>
+
+      <div id="sessionDrawer" class="card session-drawer" hidden>
+        <p class="note">
+          <strong>On-Chain Mode</strong> creates a personal <code>StateAcct</code> on <span id="sessionCluster">Solana Devnet</span> (~0.058 SOL refundable rent) and sends real transactions for every button press and Ed25519 signature.
+        </p>
+        <div class="session-key-row">
+          <span>Session wallet: <code id="sessionPubkey">generating…</code></span>
+          <span id="sessionBalance" class="tag">0.0000 SOL</span>
+        </div>
+        <div class="session-btns">
+          <button type="button" id="fundWalletBtn" class="btn btn-primary">Fund 0.10 SOL via Wallet</button>
+          <button type="button" id="airdropBtn" class="btn">Try Devnet Airdrop</button>
+          <a id="faucetLink" class="btn" href="https://faucet.solana.com/" target="_blank" rel="noopener">Faucet ↗</a>
+          <button type="button" id="refreshBalBtn" class="btn">Refresh &amp; Boot</button>
+          <button type="button" id="closeSessionBtn" class="btn" hidden>Close &amp; Reclaim Rent</button>
+        </div>
+        <div id="sessionMsg" class="session-msg"></div>
+      </div>
     </section>
+
+    <aside class="col-right" aria-label="Cluster status and transactions">
+      <div class="card right-card">
+        <div class="card-head">
+          <div class="chain-status">
+            <span id="chainDot" class="chain-dot"></span>
+            <strong id="chainLabel">Devnet</strong>
+          </div>
+          <button type="button" id="downloadRomBtn" class="link-btn" hidden>Download .gb</button>
+        </div>
+
+        <div class="divider"></div>
+
+        <div class="telemetry-row">
+          <div class="metric">
+            <span class="metric-k">Status</span>
+            <span id="mStatus" class="metric-v">STANDBY</span>
+          </div>
+          <div class="metric">
+            <span class="metric-k" id="mPageLabel">Page</span>
+            <span id="mPage" class="metric-v">-</span>
+          </div>
+          <div class="metric">
+            <span class="metric-k">CU</span>
+            <span id="mCu" class="metric-v">-</span>
+          </div>
+        </div>
+
+        <div class="divider"></div>
+
+        <div id="sigBlock" class="sig-block" hidden>
+          <div class="sig-head">
+            <strong id="sigHeadLabel">Ed25519 signature</strong>
+            <span id="verifyBadge" class="verify-badge"></span>
+          </div>
+          <pre id="sigHex" class="mono-box"></pre>
+        </div>
+
+        <div id="txFeed" class="tx-feed" aria-live="polite">
+          <div id="txEmpty" class="tx-empty">Pick a cartridge to start.</div>
+        </div>
+      </div>
+    </aside>
   </main>
 
-  <script type="importmap">
-  {
-    "imports": {
-      "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
-      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
-    }
-  }
-  </script>
-  <script type="module" src="app.js?v=2"></script>
+  <script type="module" src="app.js?v=8"></script>
 </body>
 </html>

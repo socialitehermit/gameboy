@@ -507,8 +507,8 @@ def run_adversarial_suite(vm: SbpfVM) -> tuple[int, int, list[tuple[str, int, in
         assert r_i == 0
         check(f"illegal_lr35902_0x{bad_op:02X}", vm.build_input([(PK_ROM, 1_000_000, bad_op_rom), (PK_STATE, 1_000_000, st_i)], ix_sf), ERR_ILLEGAL_OP)
 
-    # 8. Undersized RomAcct (< 32,768 B)
-    check("undersized_rom_acct", vm.build_input([(PK_ROM, 1_000_000, bytes(16384)), (PK_STATE, 1_000_000, bytes(STATE_SIZE))], bytes([IX_INIT])), ERR_BAD_ACCT)
+    # 8. Undersized RomAcct (< 2,048 B)
+    check("undersized_rom_acct", vm.build_input([(PK_ROM, 1_000_000, bytes(1024)), (PK_STATE, 1_000_000, bytes(STATE_SIZE))], bytes([IX_INIT])), ERR_BAD_ACCT)
 
     # 9. Undersized StateAcct (< 22,560 B)
     check("undersized_state_acct", vm.build_input([(PK_ROM, 1_000_000, bytes(valid_rom)), (PK_STATE, 1_000_000, bytes(4096))], bytes([IX_INIT])), ERR_BAD_ACCT)

@@ -29,7 +29,7 @@ const NODE_TO_BUTTON = {
 };
 const BUTTON_NAMES = new Set(['up', 'down', 'left', 'right', 'a', 'b', 'start', 'select']);
 
-const HERO_CAMERA = new THREE.Vector3(0.14, 0.04, 3.36);
+const HERO_CAMERA = new THREE.Vector3(0.0, 0.03, 3.36);
 const HERO_TARGET = new THREE.Vector3(0, -0.05, 0);
 const CAMERA_FOV = 39;
 const MIN_DISTANCE = 1.95;
@@ -39,6 +39,10 @@ const MAX_POLAR = Math.PI - 0.35;
 const BUTTON_TRAVEL = 0.022;
 const DPAD_TILT = 0.17;
 const DPAD_TRAVEL = 0.008;
+// Cursor follow: smooth tanh saturation approaches +/-45 deg without a hard stop
+const MAX_CURSOR_TILT = Math.PI / 4;
+const CURSOR_STIFFNESS = 0.85;
+const CURSOR_DAMPING = 0.08;
 
 const AXIS_X = new THREE.Vector3(1, 0, 0);
 const AXIS_Y = new THREE.Vector3(0, 1, 0);
@@ -48,7 +52,7 @@ const PRESS_TINT = 0.78;
 const DPAD_PRESS_TINT = 0.84;
 
 function modelUrl() {
-  return new URL('./assets/modretro.glb', import.meta.url).href;
+  return new URL('./assets/modretro.glb?v=4', import.meta.url).href;
 }
 
 function registerBaseColors(map, materials, color) {
@@ -365,6 +369,11 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
   if (!lcdCanvas) throw new Error('createModRetroViewer requires an LCD canvas');
   const cb = callbacks || {};
 
+  // Start fetching the GLB in parallel with WebGL + PMREM setup
+  const loader = new GLTFLoader();
+  const gltfPromise = loader.loadAsync(modelUrl());
+  gltfPromise.catch(() => {}); // handled when awaited below
+
   let renderer;
   try {
     renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: 'high-performance' });
@@ -373,9 +382,15 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
   }
 
   let cleanedUp = false;
+  let tiltGroup = null;
   let modelRoot = null;
   let resizeObserver = null;
   let activePointer = null;
+  let orbitDragging = false;
+  let targetYaw = 0;
+  let targetPitch = 0;
+  let curYaw = 0;
+  let curPitch = 0;
   let signing = false;
   let scene = null;
   let camera = null;
@@ -398,6 +413,10 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
   let onPointerLeave = null;
   let onLostPointerCapture = null;
   let onPointerRelease = null;
+  let onGlobalPointerMove = null;
+  let onGlobalPointerLeave = null;
+  let onControlsStart = null;
+  let onControlsEnd = null;
 
   const domEl = renderer.domElement;
   domEl.style.display = 'block';
@@ -422,8 +441,20 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
       window.removeEventListener('pointerup', onPointerRelease, true);
       window.removeEventListener('pointercancel', onPointerRelease, true);
     }
+    if (onGlobalPointerMove) window.removeEventListener('pointermove', onGlobalPointerMove);
+    if (onGlobalPointerLeave) {
+      document.removeEventListener('mouseleave', onGlobalPointerLeave);
+      window.removeEventListener('blur', onGlobalPointerLeave);
+    }
+    if (controls && onControlsStart) controls.removeEventListener('start', onControlsStart);
+    if (controls && onControlsEnd) controls.removeEventListener('end', onControlsEnd);
     if (controls) controls.dispose();
-    if (modelRoot) {
+    if (tiltGroup) {
+      if (scene) scene.remove(tiltGroup);
+      disposeObjectTree(tiltGroup);
+      tiltGroup = null;
+      modelRoot = null;
+    } else if (modelRoot) {
       if (scene) scene.remove(modelRoot);
       disposeObjectTree(modelRoot);
       modelRoot = null;
@@ -491,6 +522,7 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
     controls.enableDamping = true;
     controls.dampingFactor = 0.08;
     controls.enablePan = false;
+    controls.enableZoom = false;
     controls.minDistance = MIN_DISTANCE;
     controls.maxDistance = MAX_DISTANCE;
     controls.minPolarAngle = MIN_POLAR;
@@ -500,13 +532,14 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
     controls.target.copy(HERO_TARGET);
     controls.update();
 
-    const loader = new GLTFLoader();
-    const gltf = await loader.loadAsync(modelUrl());
+    const gltf = await gltfPromise;
     if (cleanedUp) throw new Error('Viewer was destroyed while loading');
 
     modelRoot = gltf.scene;
-    scene.add(modelRoot);
-    modelRoot.updateMatrixWorld(true);
+    tiltGroup = new THREE.Group();
+    tiltGroup.add(modelRoot);
+    scene.add(tiltGroup);
+    tiltGroup.updateMatrixWorld(true);
 
     const requiredSet = new Set(REQUIRED_NODES);
     nodes = {};
@@ -589,10 +622,10 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
         pressDir: AXIS_NEG_Z.clone().applyQuaternion(parentQuat),
         parentQuat,
         parentQuatInv: parentQuat.clone().invert(),
-        centerWorld: null,
+        centerLocal: null,
       };
       if (name === NODE.dpad) {
-        rig.centerWorld = localBoundingBoxCenter(node).applyMatrix4(node.matrixWorld);
+        rig.centerLocal = localBoundingBoxCenter(node);
       }
       rigs.set(name, rig);
     }
@@ -670,7 +703,9 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
       while (obj && !NODE_TO_BUTTON[obj.name] && obj.name !== NODE.dpad) obj = obj.parent;
       if (!obj) return null;
       if (obj.name !== NODE.dpad) return NODE_TO_BUTTON[obj.name];
-      const center = rigs.get(NODE.dpad).centerWorld;
+      const dpadRig = rigs.get(NODE.dpad);
+      tiltGroup.updateMatrixWorld(true);
+      const center = dpadRig.node.localToWorld(dpadRig.centerLocal.clone());
       const dx = hit.point.x - center.x;
       const dy = hit.point.y - center.y;
       if (Math.abs(dx) >= Math.abs(dy)) return dx >= 0 ? 'right' : 'left';
@@ -726,6 +761,31 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
     window.addEventListener('pointerup', onPointerRelease, true);
     window.addEventListener('pointercancel', onPointerRelease, true);
 
+    // Soft cursor tracking (max +/-45 deg via tanh so it stiffens toward the edges)
+    const canHover = window.matchMedia && window.matchMedia('(hover: hover)').matches;
+    onControlsStart = () => { orbitDragging = true; };
+    onControlsEnd = () => { orbitDragging = false; };
+    controls.addEventListener('start', onControlsStart);
+    controls.addEventListener('end', onControlsEnd);
+
+    onGlobalPointerMove = (e) => {
+      if (!canHover || e.pointerType === 'touch' || orbitDragging) return;
+      const rect = domEl.getBoundingClientRect();
+      const cx = rect.left + rect.width * 0.5;
+      const cy = rect.top + rect.height * 0.5;
+      const nx = (e.clientX - cx) / Math.max(window.innerWidth * 0.5, 1);
+      const ny = (e.clientY - cy) / Math.max(window.innerHeight * 0.5, 1);
+      targetYaw = MAX_CURSOR_TILT * Math.tanh(nx * CURSOR_STIFFNESS);
+      targetPitch = MAX_CURSOR_TILT * Math.tanh(ny * CURSOR_STIFFNESS);
+    };
+    onGlobalPointerLeave = () => {
+      targetYaw = 0;
+      targetPitch = 0;
+    };
+    window.addEventListener('pointermove', onGlobalPointerMove, { passive: true });
+    document.addEventListener('mouseleave', onGlobalPointerLeave);
+    window.addEventListener('blur', onGlobalPointerLeave);
+
     function resize() {
       if (cleanedUp) return;
       const width = containerEl.clientWidth;
@@ -748,6 +808,8 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
 
     function resetCamera() {
       if (cleanedUp) return;
+      targetYaw = 0;
+      targetPitch = 0;
       camera.position.copy(HERO_CAMERA);
       controls.target.copy(HERO_TARGET);
       controls.update();
@@ -761,6 +823,12 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
     renderer.setAnimationLoop(() => {
       if (cleanedUp) return;
       controls.update();
+      if (tiltGroup) {
+        curYaw += (targetYaw - curYaw) * CURSOR_DAMPING;
+        curPitch += (targetPitch - curPitch) * CURSOR_DAMPING;
+        tiltGroup.rotation.y = curYaw;
+        tiltGroup.rotation.x = curPitch;
+      }
       if (signingLight) {
         const target = signing ? 0.65 + 0.35 * Math.sin(performance.now() * 0.009) : 0;
         signingLight.intensity += (target - signingLight.intensity) * 0.25;
