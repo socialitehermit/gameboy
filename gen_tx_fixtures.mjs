@@ -72,13 +72,17 @@ for (let i = 0; i < 32; i++) bhBytes[i] = (0xA5 + i * 7) & 0xFF;
 const recipientBytes = new Uint8Array(32);
 for (let i = 0; i < 32; i++) recipientBytes[i] = (0x11 + i * 0x13) & 0xFF;
 
-const legacyPayer = new Uint8Array(32);
-for (let i = 0; i < 32; i++) legacyPayer[i] = (0x42 + i * 5) & 0xFF;
+// RFC 8032 Ed25519 Test Vector 1 (legacyPayer)
+const legacySeed = Buffer.from('9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60', 'hex');
+const legacyPayer = Buffer.from('d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a', 'hex');
 
-// Deterministic SIMD-0759 ML-DSA-44 PDA address for seed [1..32]
-const pqPayer = Buffer.from('97206f1892eded02b24ac0658124fee0575f620432dfe03b29d2c798c9c0bc7c', 'hex');
-// Fixed RFC 8032 Ed25519 test-vector public key (never a signer of our fixtures)
-const rfc8032Pubkey = Buffer.from('d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a', 'hex');
+// RFC 8032 Ed25519 Test Vector 2 (pqPayer)
+const pqSeed = Buffer.from('4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb', 'hex');
+const pqPayer = Buffer.from('3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c', 'hex');
+
+// RFC 8032 Ed25519 Test Vector 3 (not a signer of our fixtures)
+const notSignerSeed = Buffer.from('c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7', 'hex');
+const rfc8032Pubkey = Buffer.from('fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025', 'hex');
 
 // 1. V2 PQ clear-sign approve
 const v2Msg = encodeV1orV2Message({
@@ -137,41 +141,42 @@ const notSignerMsg = Buffer.from(v2Msg);
 
 const fixtures = [
   { name: 'v2_pq', hexFile: 'tx_v2_pq.hex', romFile: 'signer_v2_pq.gb', msg: v2Msg,
-    walletHex: toHex(pqPayer), walletName: 'pqPayer', verTag: 3, progKind: 1, cfgMask: 0x0C, cfgLen: 8,
+    seedHex: toHex(pqSeed), walletHex: toHex(pqPayer), walletName: 'pqPayer', verTag: 3, progKind: 1, cfgMask: 0x0C, cfgLen: 8,
     lamports: '1500000000', action: 'approve',
-    script: [{ joy: 0x00, expectStatus: 0x01 }, { joy: 0x10, expectStatus: 0xA1 }] },
+    script: [{ joy: 0x00, expectStatus: 0x01 }, { joy: 0x10, expectStatus: 0xA1, signEd25519: true }] },
   { name: 'v1', hexFile: 'tx_v1.hex', romFile: 'signer_v1.gb', msg: v1Msg,
-    walletHex: toHex(legacyPayer), walletName: 'legacyPayer', verTag: 2, progKind: 1, cfgMask: 0x04, cfgLen: 4,
+    seedHex: toHex(legacySeed), walletHex: toHex(legacyPayer), walletName: 'legacyPayer', verTag: 2, progKind: 1, cfgMask: 0x04, cfgLen: 4,
     lamports: '250000000', action: 'reject',
     script: [{ joy: 0x00, expectStatus: 0x01 }, { joy: 0x20, expectStatus: 0xB0 }] },
   { name: 'legacy_multi_danger', hexFile: 'tx_legacy_multi_danger.hex', romFile: 'signer_legacy_multi_danger.gb',
-    msg: multiLegacyMsg, walletHex: toHex(legacyPayer), walletName: 'legacyPayer', verTag: 0, progKind: 13,
+    msg: multiLegacyMsg, seedHex: toHex(legacySeed), walletHex: toHex(legacyPayer), walletName: 'legacyPayer', verTag: 0, progKind: 13,
     cfgMask: 0, cfgLen: 0, lamports: '500000000', action: 'multi_approve',
     script: [
       { joy: 0x00, expectStatus: 0x01, expectPage: 0, expectMaxViewed: 0, expectDanger: 1 },
       { joy: 0x10, expectStatus: 0x01, expectPage: 0, expectMaxViewed: 0, expectDanger: 1 }, // premature BTN_A blocked
       { joy: 0x01, expectStatus: 0x01, expectPage: 1, expectMaxViewed: 1, expectDanger: 1, expectAmount: '500000000', expectTo: true }, // Right -> page 1 (DANGER)
+      { joy: 0x00, expectStatus: 0x01, expectPage: 1, expectMaxViewed: 1, expectDanger: 1 }, // release D-pad (tests rising-edge debounce)
       { joy: 0x01, expectStatus: 0x01, expectPage: 2, expectMaxViewed: 2, expectDanger: 1, expectAmount: '500000000', expectTo: true }, // Right -> page 2 (sticky DANGER)
-      { joy: 0x10, expectStatus: 0xA1, expectPage: 2, expectMaxViewed: 2, expectDanger: 1 }, // BTN_A approves
+      { joy: 0x10, expectStatus: 0xA1, expectPage: 2, expectMaxViewed: 2, expectDanger: 1, signEd25519: true }, // BTN_A signs Ed25519!
     ] },
   { name: 'v0_alt', hexFile: 'tx_v0_alt.hex', romFile: 'signer_v0_alt.gb', msg: v0AltMsg,
-    walletHex: toHex(legacyPayer), walletName: 'legacyPayer', verTag: 1, progKind: 16, cfgMask: 0, cfgLen: 0,
+    seedHex: toHex(legacySeed), walletHex: toHex(legacyPayer), walletName: 'legacyPayer', verTag: 1, progKind: 16, cfgMask: 0, cfgLen: 0,
     lamports: '500000000', action: 'multi_approve',
     script: [
       { joy: 0x00, expectStatus: 0x01, expectPage: 0, expectMaxViewed: 0 },
       { joy: 0x01, expectStatus: 0x01, expectPage: 1, expectMaxViewed: 1, expectAmount: '500000000', expectAltBadge: 1 },
-      { joy: 0x10, expectStatus: 0xA1, expectPage: 1, expectMaxViewed: 1 },
+      { joy: 0x10, expectStatus: 0xA1, expectPage: 1, expectMaxViewed: 1, signEd25519: true },
     ] },
   { name: 'attack_badmask', hexFile: 'tx_attack_badmask.hex', romFile: 'signer_attack_badmask.gb', msg: badMaskMsg,
-    walletHex: toHex(pqPayer), walletName: 'pqPayer', verTag: 3, progKind: 0xFF, cfgMask: 0x01, cfgLen: 0,
+    seedHex: toHex(pqSeed), walletHex: toHex(pqPayer), walletName: 'pqPayer', verTag: 3, progKind: 0xFF, cfgMask: 0x01, cfgLen: 0,
     lamports: '0', action: 'blocked',
     script: [{ joy: 0x00, expectStatus: 0xEE }, { joy: 0x10, expectStatus: 0xEE }] },
   { name: 'attack_trailing', hexFile: 'tx_attack_trailing.hex', romFile: 'signer_attack_trailing.gb', msg: trailingMsg,
-    walletHex: toHex(pqPayer), walletName: 'pqPayer', verTag: 3, progKind: 0xFF, cfgMask: 0x0C, cfgLen: 8,
+    seedHex: toHex(pqSeed), walletHex: toHex(pqPayer), walletName: 'pqPayer', verTag: 3, progKind: 0xFF, cfgMask: 0x0C, cfgLen: 8,
     lamports: '0', action: 'blocked',
     script: [{ joy: 0x00, expectStatus: 0xEE }, { joy: 0x10, expectStatus: 0xEE }] },
   { name: 'attack_notsigner', hexFile: 'tx_attack_notsigner.hex', romFile: 'signer_attack_notsigner.gb', msg: notSignerMsg,
-    walletHex: toHex(rfc8032Pubkey), walletName: 'rfc8032Pubkey', verTag: 3, progKind: 1, cfgMask: 0x0C, cfgLen: 8,
+    seedHex: toHex(notSignerSeed), walletHex: toHex(rfc8032Pubkey), walletName: 'rfc8032Pubkey', verTag: 3, progKind: 1, cfgMask: 0x0C, cfgLen: 8,
     lamports: '1500000000', action: 'not_signer',
     script: [
       { joy: 0x00, expectStatus: 0xEE, expectWalletIsSigner: 0 },
@@ -192,6 +197,7 @@ const meta = {
     hexFile: f.hexFile,
     romFile: f.romFile,
     msgLen: f.msg.length,
+    seedHex: f.seedHex,
     walletHex: f.walletHex,
     walletName: f.walletName,
     verTag: f.verTag,

@@ -1,10 +1,18 @@
 import LeanGB.Lr35902
 import LeanGB.SolanaTx
+import LeanGB.Sha512Rom
+import LeanGB.Field25519Rom
+import LeanGB.Ed25519Tables
+import LeanGB.Ed25519SignRom
 
 namespace LeanGB.SignerRom
 
 open LeanGB.Lr35902
 open LeanGB.SolanaTx
+open LeanGB.Sha512Rom
+open LeanGB.Field25519Rom
+open LeanGB.Ed25519Tables
+open LeanGB.Ed25519SignRom
 
 /-! ## Fixed ROM addresses for formally verified LR35902 subroutines -/
 
@@ -15,9 +23,20 @@ def addrCheckExactEnd   : Nat := 0x01E0
 def addrCompactU16      : Nat := 0x0200
 def addrApprovalGate    : Nat := 0x0260
 def addrMain            : Nat := 0x02A0
+def addrWalletSeed      : Nat := 0x3FBC
 def addrWalletPubkey    : Nat := 0x3FDC
 def addrTxLen           : Nat := 0x3FFE
 def addrTxPayload       : Nat := 0x4000
+def maxTxPayloadLen     : Nat := 0x1000  -- 4,096 B (0x4000..0x4FFF); 0x5000..0x7FFF holds Ed25519 comb table
+
+/-- RFC 8032 Ed25519 test vector 1 seed (public test key, never holds real funds). -/
+def defaultWalletSeed : ByteArray :=
+  ByteArray.mk #[
+    0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60,
+    0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec, 0x2c, 0xc4,
+    0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19,
+    0x70, 0x3b, 0xac, 0x03, 0x1c, 0xae, 0x7f, 0x60
+  ]
 
 /-! ## Exact LR35902 bytes proven in `LeanGB/Proofs.lean` -/
 
@@ -175,6 +194,7 @@ def wramIxProgId8      : Nat := 0xC070  -- 8 bytes
 def wramActiveDataOff  : Nat := 0xC078  -- 2 bytes u16 LE
 def wramActiveDataLen  : Nat := 0xC07A  -- 2 bytes u16 LE
 def wramActiveProgId8  : Nat := 0xC07C  -- 8 bytes (0xC07C..0xC083)
+def wramPrevPad        : Nat := 0xC084  -- 1 byte (rising-edge joypad debounce)
 
 /-- 16 x 64-byte instruction summary slots at `0xC140..0xC53F`. -/
 def ixSlotBase : Nat := 0xC140
@@ -313,25 +333,42 @@ private def ldBC (addr : Nat) (b : Builder) : Builder :=
 private def stBC (addr : Nat) (b : Builder) : Builder :=
   b.emit [0x79] |>.emit (0xEA :: u16le addr) |>.emit [0x78] |>.emit (0xEA :: u16le (addr + 1))
 
-/-- Boot, clear WRAM 0xC000..0xC083, validate txLen (4..16384), compute wramMsgEnd,
+/-- Boot (ModRetro Chromatic / GBC 8.38 MHz double-speed + GBC palette + DMG fallback),
+clear WRAM 0xC000..0xC084, validate txLen (4..4096), compute wramMsgEnd,
 and dispatch transaction version via `addrVersionDispatch`. -/
 private def emitMainHeader (b0 : Builder) : Builder :=
   b0
-    |>.emit [0xF3]
-    |>.emit (0x31 :: u16le 0xFFFE)
-    |>.emit [0x3E, 0xE4, 0xE0, 0x47]
-    |>.emit [0xAF, 0xE0, 0x42, 0xE0, 0x43]
-    |>.emit [0x3E, 0x91, 0xE0, 0x40]
-    -- Clear WRAM 0xC000..0xC083 (132 bytes)
+    |>.emit [0xF3]                            -- DI
+    |>.emit (0x31 :: u16le 0xDFFE)            -- SP in WRAM (keeps HRAM 0xFF80..0xFFFE free!)
+    |>.emit [0xAF, 0xE0, 0x40]                -- LCDC = 0x00 (LCD off during boot VBlank for safe VRAM writes)
+    -- GBC / ModRetro Chromatic hardware init (detected via KEY1 0xFF4D != 0xFF)
+    |>.emit [0xF0, 0x4D, 0xFE, 0xFF]
+    |>.jrZ "boot_dmg"
+    |>.emit [0xCB, 0x7F]                      -- BIT 7, A (already double-speed?)
+    |>.jrNZ "boot_cgb_pal"
+    |>.emit [0x3E, 0x01, 0xE0, 0x4D]          -- arm KEY1 speed switch
+    |>.emit [0x3E, 0x30, 0xE0, 0x00]          -- JOYP deselect
+    |>.emit [0x10, 0x00]                      -- STOP -> 8.38 MHz double-speed!
+    |>.lbl "boot_cgb_pal"
+    -- Set GBC BG Palette 0 (auto-increment 0x80 -> crisp DMG olive-green on ModRetro Chromatic)
+    |>.emit [0x3E, 0x80, 0xE0, 0x68]
+    |>.emit [0x3E, 0xF3, 0xE0, 0x69, 0x3E, 0x06, 0xE0, 0x69]
+    |>.emit [0x3E, 0xB1, 0xE0, 0x69, 0x3E, 0x06, 0xE0, 0x69]
+    |>.emit [0x3E, 0x86, 0xE0, 0x69, 0x3E, 0x19, 0xE0, 0x69]
+    |>.emit [0x3E, 0xE1, 0xE0, 0x69, 0x3E, 0x04, 0xE0, 0x69]
+    |>.lbl "boot_dmg"
+    |>.emit [0x3E, 0xE4, 0xE0, 0x47]          -- DMG BGP = 0xE4
+    |>.emit [0xAF, 0xE0, 0x42, 0xE0, 0x43]    -- SCY = 0, SCX = 0
+    -- Clear WRAM 0xC000..0xC084 (133 bytes)
     |>.emit (0x21 :: u16le wramStatus)
-    |>.emit [0x06, 132, 0xAF]
+    |>.emit [0x06, 133, 0xAF]
     |>.lbl "clr_wram"
     |>.emit [0x22, 0x05]
     |>.jrNZ "clr_wram"
     |>.emit [0x3E, 0xFF]
     |>.emit (0xEA :: u16le wramVer)
     |>.emit (0xEA :: u16le wramProgKind)
-    -- Load DE = txLen at 0x3FFE; require 4 <= txLen <= 0x4000
+    -- Load DE = txLen at 0x3FFE; require 4 <= txLen <= 0x1000 (4,096 B)
     |>.emit (0x21 :: u16le addrTxLen)
     |>.emit [0x2A, 0x5F, 0x7E, 0x57]          -- E = lo, D = hi
     |>.emit [0x7A, 0xB7]                      -- hi == 0?
@@ -340,7 +377,7 @@ private def emitMainHeader (b0 : Builder) : Builder :=
     |>.jpC "mark_invalid"
     |>.jr "len_ok"
     |>.lbl "len_hi_nz"
-    |>.emit [0x7A, 0xFE, 0x40]
+    |>.emit [0x7A, 0xFE, 0x10]
     |>.jrC "len_ok"
     |>.jpNZ "mark_invalid"
     |>.emit [0x7B, 0xB7]
@@ -1198,19 +1235,26 @@ private def emitDrawAndLoop (b0 : Builder) : Builder :=
     |>.ldDE_lbl "str_safe"
     |>.lbl "db_go"
     |>.callLbl "draw_str_de"
-    -- Draw initial page (or error page), then enable VBlank interrupt (IE=1, EI) for HALT frame sync
+    -- Draw initial page (with LCD off for hardware-safe VRAM writes), then turn LCD on and enable VBlank
     |>.callLbl "draw_page"
-    |>.emit [0x3E, 0x01, 0xE0, 0xFF, 0xFB]
+    |>.emit [0x3E, 0x91, 0xE0, 0x40]          -- LCDC = 0x91 (LCD ON, BG ON, 0x8000 unsigned tiles)
+    |>.emit [0x3E, 0x01, 0xE0, 0xFF, 0xFB]    -- IE = VBlank, EI
 
-    -- Main HALT joypad loop (one HALT wake per StepFrame)
+    -- Main HALT joypad loop (wakes at VBlank start -> VRAM-safe on ModRetro Chromatic & Agave)
     |>.lbl "main_loop"
     |>.emit [0x76]                            -- HALT
     |>.emit (0xFA :: u16le wramStatus)
     |>.emit [0xFE, 0x01]
     |>.jpNZ "main_loop"                       -- approved/rejected/invalid are absorbing!
-    -- Read D-pad (0x20 -> low nibble active-low: b0=Right, b1=Left)
-    |>.emit [0x3E, 0x20, 0xE0, 0x00, 0xF0, 0x00, 0xF0, 0x00, 0x2F, 0xE6, 0x0F, 0x4F]
-    -- Check Right (bit 0)
+    -- Read D-pad (low nibble: b0=R, b1=L) and Buttons (high nibble: b4=A, b5=B) into B
+    |>.emit [0x3E, 0x20, 0xE0, 0x00, 0xF0, 0x00, 0xF0, 0x00, 0x2F, 0xE6, 0x0F, 0x47]
+    |>.emit [0x3E, 0x10, 0xE0, 0x00, 0xF0, 0x00, 0xF0, 0x00, 0x2F, 0xE6, 0x0F, 0xCB, 0x37]
+    |>.emit [0xB0, 0x47]                      -- B = curPad (active-high: b0=R,b1=L,b4=A,b5=B)
+    -- Rising-edge debounce: C = curPad & ~prevPad; prevPad = curPad
+    |>.emit (0xFA :: u16le wramPrevPad)
+    |>.emit [0x2F, 0xA0, 0x4F]                -- C = edge
+    |>.emit [0x78] |>.emit (0xEA :: u16le wramPrevPad)
+    -- Check Right (bit 0 of C)
     |>.emit [0xCB, 0x41]                      -- BIT 0, C
     |>.jrZ "chk_left"
     |>.emit (0xFA :: u16le wramCurPage)
@@ -1237,26 +1281,45 @@ private def emitDrawAndLoop (b0 : Builder) : Builder :=
     |>.emit [0x3D]
     |>.emit (0xEA :: u16le wramCurPage)
     |>.lbl "pg_redraw"
+    |>.emit [0xAF, 0xE0, 0x40]                -- LCD off during VBlank for clean hardware VRAM write
     |>.callLbl "load_active_slot"
     |>.callLbl "draw_page"
+    |>.emit [0x3E, 0x91, 0xE0, 0x40]          -- LCD back on
     |>.jp "main_loop"
-    -- Read Buttons (0x10 -> low nibble active-low: b0=A, b1=B)
+    -- Check Buttons (b4=A, b5=B in C)
     |>.lbl "chk_btns"
-    |>.emit [0x3E, 0x10, 0xE0, 0x00, 0xF0, 0x00, 0xF0, 0x00, 0x2F, 0xE6, 0x0F, 0x4F]
-    |>.emit [0xCB, 0x41]                      -- BIT 0, C (BTN_A)
+    |>.emit [0xCB, 0x61]                      -- BIT 4, C (BTN_A)
     |>.jrZ "chk_btn_b"
     |>.callAddr addrApprovalGate              -- formally verified multi-page approval gate!
     |>.jpC "main_loop"
+    -- Real on-device Ed25519 signing!
+    |>.emit [0xF3]                            -- DI during crypto
+    |>.emit [0x3E, 0x51]                      -- status = 0x51 (SIGNING)
+    |>.emit (0xEA :: u16le wramStatus)
+    |>.emit [0xAF, 0xE0, 0x40]
+    |>.callLbl "draw_status_row"              -- displays SIGNING ED25519...
+    |>.emit [0x3E, 0x91, 0xE0, 0x40]
+    -- Call clean-room 8-bit LR35902 RFC 8032 Ed25519 signer (HL=0x4000, BC=txLen -> sig @ 0xC100)
+    |>.emit (0x21 :: u16le addrTxPayload)
+    |>.emit (0xFA :: u16le addrTxLen) |>.emit [0x4F]
+    |>.emit (0xFA :: u16le (addrTxLen + 1)) |>.emit [0x47]
+    |>.callLbl "ed25519_sign"
+    -- Mark approved & signed (0xA1), display signature hex on screen
     |>.emit [0x3E, 0xA1]
     |>.emit (0xEA :: u16le wramStatus)
+    |>.emit [0xAF, 0xE0, 0x40]
     |>.callLbl "draw_status_row"
+    |>.emit [0x3E, 0x91, 0xE0, 0x40]
+    |>.emit [0x3E, 0x01, 0xE0, 0xFF, 0xFB]    -- re-enable VBlank
     |>.jp "main_loop"
     |>.lbl "chk_btn_b"
-    |>.emit [0xCB, 0x49]                      -- BIT 1, C (BTN_B)
+    |>.emit [0xCB, 0x69]                      -- BIT 5, C (BTN_B)
     |>.jpZ "main_loop"
     |>.emit [0x3E, 0xB0]
     |>.emit (0xEA :: u16le wramStatus)
+    |>.emit [0xAF, 0xE0, 0x40]
     |>.callLbl "draw_status_row"
+    |>.emit [0x3E, 0x91, 0xE0, 0x40]
     |>.jp "main_loop"
 
 /-- Draw the active page body (rows 6..12), page indicator on row 3, and footer rows 14 & 16. -/
@@ -1429,10 +1492,18 @@ private def emitDrawPage (b0 : Builder) : Builder :=
     |>.emit (0x21 :: u16le (tilemapAddr 16 1))
     |>.ldDE_lbl "str_foot_lock" |>.jp "draw_str_de"
     |>.lbl "dsr_chk_a1"
-    |>.emit [0xFE, 0xA1] |>.jrNZ "dsr_chk_b0"
-    |>.ldDE_lbl "str_st_approved" |>.callLbl "draw_str_de"
+    |>.emit [0xFE, 0xA1] |>.jrNZ "dsr_chk_51"
+    |>.ldDE_lbl "str_st_signed" |>.callLbl "draw_str_de"
     |>.emit (0x21 :: u16le (tilemapAddr 16 1))
-    |>.ldDE_lbl "str_foot_done" |>.jp "draw_str_de"
+    |>.ldDE_lbl "str_sig_pfx" |>.callLbl "draw_str_de"
+    |>.emit (0x11 :: u16le wramSigOut)
+    |>.emit [0x06, 8]
+    |>.jp "draw_hex_de_b"
+    |>.lbl "dsr_chk_51"
+    |>.emit [0xFE, 0x51] |>.jrNZ "dsr_chk_b0"
+    |>.ldDE_lbl "str_st_signing" |>.callLbl "draw_str_de"
+    |>.emit (0x21 :: u16le (tilemapAddr 16 1))
+    |>.ldDE_lbl "str_foot_wait" |>.jp "draw_str_de"
     |>.lbl "dsr_chk_b0"
     |>.emit [0xFE, 0xB0] |>.jrNZ "dsr_inv"
     |>.ldDE_lbl "str_st_rejected" |>.callLbl "draw_str_de"
@@ -1632,7 +1703,10 @@ private def emitStaticData (b0 : Builder) : Builder :=
     |>.lbl "str_err_invalid"   |>.emit (encodeStr "ERR: INVALID TX!")
     |>.lbl "str_err_signer"    |>.emit (encodeStr "ERR: NOT A SIGNER")
     |>.lbl "str_sign_locked"   |>.emit (encodeStr "APPROVAL LOCKED")
-    |>.lbl "str_st_approved"   |>.emit (encodeStr "STATUS: APPROVED!")
+    |>.lbl "str_st_signed"     |>.emit (encodeStr "SIGNED! ED25519")
+    |>.lbl "str_st_signing"    |>.emit (encodeStr "SIGNING ED25519...")
+    |>.lbl "str_sig_pfx"       |>.emit (encodeStr "S:")
+    |>.lbl "str_foot_wait"     |>.emit (encodeStr "COMPUTING ON CPU")
     |>.lbl "str_st_rejected"   |>.emit (encodeStr "STATUS: REJECTED!")
     |>.lbl "str_foot_ready"    |>.emit (encodeStr "ALL PAGES VIEWED")
     |>.lbl "str_foot_lock"     |>.emit (encodeStr "VIEW ALL TO SIGN")
@@ -1671,18 +1745,24 @@ def buildMainProgram : List UInt8 :=
   let b := emitDrawHelpers b
   let b := emitFormatSol b
   let b := emitStaticData b
+  let b := emitSha512 b
+  let b := emitField25519 b
+  let b := emitEd25519Sign b
   b.resolve
 
-/-- Build a complete 32 KB MBC0 `.gb` cartridge embedding `txPayload` at `0x4000`
-and the 32-byte `walletPubkey` at `0x3FDC..0x3FFB`. -/
-def buildSignerRom (txPayload walletPubkey : ByteArray) : ByteArray :=
+/-- Build a complete 32 KB MBC0 `.gb` cartridge (DMG + GBC/ModRetro Chromatic dual-mode `$80`)
+embedding `txPayload` at `0x4000..0x4FFF`, the 32-byte `walletSeed` at `0x3FBC..0x3FDB`,
+the 32-byte `walletPubkey` at `0x3FDC..0x3FFB`, the 1 KB quarter-square table at `0x3A00..0x3DFF`,
+and the 12,288 B precomputed Ed25519 basepoint comb at `0x5000..0x7FFF`. -/
+def buildSignerRomWithSeed (txPayload walletPubkey walletSeed : ByteArray) : ByteArray :=
   let base := ByteArray.mk (Array.replicate romSize (0 : UInt8))
   let r1 := patchBytes base 0x0040 [0xD9]
   let r2 := patchBytes r1 0x0100 (0x00 :: 0xC3 :: u16le addrMain)
   let r3 := patchBytes r2 0x0104 nintendoLogo
   let titleBytes := "LEAN-GB SIGNER".toList.map (fun c => UInt8.ofNat c.toNat)
   let r4 := patchBytes r3 0x0134 titleBytes
-  let r5 := patchBytes r4 0x0147 [0x00, 0x00, 0x00]
+  let r4b := patchBytes r4 0x0143 [0x80]  -- DMG + GBC/ModRetro Chromatic dual-mode
+  let r5 := patchBytes r4b 0x0147 [0x00, 0x00, 0x00]
   let r6 := patchBytes r5 addrVersionDispatch emitVersionDispatch
   let r7 := patchBytes r6 addrConfigMaskCheck emitConfigMaskCheck
   let r8 := patchBytes r7 addrCheckedAdvance emitCheckedAdvance
@@ -1690,11 +1770,19 @@ def buildSignerRom (txPayload walletPubkey : ByteArray) : ByteArray :=
   let r10 := patchBytes r9 addrCompactU16 emitCompactU16
   let r11 := patchBytes r10 addrApprovalGate emitApprovalGate
   let r12 := patchBytes r11 addrMain buildMainProgram
+  let r13 := patchBytes r12 addrQuarterSquare quarterSquareTable
+  let slen := min walletSeed.size 32
+  let r14 := patchByteArray r13 addrWalletSeed (walletSeed.extract 0 slen)
   let wlen := min walletPubkey.size 32
-  let r13 := patchByteArray r12 addrWalletPubkey (walletPubkey.extract 0 wlen)
-  let len := min txPayload.size (romSize - addrTxPayload)
-  let r14 := patchBytes r13 addrTxLen (u16le len)
-  let r15 := patchByteArray r14 addrTxPayload (txPayload.extract 0 len)
-  finalizeHeader (normalizeRomSize r15)
+  let r15 := patchByteArray r14 addrWalletPubkey (walletPubkey.extract 0 wlen)
+  let len := min txPayload.size maxTxPayloadLen
+  let r16 := patchBytes r15 addrTxLen (u16le len)
+  let r17 := patchByteArray r16 addrTxPayload (txPayload.extract 0 len)
+  let r18 := patchByteArray r17 addrCombTable ed25519CombTable
+  finalizeHeader (normalizeRomSize r18)
+
+/-- Build a 32 KB `.gb` cartridge using the default RFC 8032 test seed. -/
+def buildSignerRom (txPayload walletPubkey : ByteArray) : ByteArray :=
+  buildSignerRomWithSeed txPayload walletPubkey defaultWalletSeed
 
 end LeanGB.SignerRom

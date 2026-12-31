@@ -1,5 +1,9 @@
 import LeanGB.Lr35902
 import LeanGB.SolanaTx
+import LeanGB.Sha512Rom
+import LeanGB.Field25519Rom
+import LeanGB.Ed25519Tables
+import LeanGB.Ed25519SignRom
 import LeanGB.SignerRom
 import LeanGB.Proofs
 import LeanGB.ProofsByte

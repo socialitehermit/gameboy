@@ -8,7 +8,8 @@
       "hexFile": "tx_v2_pq.hex",
       "romFile": "signer_v2_pq.gb",
       "msgLen": 164,
-      "walletHex": "97206f1892eded02b24ac0658124fee0575f620432dfe03b29d2c798c9c0bc7c",
+      "seedHex": "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
+      "walletHex": "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
       "walletName": "pqPayer",
       "verTag": 3,
       "progKind": 1,
@@ -23,7 +24,8 @@
         },
         {
           "joy": 16,
-          "expectStatus": 161
+          "expectStatus": 161,
+          "signEd25519": true
         }
       ]
     },
@@ -32,7 +34,8 @@
       "hexFile": "tx_v1.hex",
       "romFile": "signer_v1.gb",
       "msgLen": 160,
-      "walletHex": "42474c51565b60656a6f74797e83888d92979ca1a6abb0b5babfc4c9ced3d8dd",
+      "seedHex": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+      "walletHex": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
       "walletName": "legacyPayer",
       "verTag": 2,
       "progKind": 1,
@@ -56,7 +59,8 @@
       "hexFile": "tx_legacy_multi_danger.hex",
       "romFile": "signer_legacy_multi_danger.gb",
       "msgLen": 236,
-      "walletHex": "42474c51565b60656a6f74797e83888d92979ca1a6abb0b5babfc4c9ced3d8dd",
+      "seedHex": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+      "walletHex": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
       "walletName": "legacyPayer",
       "verTag": 0,
       "progKind": 13,
@@ -89,6 +93,13 @@
           "expectTo": true
         },
         {
+          "joy": 0,
+          "expectStatus": 1,
+          "expectPage": 1,
+          "expectMaxViewed": 1,
+          "expectDanger": 1
+        },
+        {
           "joy": 1,
           "expectStatus": 1,
           "expectPage": 2,
@@ -102,7 +113,8 @@
           "expectStatus": 161,
           "expectPage": 2,
           "expectMaxViewed": 2,
-          "expectDanger": 1
+          "expectDanger": 1,
+          "signEd25519": true
         }
       ]
     },
@@ -111,7 +123,8 @@
       "hexFile": "tx_v0_alt.hex",
       "romFile": "signer_v0_alt.gb",
       "msgLen": 236,
-      "walletHex": "42474c51565b60656a6f74797e83888d92979ca1a6abb0b5babfc4c9ced3d8dd",
+      "seedHex": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+      "walletHex": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
       "walletName": "legacyPayer",
       "verTag": 1,
       "progKind": 16,
@@ -138,7 +151,8 @@
           "joy": 16,
           "expectStatus": 161,
           "expectPage": 1,
-          "expectMaxViewed": 1
+          "expectMaxViewed": 1,
+          "signEd25519": true
         }
       ]
     },
@@ -147,7 +161,8 @@
       "hexFile": "tx_attack_badmask.hex",
       "romFile": "signer_attack_badmask.gb",
       "msgLen": 164,
-      "walletHex": "97206f1892eded02b24ac0658124fee0575f620432dfe03b29d2c798c9c0bc7c",
+      "seedHex": "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
+      "walletHex": "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
       "walletName": "pqPayer",
       "verTag": 3,
       "progKind": 255,
@@ -171,7 +186,8 @@
       "hexFile": "tx_attack_trailing.hex",
       "romFile": "signer_attack_trailing.gb",
       "msgLen": 165,
-      "walletHex": "97206f1892eded02b24ac0658124fee0575f620432dfe03b29d2c798c9c0bc7c",
+      "seedHex": "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
+      "walletHex": "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
       "walletName": "pqPayer",
       "verTag": 3,
       "progKind": 255,
@@ -195,7 +211,8 @@
       "hexFile": "tx_attack_notsigner.hex",
       "romFile": "signer_attack_notsigner.gb",
       "msgLen": 164,
-      "walletHex": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+      "seedHex": "c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7",
+      "walletHex": "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025",
       "walletName": "rfc8032Pubkey",
       "verTag": 3,
       "progKind": 1,

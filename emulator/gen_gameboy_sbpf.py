@@ -14,10 +14,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "common"))
 from sbpf import Asm
 
 from constants import (
-    MAGIC_U64, ROM_SIZE, STATE_SIZE,
+    MAGIC_U64, ROM_SIZE, MAX_ROM_SIZE, STATE_SIZE,
     OFF_MAGIC, OFF_C, OFF_B, OFF_BC, OFF_E, OFF_D, OFF_DE,
     OFF_L, OFF_H, OFF_HL, OFF_F, OFF_A, OFF_AF, OFF_SP, OFF_PC,
     OFF_IME, OFF_HALTED, OFF_EI_DELAY, OFF_JOYP_SEL,
+    OFF_ROM_BANK, OFF_KEY1,
     OFF_LY, OFF_LYC, OFF_DIV, OFF_TIMA, OFF_TMA, OFF_TAC, OFF_IF, OFF_IE,
     OFF_LCDC, OFF_STAT, OFF_SCY, OFF_SCX, OFF_BGP, OFF_OBP0, OFF_OBP1,
     OFF_WY, OFF_WX, OFF_JOYP_STATE, OFF_DIV_COUNTER, OFF_TIMA_COUNTER,
@@ -40,6 +41,7 @@ H_RENDER_PPU    = 8
 H_IN_VBLANK_ISR = 16
 H_HALT_FF       = 24
 H_MEMCMP_RES    = 32
+H_NUM_BANKS     = 40
 
 HEAP_BGP_LUT    = 0x300000100  # 256 B: 4-pixel raw 2bpp -> 4-pixel BGP-mapped 2bpp
 HEAP_BG_RAW     = 0x300000400  # 5,760 B: raw 2bpp BG/Window colors for OAM BG-priority bit 7
@@ -110,7 +112,7 @@ def build_gameboy_elf() -> bytes:
         assert dst != 8 and tmp != 8
         lbl_slow = uid("f8_s")
         lbl_done = uid("f8_d")
-        a.jge_i(8, 0x8000, lbl_slow)
+        a.jge_i(8, 0x4000, lbl_slow)
         a.mov64_r(tmp, 6); a.add64_r(tmp, 8)
         a.ldxb(dst, tmp, 0)
         a.add64_i(8, 1); a.and64_i(8, 0xFFFF)
@@ -128,7 +130,7 @@ def build_gameboy_elf() -> bytes:
         assert dst != 8 and tmp != 8
         lbl_slow = uid("f16_s")
         lbl_done = uid("f16_d")
-        a.jge_i(8, 0x7FFF, lbl_slow)
+        a.jge_i(8, 0x3FFF, lbl_slow)
         a.mov64_r(tmp, 6); a.add64_r(tmp, 8)
         a.ldxh(dst, tmp, 0)
         a.add64_i(8, 2)
@@ -219,13 +221,18 @@ def build_gameboy_elf() -> bytes:
     # =========================================================================
     a.label("ix_write_rom")
     a.ldxdw(0, 10, STK_A0_WR); a.jeq_i(0, 0, "err_bad_acct")
-    a.ldxdw(8, 10, STK_A0_LEN); a.jlt_i(8, ROM_SIZE, "err_bad_acct")
+    a.ldxdw(0, 10, STK_A0_LEN); a.jlt_i(0, ROM_SIZE, "err_bad_acct")
+    a.jgt_i(0, MAX_ROM_SIZE, "wrom_cap")
+    a.ja("wrom_limit_ok")
+    a.label("wrom_cap")
+    a.mov64_i(0, MAX_ROM_SIZE)
+    a.label("wrom_limit_ok")
     a.jlt_i(3, 5, "err_bad_ix")
     a.ldxw(4, 2, 1)
     a.sub64_i(3, 5)
-    a.jgt_i(4, ROM_SIZE, "err_bad_ix")
+    a.jgt_r(4, 0, "err_bad_ix")
     a.mov64_r(5, 4); a.add64_r(5, 3)
-    a.jgt_i(5, ROM_SIZE, "err_bad_ix")
+    a.jgt_r(5, 0, "err_bad_ix")
     a.jeq_i(3, 0, "wrom_done")
     a.ldxdw(1, 10, STK_A0_PTR); a.add64_r(1, 4)
     a.add64_i(2, 5)
@@ -239,6 +246,8 @@ def build_gameboy_elf() -> bytes:
     a.label("ix_init")
     a.ldxdw(0, 10, STK_NUM_ACCT); a.jlt_i(0, 2, "err_bad_acct")
     a.ldxdw(0, 10, STK_A0_LEN); a.jlt_i(0, ROM_SIZE, "err_bad_acct")
+    a.jgt_i(0, MAX_ROM_SIZE, "err_bad_acct")
+    a.mov64_r(1, 0); a.and64_i(1, 0x3FFF); a.jne_i(1, 0, "err_bad_acct")
     a.ldxdw(0, 10, STK_A1_PTR); a.jeq_i(0, 0, "err_bad_acct")
     a.ldxdw(0, 10, STK_A1_WR);  a.jeq_i(0, 0, "err_bad_acct")
     a.ldxdw(0, 10, STK_A1_LEN); a.jlt_i(0, STATE_SIZE, "err_bad_acct")
@@ -287,6 +296,8 @@ def build_gameboy_elf() -> bytes:
     a.stb(7, OFF_BGP,  DMG_INIT_BGP)
     a.stb(7, OFF_OBP0, DMG_INIT_OBP0)
     a.stb(7, OFF_OBP1, DMG_INIT_OBP1)
+    a.stb(7, OFF_ROM_BANK, 1)
+    a.stb(7, OFF_KEY1, 0)
     a.stb(7, OFF_INITIALIZED, 1)
     a.mov64_i(0, 0); a.exit()
 
@@ -314,7 +325,9 @@ def build_gameboy_elf() -> bytes:
     a.ldxh(9, 2, 2)                                # r9 = max_insns (PINNED steps_left)
     a.ldxb(4, 2, 4)                                # r4 = render_ppu
 
+    a.ldxdw(0, 10, STK_A0_LEN); a.rsh64_i(0, 14)
     a.lddw(5, HEAP_META)
+    a.stxdw(5, H_NUM_BANKS, 0)
     a.stxdw(5, H_MAX_INSNS, 9)
     a.stxdw(5, H_RENDER_PPU, 4)
     a.stdw(5, H_IN_VBLANK_ISR, 0)
@@ -349,7 +362,7 @@ def build_gameboy_elf() -> bytes:
 
     a.sub64_i(9, 1)
 
-    a.jge_i(8, 0x8000, "fetch_op_slow")
+    a.jge_i(8, 0x4000, "fetch_op_slow")
     a.mov64_r(0, 6); a.add64_r(0, 8)
     a.ldxb(0, 0, 0)
     a.add64_i(8, 1); a.and64_i(8, 0xFFFF)
@@ -488,7 +501,14 @@ def build_gameboy_elf() -> bytes:
     a.jeq_i(0, 0x18, "op_jr")
     a.jge_i(0, 0x20, "op_jr_cc")
     a.jeq_i(0, 0x08, "op_ld_a16_sp")
-    # 0x10 STOP
+    # 0x10 STOP: GBC KEY1 armed speed switch flips bit 7 and clears bit 0
+    a.ldxb(1, 7, OFF_KEY1)
+    a.and64_i(1, 1)
+    a.jeq_i(1, 0, "stop_done")
+    a.ldxb(2, 7, OFF_KEY1)
+    a.xor64_i(2, 0x80); a.and64_i(2, 0x80)
+    a.stxb(7, OFF_KEY1, 2)
+    a.label("stop_done")
     a.add64_i(8, 1); a.and64_i(8, 0xFFFF); a.ja("cpu_loop")
 
     a.label("op_jr")
@@ -1143,8 +1163,19 @@ def build_gameboy_elf() -> bytes:
     a.label("fn_read8")
     a.and64_i(1, 0xFFFF)
     a.jge_i(1, 0x8000, "r8_hi")
-    # ROM 0x0000..0x7FFF
+    # ROM 0x0000..0x3FFF (bank 0 fixed)
+    a.jge_i(1, 0x4000, "r8_rom_bank")
     a.add64_r(1, 6); a.ldxb(0, 1, 0); a.exit()
+    # ROM 0x4000..0x7FFF (MBC1 banked)
+    a.label("r8_rom_bank")
+    a.ldxb(2, 7, OFF_ROM_BANK)
+    a.lddw(5, HEAP_META); a.ldxdw(3, 5, H_NUM_BANKS)
+    a.mod64_r(2, 3)
+    a.lsh64_i(2, 14)
+    a.sub64_i(1, 0x4000)
+    a.add64_r(1, 2)
+    a.add64_r(1, 6)
+    a.ldxb(0, 1, 0); a.exit()
     a.label("r8_hi")
     a.jge_i(1, 0xC000, "r8_c0")
     a.jge_i(1, 0xA000, "r8_ff")
@@ -1194,6 +1225,7 @@ def build_gameboy_elf() -> bytes:
     a.jeq_i(1, 0xFF05, "r8_tima")
     a.jeq_i(1, 0xFF06, "r8_tma")
     a.jeq_i(1, 0xFF07, "r8_tac")
+    a.jeq_i(1, 0xFF4D, "r8_key1")
     a.mov64_i(0, 0xFF); a.exit()
 
     a.label("r8_joyp")
@@ -1233,13 +1265,18 @@ def build_gameboy_elf() -> bytes:
     a.label("r8_tima"); a.ldxb(0, 7, OFF_TIMA); a.exit()
     a.label("r8_tma");  a.ldxb(0, 7, OFF_TMA); a.exit()
     a.label("r8_tac");  a.ldxb(0, 7, OFF_TAC); a.or64_i(0, 0xF8); a.exit()
+    a.label("r8_key1")                             # GBC KEY1: 0xFF on DMG, state|0x7E on CGB
+    a.ldxb(2, 6, 0x0143); a.and64_i(2, 0x80); a.jeq_i(2, 0, "r8_key1_ff")
+    a.ldxb(0, 7, OFF_KEY1); a.or64_i(0, 0x7E); a.exit()
+    a.label("r8_key1_ff")
+    a.mov64_i(0, 0xFF); a.exit()
 
     # =========================================================================
     # HELPER: fn_write8(r1=addr, r2=val)
     # =========================================================================
     a.label("fn_write8")
     a.and64_i(1, 0xFFFF); a.and64_i(2, 0xFF)
-    a.jlt_i(1, 0x8000, "w8_ret")                   # ignore ROM writes
+    a.jlt_i(1, 0x8000, "w8_rom")
     a.jge_i(1, 0xC000, "w8_c0")
     a.jge_i(1, 0xA000, "w8_ret")                   # ignore ext RAM writes
     # VRAM 0x8000..0x9FFF
@@ -1257,6 +1294,23 @@ def build_gameboy_elf() -> bytes:
     a.jge_i(1, 0xFEA0, "w8_ret")
     # OAM 0xFE00..0xFE9F
     a.sub64_i(1, 0xFE00 - OFF_OAM); a.add64_r(1, 7); a.stxb(1, 0, 2); a.exit()
+    # MBC1 5-bit ROM bank register at 0x2000..0x3FFF (only if cart type 1/2/3 and >2 banks)
+    a.label("w8_rom")
+    a.jlt_i(1, 0x2000, "w8_ret")
+    a.jge_i(1, 0x4000, "w8_ret")
+    a.ldxb(3, 6, 0x0147)
+    a.jlt_i(3, 1, "w8_ret")
+    a.jgt_i(3, 3, "w8_ret")
+    a.lddw(5, HEAP_META); a.ldxdw(4, 5, H_NUM_BANKS)
+    a.jle_i(4, 2, "w8_ret")
+    a.and64_i(2, 0x1F)
+    a.jne_i(2, 0, "w8_rom_nz")
+    a.mov64_i(2, 1)
+    a.label("w8_rom_nz")
+    a.mod64_r(2, 4)
+    a.stxb(7, OFF_ROM_BANK, 2)
+    a.exit()
+
     a.label("w8_ret")
     a.exit()
 
@@ -1286,6 +1340,7 @@ def build_gameboy_elf() -> bytes:
     a.jeq_i(1, 0xFF05, "w8_tima")
     a.jeq_i(1, 0xFF06, "w8_tma")
     a.jeq_i(1, 0xFF07, "w8_tac")
+    a.jeq_i(1, 0xFF4D, "w8_key1")
     a.exit()
 
     a.label("w8_joyp"); a.and64_i(2, 0x30); a.stxb(7, OFF_JOYP_SEL, 2); a.exit()
@@ -1304,6 +1359,10 @@ def build_gameboy_elf() -> bytes:
     a.label("w8_obp1"); a.stxb(7, OFF_OBP1, 2); a.exit()
     a.label("w8_wy");   a.stxb(7, OFF_WY, 2); a.exit()
     a.label("w8_wx");   a.stxb(7, OFF_WX, 2); a.exit()
+    a.label("w8_key1")                             # GBC KEY1: arm speed switch bit 0 if CGB-capable
+    a.ldxb(3, 6, 0x0143); a.and64_i(3, 0x80); a.jeq_i(3, 0, "w8_ret")
+    a.ldxb(3, 7, OFF_KEY1); a.and64_i(3, 0x80)
+    a.and64_i(2, 0x01); a.or64_r(3, 2); a.stxb(7, OFF_KEY1, 3); a.exit()
 
     # OAM DMA (0xFF46): fast 160-byte sol_memcpy_ into StateAcct.OAM!
     a.label("w8_dma")
@@ -1317,7 +1376,17 @@ def build_gameboy_elf() -> bytes:
     a.label("dma_ff")
     a.mov64_i(2, 0xFF); a.syscall("sol_memset_"); a.exit()
     a.label("dma_rom")
-    a.lsh64_i(2, 8); a.add64_r(2, 6); a.syscall("sol_memcpy_"); a.exit()
+    a.lsh64_i(2, 8)
+    a.jge_i(2, 0x4000, "dma_rom_bank")
+    a.add64_r(2, 6); a.syscall("sol_memcpy_"); a.exit()
+    a.label("dma_rom_bank")
+    a.ldxb(4, 7, OFF_ROM_BANK)
+    a.lddw(5, HEAP_META); a.ldxdw(5, 5, H_NUM_BANKS)
+    a.mod64_r(4, 5)
+    a.lsh64_i(4, 14)
+    a.sub64_i(2, 0x4000)
+    a.add64_r(2, 4); a.add64_r(2, 6)
+    a.syscall("sol_memcpy_"); a.exit()
     a.label("dma_vram")
     a.sub64_i(2, 0x80); a.lsh64_i(2, 8); a.add64_i(2, OFF_VRAM); a.add64_r(2, 7)
     a.syscall("sol_memcpy_"); a.exit()

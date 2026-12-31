@@ -4,8 +4,9 @@
 MAGIC_BYTES = b"GBDMG001"
 MAGIC_U64 = int.from_bytes(MAGIC_BYTES, "little")
 
-# Account minimum sizes
-ROM_SIZE = 32768  # 32 KB standard MBC0 .gb ROM (0x0000..0x7FFF)
+# Account minimum/maximum sizes
+ROM_SIZE = 32768      # 32 KB minimum .gb ROM (MBC0 or MBC1)
+MAX_ROM_SIZE = 524288 # 512 KB maximum (32 banks of 16 KB)
 
 # StateAcct layout (all offsets fit in signed i16 <= 32767!)
 HDR_SIZE = 128
@@ -48,7 +49,8 @@ OFF_OBP1         = 38   # u8 (0xFF49)
 OFF_WY           = 39   # u8 (0xFF4A)
 OFF_WX           = 40   # u8 (0xFF4B)
 OFF_JOYP_STATE   = 41   # u8 (active-high: b0=R, b1=L, b2=U, b3=D, b4=A, b5=B, b6=Sel, b7=Start)
-OFF_RESERVED_42  = 42   # u16
+OFF_ROM_BANK     = 42   # u8 (active MBC1 ROM bank for 0x4000..0x7FFF, init 1)
+OFF_KEY1         = 43   # u8 (GBC KEY1 0xFF4D: bit7=current speed, bit0=armed switch)
 OFF_DIV_COUNTER  = 44   # u16 (high byte = DIV)
 OFF_TIMA_COUNTER = 46   # u16
 OFF_FRAME_COUNT  = 48   # u64

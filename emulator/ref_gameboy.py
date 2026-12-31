@@ -7,10 +7,11 @@ from pathlib import Path
 from PIL import Image
 
 from constants import (
-    MAGIC_BYTES, MAGIC_U64, ROM_SIZE, STATE_SIZE,
+    MAGIC_BYTES, MAGIC_U64, ROM_SIZE, MAX_ROM_SIZE, STATE_SIZE,
     OFF_MAGIC, OFF_C, OFF_B, OFF_BC, OFF_E, OFF_D, OFF_DE,
     OFF_L, OFF_H, OFF_HL, OFF_F, OFF_A, OFF_AF, OFF_SP, OFF_PC,
     OFF_IME, OFF_HALTED, OFF_EI_DELAY, OFF_JOYP_SEL,
+    OFF_ROM_BANK, OFF_KEY1,
     OFF_LY, OFF_LYC, OFF_DIV, OFF_TIMA, OFF_TMA, OFF_TAC, OFF_IF, OFF_IE,
     OFF_LCDC, OFF_STAT, OFF_SCY, OFF_SCX, OFF_BGP, OFF_OBP0, OFF_OBP1,
     OFF_WY, OFF_WX, OFF_JOYP_STATE, OFF_DIV_COUNTER, OFF_TIMA_COUNTER,
@@ -68,7 +69,9 @@ class RefGameBoy:
         struct.pack_into("<Q", self.state, off, v & 0xFFFFFFFFFFFFFFFF)
 
     def init(self) -> int:
-        if len(self.rom) < ROM_SIZE or len(self.state) < STATE_SIZE:
+        n_rom = len(self.rom)
+        if (n_rom < ROM_SIZE or n_rom > MAX_ROM_SIZE or (n_rom & 0x3FFF) != 0
+                or len(self.state) < STATE_SIZE):
             return ERR_BAD_ACCT
         if bytes(self.rom[0x0104:0x0134]) != NINTENDO_LOGO:
             return ERR_BAD_ROM
@@ -89,13 +92,19 @@ class RefGameBoy:
         self._s8(OFF_BGP, DMG_INIT_BGP)
         self._s8(OFF_OBP0, DMG_INIT_OBP0)
         self._s8(OFF_OBP1, DMG_INIT_OBP1)
+        self._s8(OFF_ROM_BANK, 1)
+        self._s8(OFF_KEY1, 0)
         self._s8(OFF_INITIALIZED, 1)
         return 0
 
     def read8(self, addr: int, executed: int = 0) -> int:
         addr &= 0xFFFF
         if addr < 0x8000:
-            return self.rom[addr]
+            if addr < 0x4000:
+                return self.rom[addr]
+            num_banks = len(self.rom) >> 14
+            bank = self.state[OFF_ROM_BANK] % num_banks
+            return self.rom[(bank << 14) + (addr - 0x4000)]
         if addr < 0xA000:
             return self.state[OFF_VRAM + (addr - 0x8000)]
         if addr < 0xC000:
@@ -118,6 +127,13 @@ class RefGameBoy:
         addr &= 0xFFFF
         val &= 0xFF
         if addr < 0x8000:
+            if 0x2000 <= addr < 0x4000 and self.rom[0x0147] in (1, 2, 3):
+                num_banks = len(self.rom) >> 14
+                if num_banks > 2:
+                    b = val & 0x1F
+                    if b == 0:
+                        b = 1
+                    self.state[OFF_ROM_BANK] = b % num_banks
             return
         if addr < 0xA000:
             self.state[OFF_VRAM + (addr - 0x8000)] = val
@@ -171,6 +187,10 @@ class RefGameBoy:
         if addr == 0xFF49: return self.state[OFF_OBP1]
         if addr == 0xFF4A: return self.state[OFF_WY]
         if addr == 0xFF4B: return self.state[OFF_WX]
+        if addr == 0xFF4D:  # GBC KEY1
+            if (self.rom[0x0143] & 0x80) != 0:
+                return self.state[OFF_KEY1] | 0x7E
+            return 0xFF
         return 0xFF
 
     def _write_io(self, addr: int, val: int):
@@ -192,7 +212,13 @@ class RefGameBoy:
         elif addr == 0xFF46:  # OAM DMA (160 B from val<<8 -> OAM)
             if val < 0x80:
                 src = val << 8
-                self.state[OFF_OAM : OFF_OAM + 160] = self.rom[src : src + 160]
+                if src < 0x4000:
+                    self.state[OFF_OAM : OFF_OAM + 160] = self.rom[src : src + 160]
+                else:
+                    num_banks = len(self.rom) >> 14
+                    bank = self.state[OFF_ROM_BANK] % num_banks
+                    base = (bank << 14) + (src - 0x4000)
+                    self.state[OFF_OAM : OFF_OAM + 160] = self.rom[base : base + 160]
             elif val < 0xA0:
                 src = OFF_VRAM + ((val - 0x80) << 8)
                 self.state[OFF_OAM : OFF_OAM + 160] = self.state[src : src + 160]
@@ -209,6 +235,9 @@ class RefGameBoy:
         elif addr == 0xFF49: self.state[OFF_OBP1] = val
         elif addr == 0xFF4A: self.state[OFF_WY] = val
         elif addr == 0xFF4B: self.state[OFF_WX] = val
+        elif addr == 0xFF4D:  # GBC KEY1
+            if (self.rom[0x0143] & 0x80) != 0:
+                self.state[OFF_KEY1] = (self.state[OFF_KEY1] & 0x80) | (val & 0x01)
 
     def step_frame(self, joypad_mask: int, max_insns: int, render_ppu: int = 1) -> int:
         if self._u64(OFF_MAGIC) != MAGIC_U64 or self.state[OFF_INITIALIZED] != 1:
@@ -233,7 +262,7 @@ class RefGameBoy:
 
         def fetch8() -> int:
             nonlocal pc
-            b = self.rom[pc] if pc < 0x8000 else self.read8(pc, executed)
+            b = self.rom[pc] if pc < 0x4000 else self.read8(pc, executed)
             pc = (pc + 1) & 0xFFFF
             return b
 
@@ -432,6 +461,8 @@ class RefGameBoy:
                         self.write8(a16, sp & 0xFF)
                         self.write8((a16 + 1) & 0xFFFF, (sp >> 8) & 0xFF)
                     elif op == 0x10:  # STOP
+                        if (self.state[OFF_KEY1] & 1) != 0:
+                            self.state[OFF_KEY1] = (self.state[OFF_KEY1] ^ 0x80) & 0x80
                         fetch8()
                     elif op == 0x18:  # JR r8
                         u = fetch8()

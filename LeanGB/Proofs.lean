@@ -10,15 +10,16 @@ open LeanGB.SignerRom
 
 /-! ## 1. Cartridge Size & Header Checksum Proofs -/
 
-theorem rom_size_32768 (txPayload walletPubkey : ByteArray) :
-    (buildSignerRom txPayload walletPubkey).size = 32768 := by
-  unfold buildSignerRom
+theorem rom_size_32768 (txPayload walletPubkey walletSeed : ByteArray) :
+    (buildSignerRomWithSeed txPayload walletPubkey walletSeed).size = 32768 := by
+  unfold buildSignerRomWithSeed
   rw [finalizeHeader_size, normalizeRomSize_size]
   rfl
 
-theorem rom_header_checksum_ok (txPayload walletPubkey : ByteArray) :
-    calcHeaderChecksum (buildSignerRom txPayload walletPubkey) = (buildSignerRom txPayload walletPubkey).get! 0x014D := by
-  unfold buildSignerRom
+theorem rom_header_checksum_ok (txPayload walletPubkey walletSeed : ByteArray) :
+    calcHeaderChecksum (buildSignerRomWithSeed txPayload walletPubkey walletSeed) =
+      (buildSignerRomWithSeed txPayload walletPubkey walletSeed).get! 0x014D := by
+  unfold buildSignerRomWithSeed
   exact finalizeHeader_header_checksum _ (by rw [normalizeRomSize_size]; decide)
 
 /-! ## 2. Exact Verified LR35902 Subroutine Proofs -/

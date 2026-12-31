@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "common"))
 from sbpf_sim import SbpfVM
 
 from constants import (
-    ROM_SIZE, STATE_SIZE,
+    ROM_SIZE, STATE_SIZE, OFF_ROM_BANK, OFF_KEY1,
     OFF_AF, OFF_BC, OFF_DE, OFF_HL, OFF_SP, OFF_PC,
     OFF_LY, OFF_DIV, OFF_TIMA, OFF_IF, OFF_IE, OFF_LCDC, OFF_SCY, OFF_SCX, OFF_BGP,
     OFF_FRAME_COUNT, OFF_TOTAL_INSNS, OFF_TOTAL_CYCLES, OFF_LAST_INSNS, OFF_LAST_HALT_FF,
@@ -21,6 +21,7 @@ from constants import (
     IX_INIT, IX_WRITE_ROM_CHUNK, IX_STEP_FRAME,
     ERR_BAD_IX, ERR_BAD_ACCT, ERR_BAD_ROM, ERR_UNINIT, ERR_ILLEGAL_OP,
     BTN_RIGHT, BTN_LEFT, BTN_UP, BTN_DOWN, BTN_A, BTN_B,
+    calc_header_checksum, calc_global_checksum,
 )
 from gb_asm import GbAsm, encode_tile_2bpp
 from ref_gameboy import RefGameBoy, unpack_fb_pixels, fb_to_dmg_image, save_dmg_png, save_dmg_gif
@@ -523,6 +524,106 @@ def run_adversarial_suite(vm: SbpfVM) -> tuple[int, int, list[tuple[str, int, in
     return len(cases), len(cases), cases
 
 
+def build_mbc1_test_rom() -> bytes:
+    """Build 64 KB MBC1 test ROM (4 x 16 KB banks, CGB-capable 0x0143=0x80)."""
+    g = GbAsm("MBC1 KEY1")
+    g.org(0x0150)
+    g.label("start")
+    # 1. Boot: bank 1 mapped at 0x4000 -> read marker 0x11
+    g.ld_a_a16(0x4000); g.ld_a16_a(0xC000)
+    # 2. Switch to bank 2 -> marker 0x22
+    g.ld_r_d8("A", 2); g.ld_a16_a(0x2000)
+    g.ld_a_a16(0x4000); g.ld_a16_a(0xC001)
+    # 3. Switch to bank 3 -> marker 0x33
+    g.ld_r_d8("A", 3); g.ld_a16_a(0x2000)
+    g.ld_a_a16(0x4000); g.ld_a16_a(0xC002)
+    # 4. Write 0 -> MBC1 5-bit register 0 maps to bank 1
+    g.ld_r_d8("A", 0); g.ld_a16_a(0x2000)
+    g.ld_a_a16(0x4000); g.ld_a16_a(0xC003)
+    # 5. Execute code in bank 2: call 0x4010 writes 0x5A to 0xC004
+    g.ld_r_d8("A", 2); g.ld_a16_a(0x2000)
+    g.call(0x4010)
+    # 6. GBC KEY1 (0xFF4D) + STOP double-speed switch: arm bit0, STOP flips bit7
+    g.ld_r_d8("A", 1); g.ldh_a8_a(0x4D)
+    g.stop()
+    g.ldh_a_a8(0x4D); g.ld_a16_a(0xC005)
+    # 7. GBC palette registers must be safely ignored
+    g.ld_r_d8("A", 0x80); g.ldh_a8_a(0x68)
+    g.ld_r_d8("A", 0x55); g.ldh_a8_a(0x69)
+    # Done marker
+    g.ld_r_d8("A", 0xA5); g.ld_a16_a(0xC006)
+    g.di(); g.halt()
+
+    base = bytearray(g.build_rom("start"))
+    assert len(base) == ROM_SIZE
+    rom = bytearray(4 * 0x4000)
+    rom[:ROM_SIZE] = base
+    # Fixed-bank window markers for banks 1, 2, 3
+    rom[0x4000] = 0x11
+    rom[0x8000] = 0x22
+    rom[0xC000] = 0x33
+    # Bank 2 subroutine at physical 0x8010 (virtual 0x4010 when bank 2 mapped):
+    #   ld a, 0x5A ; ld (0xC004), a ; ret
+    rom[0x8010:0x8016] = bytes([0x3E, 0x5A, 0xEA, 0x04, 0xC0, 0xC9])
+    # CGB-capable + MBC1 + 64 KB ROM size header
+    rom[0x0143] = 0x80
+    rom[0x0147] = 0x01
+    rom[0x0148] = 0x01
+    rom[0x014D] = calc_header_checksum(rom)
+    gchk = calc_global_checksum(rom)
+    rom[0x014E] = (gchk >> 8) & 0xFF
+    rom[0x014F] = gchk & 0xFF
+    return bytes(rom)
+
+
+def run_mbc1_key1_test(vm: SbpfVM) -> dict:
+    """Verify 64 KB MBC1 ROM banking, banked code execution, and GBC KEY1/STOP, bit-exact."""
+    rom = build_mbc1_test_rom()
+    assert len(rom) == 0x10000
+    assert rom[0x0143] == 0x80 and rom[0x0147] == 0x01 and rom[0x0148] == 0x01
+    (BUILD / "gb_mbc1_test.gb").write_bytes(rom)
+
+    ref = RefGameBoy(rom)
+    assert ref.init() == 0
+    ret, init_cu, vm_st = vm_init(vm, rom, bytes(STATE_SIZE))
+    assert ret == 0, f"MBC1 Init failed: {ret}"
+    assert diff_states("mbc1_init", vm_st, bytes(ref.state)) == 0
+    assert vm_st[OFF_ROM_BANK] == 1 and vm_st[OFF_KEY1] == 0
+
+    assert ref.step_frame(0, 2000, render_ppu=1) == 0
+    ret, cu, vm_st = vm_step_frame(vm, rom, vm_st, 0, 2000, render_ppu=1)
+    assert ret == 0, f"MBC1 StepFrame failed: {ret}"
+    px_diffs = diff_states("mbc1_key1", vm_st, bytes(ref.state))
+    assert px_diffs == 0
+    assert vm_st[OFF_FB : OFF_FB + FB_SIZE] == bytes(FB_SIZE)  # LCDC default off -> blank FB
+
+    wram = vm_st[OFF_WRAM : OFF_WRAM + 8]
+    assert wram[0] == 0x11, f"Boot bank 1 mismatch: {wram[0]:#x}"
+    assert wram[1] == 0x22, f"Bank 2 switch mismatch: {wram[1]:#x}"
+    assert wram[2] == 0x33, f"Bank 3 switch mismatch: {wram[2]:#x}"
+    assert wram[3] == 0x11, f"MBC1 bank 0->1 mapping mismatch: {wram[3]:#x}"
+    assert wram[4] == 0x5A, f"Bank 2 code execution mismatch: {wram[4]:#x}"
+    assert wram[5] == 0xFE and (wram[5] & 0x80) == 0x80, f"KEY1 read mismatch: {wram[5]:#x}"
+    assert wram[6] == 0xA5, "MBC1/KEY1 test ROM did not complete"
+    assert vm_st[OFF_KEY1] == 0x80
+    assert vm_st[OFF_ROM_BANK] == 2
+
+    # Init validates 16 KB multiple and <= 512 KB maximum
+    ret_bad_align, _, _ = vm_init(vm, rom + b"\x00", bytes(STATE_SIZE))
+    assert ret_bad_align == ERR_BAD_ACCT, f"Non-16KB-multiple ROM accepted: {ret_bad_align}"
+    ret_bad_big, _, _ = vm_init(vm, rom * 9, bytes(STATE_SIZE))
+    assert ret_bad_big == ERR_BAD_ACCT, f"Oversized ROM accepted: {ret_bad_big}"
+
+    # WriteRomChunk accepts offsets up to full 64 KB account, rejects beyond it
+    ret_wr, _, uploaded = vm_write_rom_chunk(vm, rom, 0xF000, b"\xAB" * 0x1000)
+    assert ret_wr == 0, f"64KB WriteRomChunk failed: {ret_wr}"
+    assert uploaded[0xF000:0x10000] == b"\xAB" * 0x1000
+    ret_oob, _, _ = vm_write_rom_chunk(vm, rom, 0xF800, b"\x00" * 0x1000)
+    assert ret_oob == ERR_BAD_IX, f"64KB WriteRomChunk OOB accepted: {ret_oob}"
+
+    return {"init_cu": init_cu, "step_cu": cu, "px_diffs": px_diffs, "wram": list(wram[:7])}
+
+
 def main():
     elf = (BUILD / "gameboy.so").read_bytes()
     vm = SbpfVM(elf)
@@ -558,6 +659,11 @@ def main():
     print(f"[PASS] Adversarial suite : {adv_pass}/{adv_tot} REJECTED with exact error codes:")
     for name, exp, got in adv_cases:
         print(f"         - {name:26s}: err={got} (expected {exp})")
+
+    mbc = run_mbc1_key1_test(vm)
+    print(f"[PASS] gb_mbc1_test.gb   : 64 KB MBC1 4-bank + GBC KEY1/STOP (wram={[hex(x) for x in mbc['wram']]})")
+    print(f"       StepFrame CU      : {mbc['step_cu']:,} CU, pixel diffs: {mbc['px_diffs']}/{FB_PIXELS} (0/{STATE_SIZE} state byte diffs)")
+    print(f"       ROM saved         : {BUILD / 'gb_mbc1_test.gb'}\n")
 
     # Save reference vectors for bench_agave_gameboy.mjs live verification!
     vectors = {

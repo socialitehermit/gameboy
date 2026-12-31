@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
-"""Verify all Lean-emitted 32 KB .gb clear-signer ROMs on the exact reference LR35902
-emulator and dump golden framebuffers/WRAM for bit-exact comparison against live Agave 4.5.0.
+"""Verify all Lean-emitted 32 KB .gb clear-signer + Ed25519 signing ROMs on the exact
+reference LR35902 emulator, cryptographically verify every 64-byte Ed25519 signature
+against standard Ed25519, and dump golden framebuffers/WRAM/signatures for bit-exact
+comparison against live Agave 4.5.0.
 
 Usage:
-  python3 test_and_demo.py            # run reference suite (auto-emits missing/stale ROMs)
-  python3 test_and_demo.py --emit     # force re-emit all ROMs via `lake exe lean-gb-signer`
+  python3 test_and_demo.py                 # run reference suite (auto-emits missing/stale ROMs)
+  python3 test_and_demo.py --emit          # force re-emit all ROMs via `lake exe lean-gb-signer`
   python3 test_and_demo.py --render-showcase  # render showcase PNG + approval GIF from agave_frames.json
 """
 import json
 import struct
 import subprocess
 import sys
+import time
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 
@@ -19,12 +22,13 @@ BUILD = ROOT / "build"
 
 sys.path.insert(0, str(ROOT / "emulator"))
 from constants import (
-    OFF_WRAM, OFF_FB, FB_SIZE, BTN_A, BTN_B, BTN_RIGHT,
+    OFF_WRAM, OFF_FB, OFF_TOTAL_INSNS, FB_SIZE, BTN_A, BTN_B, BTN_RIGHT,
     calc_header_checksum, NINTENDO_LOGO, ROM_SIZE,
 )
 from ref_gameboy import RefGameBoy, fb_to_dmg_image, save_dmg_gif
 
 STATUS_READY    = 0x01
+STATUS_SIGNING  = 0x51
 STATUS_APPROVED = 0xA1
 STATUS_REJECTED = 0xB0
 STATUS_INVALID  = 0xEE
@@ -49,8 +53,24 @@ W_CUR_PAGE     = 0x49
 W_MAX_VIEWED   = 0x4A
 W_HAS_DANGER   = 0x4B
 W_ALT_BADGE    = 0x4E
+W_SIG_OFF      = 0x100  # 64-byte Ed25519 signature (R || S) at 0xC100..0xC13F
 
 WRAM_BYTES = 96
+
+
+def verify_ed25519_node(pub_hex: str, msg_hex: str, sig_hex: str) -> bool:
+    """Verify a 64-byte Ed25519 signature using Node.js built-in OpenSSL crypto.verify."""
+    js = (
+        "const crypto = require('crypto');"
+        "const pub = Buffer.from(process.argv[1], 'hex');"
+        "const msg = Buffer.from(process.argv[2], 'hex');"
+        "const sig = Buffer.from(process.argv[3], 'hex');"
+        "const spkiPrefix = Buffer.from('302a300506032b6570032100', 'hex');"
+        "const key = crypto.createPublicKey({ key: Buffer.concat([spkiPrefix, pub]), format: 'der', type: 'spki' });"
+        "process.exit(crypto.verify(null, msg, key, sig) ? 0 : 1);"
+    )
+    res = subprocess.run(["node", "-e", js, pub_hex, msg_hex, sig_hex])
+    return res.returncode == 0
 
 
 def emit_roms(force: bool = False):
@@ -63,7 +83,9 @@ def emit_roms(force: bool = False):
             continue
         cmd = [
             "lake", "exe", "lean-gb-signer", "--emit-hex",
-            str(hex_path), str(rom_path), "--wallet-hex", c["walletHex"],
+            "--seed-hex", c["seedHex"],
+            "--wallet-hex", c["walletHex"],
+            str(hex_path), str(rom_path),
         ]
         subprocess.run(cmd, cwd=ROOT, check=True)
 
@@ -80,19 +102,47 @@ def run_ref_suite():
     for c in meta["cases"]:
         name = c["name"]
         rom = (BUILD / c["romFile"]).read_bytes()
+        msg_hex = (BUILD / c["hexFile"]).read_text().strip()
         assert len(rom) == ROM_SIZE, f"{name}: bad ROM size {len(rom)}"
         assert rom[0x0104:0x0134] == NINTENDO_LOGO, f"{name}: bad Nintendo logo"
         assert calc_header_checksum(rom) == rom[0x014D], f"{name}: bad header checksum"
+        assert rom[0x0143] == 0x80, f"{name}: expected DMG+GBC dual-mode flag 0x80"
 
         gb = RefGameBoy(rom)
         assert gb.init() == 0, f"{name}: init failed"
 
         script = c["script"]
         frames_out = []
+        sig_hex = None
+        sign_insns = 0
+        sign_chunks = 0
+
         for fi, step in enumerate(script):
             joy = int(step["joy"])
-            assert gb.step_frame(joy, 25000, 1) == 0, f"{name}: frame {fi} error"
-            insns = struct.unpack_from("<I", gb.state, 72)[0]
+            if step.get("signEd25519"):
+                # First step triggers BTN_A -> status=0x51 -> starts ed25519_sign
+                t0 = time.time()
+                insns_before = struct.unpack_from("<Q", gb.state, OFF_TOTAL_INSNS)[0]
+                assert gb.step_frame(joy, 65000, 0) == 0, f"{name}: sign start error"
+                sign_chunks = 1
+                while gb.state[OFF_WRAM + W_STATUS] != STATUS_APPROVED:
+                    assert gb.step_frame(0, 65000, 0) == 0, f"{name}: sign chunk {sign_chunks} error"
+                    sign_chunks += 1
+                    assert sign_chunks < 1200, f"{name}: Ed25519 sign did not complete in 1200 chunks"
+                # Render the final SIGNED! ED25519 screen cleanly
+                assert gb.step_frame(0, 25000, 1) == 0, f"{name}: final render error"
+                insns_after = struct.unpack_from("<Q", gb.state, OFF_TOTAL_INSNS)[0]
+                sign_insns = insns_after - insns_before
+                insns = sign_insns
+                sig_bytes = bytes(gb.state[OFF_WRAM + W_SIG_OFF : OFF_WRAM + W_SIG_OFF + 64])
+                sig_hex = sig_bytes.hex()
+                assert verify_ed25519_node(c["walletHex"], msg_hex, sig_hex), (
+                    f"{name}: OpenSSL Ed25519 verify FAILED! pub={c['walletHex']} sig={sig_hex}"
+                )
+            else:
+                assert gb.step_frame(joy, 25000, 1) == 0, f"{name}: frame {fi} error"
+                insns = struct.unpack_from("<I", gb.state, 72)[0]
+
             w = bytes(gb.state[OFF_WRAM:OFF_WRAM + WRAM_BYTES])
             fb = bytes(gb.state[OFF_FB:OFF_FB + FB_SIZE])
             status = w[W_STATUS]
@@ -151,25 +201,29 @@ def run_ref_suite():
                 "joy": joy,
                 "insns": insns,
                 "status": status,
+                "signEd25519": bool(step.get("signEd25519", False)),
                 "wramHex": w.hex(),
                 "fbHex": fb.hex(),
+                **({"sigHex": sig_hex, "signInsns": sign_insns, "signChunks": sign_chunks} if step.get("signEd25519") else {}),
             })
 
         passed += 1
         total += 1
         last = frames_out[-1]
+        sig_note = f" | Ed25519 VERIFIED ({sign_insns:,} insns, sig={sig_hex[:16]}...)" if sig_hex else ""
         print(
             f"  [PASS] {c['romFile']:34s} | {len(frames_out)} frames | "
-            f"F0={frames_out[0]['insns']:5d} insns | final st=0x{last['status']:02X} | action={c['action']}"
+            f"F0={frames_out[0]['insns']:5d} insns | final st=0x{last['status']:02X}{sig_note}"
         )
         ref_out["cases"][name] = {
             "romFile": c["romFile"],
             "action": c["action"],
             "frames": frames_out,
+            **({"sigHex": sig_hex} if sig_hex else {}),
         }
 
     (BUILD / "ref_vectors.json").write_text(json.dumps(ref_out, indent=2))
-    print(f"\nReference LR35902 suite: {passed}/{total} PASSED -> {BUILD / 'ref_vectors.json'}")
+    print(f"\nReference LR35902 suite: {passed}/{total} PASSED (all Ed25519 sigs OpenSSL-verified) -> {BUILD / 'ref_vectors.json'}")
 
 
 def render_showcase():
@@ -189,9 +243,9 @@ def render_showcase():
 
     panels = [
         ("v2_pq", 0, "1. V2 PQ (SIMD-0759): CLEAR-SIGN"),
-        ("v2_pq", -1, "2. V2 PQ: BTN_A APPROVED"),
+        ("v2_pq", -1, "2. V2 PQ: ON-DEVICE ED25519 SIGNED!"),
         ("legacy_multi_danger", 2, "3. LEGACY MULTI-IX (PG 2/3): !DANGER! SPL APPROVE"),
-        ("legacy_multi_danger", -1, "4. LEGACY MULTI-IX (PG 3/3): ALL PAGES VIEWED -> OK"),
+        ("legacy_multi_danger", -1, "4. LEGACY MULTI-IX (PG 3/3): ALL PAGES -> SIGNED!"),
         ("v0_alt", 1, "5. V0 + ALT (PG 2/2): UNRESOLVED ALT#04"),
         ("attack_notsigner", -1, "6. ATTACK: NOT A SIGNER (KERNEL GATE DENY)"),
     ]
@@ -210,8 +264,8 @@ def render_showcase():
         font_sub = font_title
         font_lbl = font_title
 
-    draw.text((pad, 14), "LEAN-GB SIGNER | LIVE ON AGAVE 4.5.0 (sBPFv3 GAME BOY)", fill=(180, 225, 90), font=font_title)
-    draw.text((pad, 40), f"Program: {agave['programId']} | 0/23,040 px diffs vs ref | Lean 4.37.1 verified", fill=(130, 165, 110), font=font_sub)
+    draw.text((pad, 14), "LEAN-GB SIGNER | 32 KB ED25519 SIGNER LIVE ON AGAVE 4.5.0", fill=(180, 225, 90), font=font_title)
+    draw.text((pad, 40), f"Program: {agave['programId']} | 0/23,040 px diffs | 19 Lean 4.37.1 proofs", fill=(130, 165, 110), font=font_sub)
 
     for idx, (cname, fi, label) in enumerate(panels):
         col = idx % 2
@@ -223,18 +277,17 @@ def render_showcase():
         draw.rectangle([x - 3, y - 3, x + pw + 2, y + ph + 2], outline=(90, 140, 50), width=3)
         canvas.paste(img, (x, y))
         draw.text((x, y + ph + 6), label, fill=(210, 240, 140), font=font_lbl)
-        draw.text(
-            (x, y + ph + 23),
-            f"{fr['cu']:,} CU | {fr['insns']:,} insns | st=0x{fr['status']:02X} | 0 px diffs",
-            fill=(130, 170, 100),
-            font=font_sub,
-        )
+        if fr.get("signEd25519"):
+            sub = f"Ed25519 VERIFIED | {fr['signTxs']} txs | {fr['insns']:,} insns | 0 px diffs"
+        else:
+            sub = f"{fr['cu']:,} CU | {fr['insns']:,} insns | st=0x{fr['status']:02X} | 0 px diffs"
+        draw.text((x, y + ph + 23), sub, fill=(130, 170, 100), font=font_sub)
 
     out_png = BUILD / "lean_gb_signer_showcase.png"
     canvas.save(out_png)
     print(f"Saved showcase PNG: {out_png} ({canvas_w}x{canvas_h})")
 
-    # Approval animation GIF for V2 PQ: Ready -> Approved
+    # Approval animation GIF for V2 PQ: Ready -> Signed
     v2_frames = agave["cases"]["v2_pq"]["frames"]
     f0 = bytes.fromhex(v2_frames[0]["fbHex"])
     f1 = bytes.fromhex(v2_frames[-1]["fbHex"])
