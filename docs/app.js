@@ -6,7 +6,7 @@ import {
   parseStateAccount, renderFbToRgba,
   generateKeypair, importKeypairFromJwk, signLegacyTx, detectBrowserWallet,
   setComputeUnitLimitIx,
-} from './solana_gb.js';
+} from './solana_gb.js?v=2';
 
 const REPO = 'https://github.com/socialitehermit/gameboy/blob/main/';
 const STORAGE_KP_KEY = 'leangb_solana_session_jwk_v1';
@@ -752,7 +752,7 @@ fundWalletBtn.addEventListener('click', async () => {
     const ix = transferSolIx(walletPk, sessionKp.pubkey, 150_000_000);
     // Use @solana/web3.js-free Transaction serialization via legacy message + wallet.signAndSendTransaction if available
     sessionMsg.textContent = `Approve 0.15 SOL transfer to session wallet in ${detected.name}…`;
-    const { compileLegacyMessage, concat } = await import('./solana_gb.js');
+    const { compileLegacyMessage, concat } = await import('./solana_gb.js?v=2');
     const { messageBytes } = compileLegacyMessage(walletPk, bh, [ix]);
     const unsignedWire = concat(new Uint8Array([1]), new Uint8Array(64), messageBytes);
     const txObj = { serialize: () => unsignedWire, serializeMessage: () => messageBytes };
@@ -845,7 +845,7 @@ async function initViewer3D() {
   if (viewer || viewerLoading) return;
   viewerLoading = true;
   try {
-    const mod = await import('./viewer3d.js');
+    const mod = await import('./viewer3d.js?v=2');
     const instance = await mod.createModRetroViewer(viewer3dMount, canvas, {
       onButtonDown: handleButtonPress,
       onButtonUp: () => {},
