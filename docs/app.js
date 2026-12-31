@@ -6,7 +6,7 @@ import {
   parseStateAccount, renderFbToRgba,
   generateKeypair, importKeypairFromJwk, signLegacyTx, detectBrowserWallet,
   setComputeUnitLimitIx,
-} from './solana_gb.js?v=7';
+} from './solana_gb.js?v=8';
 
 const REPO = 'https://github.com/socialitehermit/gameboy/blob/main/';
 const STORAGE_KP_KEY = 'leangb_solana_session_jwk_v1';
@@ -41,12 +41,21 @@ const PROOFS = [
   ['cannot_approve_invalid_tx', 'Clear-signer state machine blocks approval on any invalid transaction', 'LeanGB/Proofs.lean'],
   ['cannot_approve_invalid_tx_trace', 'Arbitrary button/navigation sequences cannot approve an invalid transaction', 'LeanGB/Proofs.lean'],
   ['danger_flag_sticky', 'Arbitrary navigation sequences preserve stickyDanger once latched (0 axioms)', 'LeanGB/Proofs.lean'],
+  ['rom_no_sram_header', 'Cartridge header locks 0 KB Save RAM (0x0147=0x00, 0x0149=0x00)', 'LeanGB/ProofsWipe.lean'],
+  ['stateless_rom_zero_seed', 'Keyless ROM stores zero private key bytes in 0x3FBC..0x3FDB', 'LeanGB/ProofsWipe.lean'],
+  ['scrub_rom_len_le_96', 'Emitted 83 B LR35902 scrub routine fits inside reserved low-ROM slot 0x02A0..0x02FF', 'LeanGB/ProofsWipe.lean'],
+  ['scrub_no_static_sram_writes', 'Decoded LR35902 instruction stream contains zero static writes to MBC or cartridge SRAM', 'LeanGB/ProofsWipe.lean'],
+  ['scrub_phase1_noise_writes_all', '8 DIV/user-entropy noise rounds overwrite every signing byte before final zeroization', 'LeanGB/ProofsWipe.lean'],
+  ['scrub_rom_bytes_correct', 'Exact LR35902 bytes at 0x02A0 zero all 2,336 B of signing WRAM/HRAM and preserve signature', 'LeanGB/ProofsWipe.lean'],
+  ['scrub_rom_bytes_noninterference', 'Final memory is mathematically independent of any prior secret key bytes in signing RAM', 'LeanGB/ProofsWipe.lean'],
 ];
 
 const BTN_MAP = {
   right: BTN_RIGHT, left: BTN_LEFT, up: BTN_UP, down: BTN_DOWN,
   a: BTN_A, b: BTN_B, select: BTN_SELECT, start: BTN_START,
 };
+
+const DEMO_KEY_NAMES = ['up', 'down', 'left', 'right'];
 
 const BTN_LABEL = {
   [BTN_RIGHT]: 'Right',
@@ -71,6 +80,10 @@ const sigBlock = document.getElementById('sigBlock');
 const sigHexEl = document.getElementById('sigHex');
 const sigHeadLabel = document.getElementById('sigHeadLabel');
 const verifyBadge = document.getElementById('verifyBadge');
+const keylessPrompt = document.getElementById('keylessPrompt');
+const keylessTitle = document.getElementById('keylessTitle');
+const demoKeyBtn = document.getElementById('demoKeyBtn');
+const scrubStrip = document.getElementById('scrubStrip');
 const txFeed = document.getElementById('txFeed');
 const txEmpty = document.getElementById('txEmpty');
 const stage3d = document.getElementById('stage3d');
@@ -78,7 +91,6 @@ const lcdFallback = document.getElementById('lcdFallback');
 const viewer3dMount = document.getElementById('viewer3dMount');
 
 const modeSwitchBtn = document.getElementById('modeSwitchBtn');
-const chainDot = document.getElementById('chainDot');
 const chainLabel = document.getElementById('chainLabel');
 const closeSessionBtn = document.getElementById('closeSessionBtn');
 const sessionDrawer = document.getElementById('sessionDrawer');
@@ -87,11 +99,11 @@ const explorerProgramLink = document.getElementById('explorerProgramLink');
 const sessionPubkeyEl = document.getElementById('sessionPubkey');
 const sessionBalanceEl = document.getElementById('sessionBalance');
 const fundWalletBtn = document.getElementById('fundWalletBtn');
-let airdropBtn = document.getElementById('airdropBtn');
-let faucetLink = document.getElementById('faucetLink');
 const refreshBalBtn = document.getElementById('refreshBalBtn');
 const sessionMsg = document.getElementById('sessionMsg');
 const downloadRomBtn = document.getElementById('downloadRomBtn');
+const gameControls = document.getElementById('gameControls');
+const gamePauseBtn = document.getElementById('gamePauseBtn');
 
 // Runtime state
 let deployment = null;
@@ -99,10 +111,30 @@ let rpc = null;
 let activeCart = null;
 let activeRomPubkey = null;
 let romCache = new Map();
+let romInFlight = new Map();
 let simInputHistory = [];
+let lastState = null;
 let busy = false;
 let signingAbort = false;
 let signingRowEl = null;
+let demoKeyRunning = false;
+let scrubStripToken = 0;
+
+// Continuous Space Invaders play state
+let heldGameMask = 0;
+let tapGameMask = 0;
+let gameLoopActive = false;
+let gamePaused = false;
+let gameBurstDone = false;
+let gameLoopEpoch = 0;
+let gameLoopPromise = null;
+let gameRowEl = null;
+
+const GAME_HOLD_KEYS = new Set(['left', 'right', 'up', 'down', 'a']);
+const SIM_GAME_FRAMES_PER_TICK = 3;
+const SIM_GAME_MAX_FRAMES = 30;
+const SIM_GAME_CEILING_CU = 1_320_000;
+const SIM_GAME_TICK_MS = 300;
 
 // Live On-Chain Session state
 let sessionKp = null;
@@ -134,9 +166,6 @@ function toHex(bytes) {
   return s;
 }
 
-function setChainDot(state) {
-  chainDot.className = `chain-dot ${state}`;
-}
 
 function setSigningVisual(on) {
   signingActive = on;
@@ -245,10 +274,16 @@ async function verifyEd25519WebCrypto(pubBytes, msgBytes, sigBytes) {
 
 async function fetchOnChainRom(romPubkey) {
   if (romCache.has(romPubkey)) return romCache.get(romPubkey);
-  const bytes = await rpc.getAccountBytes(romPubkey);
-  if (!bytes || bytes.length < 2048) throw new Error(`On-chain RomAcct ${romPubkey} not found`);
-  romCache.set(romPubkey, bytes);
-  return bytes;
+  let pending = romInFlight.get(romPubkey);
+  if (!pending) {
+    pending = rpc.getAccountBytes(romPubkey).then((bytes) => {
+      if (!bytes || bytes.length < 2048) throw new Error(`On-chain RomAcct ${romPubkey} not found`);
+      romCache.set(romPubkey, bytes);
+      return bytes;
+    }).finally(() => romInFlight.delete(romPubkey));
+    romInFlight.set(romPubkey, pending);
+  }
+  return pending;
 }
 
 function activeRomEntry() {
@@ -290,6 +325,8 @@ function buildStandaloneCartridge(romBytes, entry) {
 
 function applyCartridgeModeUI(cart) {
   mPageLabel.textContent = cart.mode === 'game' ? 'Frame' : 'Page';
+  gameControls.hidden = cart.mode !== 'game';
+  if (cart.mode === 'game') updateGameControlUI();
 }
 
 function syncCartSelection() {
@@ -356,7 +393,43 @@ function drawHomeScreen() {
   if (viewer) viewer.updateScreen();
 }
 
+function hideScrubStrip() {
+  scrubStripToken++;
+  scrubStrip.hidden = true;
+}
+
+function scrubStripLabel(scrub, romKeyZeroBytes = -1) {
+  const fmt = (n) => n.toLocaleString('en-US');
+  if (!scrub.allClean) {
+    return `RAM SCRUB: ${fmt(scrub.zeroBytes)}/${fmt(scrub.totalBytes)} B ZEROED · ${fmt(scrub.nonZeroBytes)} B REMAIN · ${scrub.scrubRounds}/8 ROUNDS`;
+  }
+  let label = `RAM SCRUBBED: ${fmt(scrub.zeroBytes)}/${fmt(scrub.totalBytes)} B ZEROED · ${scrub.scrubRounds} ENTROPY ROUNDS`;
+  if (scrub.keyMode === 1 && romKeyZeroBytes === 32) label += ' · KEYLESS ROM (0 B stored)';
+  return label;
+}
+
+async function renderScrubStrip(scrub) {
+  if (!scrub) {
+    hideScrubStrip();
+    return;
+  }
+  const token = ++scrubStripToken;
+  scrubStrip.hidden = false;
+  scrubStrip.className = scrub.allClean ? 'scrub-strip clean' : 'scrub-strip warn';
+  scrubStrip.textContent = scrubStripLabel(scrub);
+  if (!scrub.allClean || scrub.keyMode !== 1) return;
+  try {
+    const romBytes = await fetchOnChainRom(activeRomPubkey);
+    if (token !== scrubStripToken) return;
+    const keySlice = romBytes.subarray(0x3fbc, 0x3fdc);
+    let zeroBytes = 0;
+    for (let i = 0; i < keySlice.length; i++) if (keySlice[i] === 0) zeroBytes++;
+    scrubStrip.textContent = scrubStripLabel(scrub, zeroBytes);
+  } catch { /* keep the live RAM scrub readout even if ROM fetch fails */ }
+}
+
 function renderSolanaState(state, { cu = null } = {}) {
+  lastState = state;
   const w = state.wram;
   const st = w[0];
   const hasDanger = w[0x4b];
@@ -371,11 +444,19 @@ function renderSolanaState(state, { cu = null } = {}) {
 
   if (cu !== null) mCu.textContent = cu.toLocaleString();
 
+  sigHexEl.hidden = false;
+  sigHexEl.classList.remove('prose');
+  keylessPrompt.hidden = true;
+  hideScrubStrip();
+  gameControls.hidden = true;
+
   if (activeCart.mode === 'game') {
     mStatus.textContent = liveSessionActive ? 'LIVE' : 'SIMULATED';
     mStatus.className = 'metric-v ok';
     mPage.textContent = String(state.frameCount);
     sigBlock.hidden = true;
+    gameControls.hidden = false;
+    updateGameControlUI();
     return;
   }
 
@@ -387,16 +468,29 @@ function renderSolanaState(state, { cu = null } = {}) {
     mStatus.textContent = hasDanger ? 'DANGER' : 'READY';
     mStatus.className = hasDanger ? 'metric-v danger' : 'metric-v';
     sigBlock.hidden = true;
+  } else if (st === 0x50) {
+    const passLen = Math.min(4, state.scrub?.passLen ?? w[0x53] ?? 0);
+    mStatus.textContent = `KEYLESS ${passLen}/4`;
+    mStatus.className = 'metric-v warn';
+    sigBlock.hidden = false;
+    sigHeadLabel.textContent = 'Signing key';
+    verifyBadge.textContent = '0 B ROM key';
+    verifyBadge.className = 'verify-badge';
+    sigHexEl.hidden = true;
+    keylessPrompt.hidden = false;
+    keylessTitle.textContent = `Keyless passphrase (${passLen}/4)`;
+    demoKeyBtn.disabled = demoKeyRunning || passLen >= 4;
   } else if (st === 0x51) {
     mStatus.textContent = 'SIGNING';
     mStatus.className = 'metric-v warn';
     sigBlock.hidden = false;
     sigHeadLabel.textContent = 'Ed25519 signature';
     if (!liveSessionActive) {
+      sigHexEl.classList.add('prose');
       sigHexEl.textContent =
         '8-bit Ed25519 signing started inside the Solana VM.\n' +
         'Full RFC 8032 signing runs ~40M Game Boy instructions (~1,120 chained Solana txs).\n' +
-        'Flip the switch to On-Chain to execute all ~1,120 live txs.';
+        'On-Chain mode executes full Ed25519 signing + the proved 8-round entropy RAM scrub live on Solana.';
       verifyBadge.textContent = 'Needs On-Chain';
       verifyBadge.className = 'verify-badge';
     }
@@ -406,11 +500,13 @@ function renderSolanaState(state, { cu = null } = {}) {
     sigBlock.hidden = false;
     sigHeadLabel.textContent = 'Ed25519 signature';
     verifyAndShowSignature(state.sig);
+    renderScrubStrip(state.scrub);
   } else if (st === 0xb0) {
     mStatus.textContent = 'REJECTED';
     mStatus.className = 'metric-v warn';
     sigBlock.hidden = false;
     sigHeadLabel.textContent = 'Result';
+    sigHexEl.classList.add('prose');
     sigHexEl.textContent = 'You rejected this transaction.';
     verifyBadge.textContent = 'Rejected';
     verifyBadge.className = 'verify-badge';
@@ -419,6 +515,7 @@ function renderSolanaState(state, { cu = null } = {}) {
     mStatus.className = 'metric-v danger';
     sigBlock.hidden = false;
     sigHeadLabel.textContent = 'Result';
+    sigHexEl.classList.add('prose');
     sigHexEl.textContent = 'The cartridge refused this transaction. Signing stays locked.';
     verifyBadge.textContent = 'Blocked';
     verifyBadge.className = 'verify-badge invalid';
@@ -453,7 +550,7 @@ async function verifyAndShowSignature(sigBytes) {
 // ---------------------------------------------------------------------------
 // Mode 1: Free Solana `simulateTransaction`
 // ---------------------------------------------------------------------------
-async function runSolanaSimulation(history, actionLabel = null) {
+async function runSolanaSimulation(history, actionLabel = null, { silent = false, isStale = null } = {}) {
   const prog = deployment.programId;
   const rom = activeRomPubkey;
   const stateAcct = deployment.templateStateAcct;
@@ -468,34 +565,39 @@ async function runSolanaSimulation(history, actionLabel = null) {
     }
   } else {
     ixs.push(stepFrameIx(prog, rom, stateAcct, bootJoy, 25000, history.length === 0 ? 1 : 0));
+    const triggersSign = lastState?.wram?.[0] === 0x50 && (lastState?.scrub?.passLen ?? 0) >= 3;
     for (let i = 0; i < history.length; i++) {
       const isLast = i === history.length - 1;
       const btn = history[i];
-      if (btn === BTN_A && isLast) {
-        ixs.push(stepFrameIx(prog, rom, stateAcct, btn, 25000, 1));
+      if (isLast && (btn === BTN_A || triggersSign)) {
+        // Cap final sign-triggering frame so entering 40M-insn Ed25519 stays well under 1.4M CU
+        ixs.push(stepFrameIx(prog, rom, stateAcct, btn, 2500, 1));
       } else {
-        ixs.push(stepFrameIx(prog, rom, stateAcct, btn, 18000, 0));
-        ixs.push(stepFrameIx(prog, rom, stateAcct, 0, 12000, isLast ? 1 : 0));
+        ixs.push(stepFrameIx(prog, rom, stateAcct, btn, 12000, 0));
+        ixs.push(stepFrameIx(prog, rom, stateAcct, 0, 4000, isLast ? 1 : 0));
       }
     }
   }
 
   const SIM_FEE_PAYER = '11111111111111111111111111111112';
-  setChainDot('busy');
   const res = await rpc.simulateState(SIM_FEE_PAYER, stateAcct, ixs, 1_400_000);
-  setChainDot('live');
+  if (isStale && isStale()) {
+    return res;
+  }
   renderSolanaState(res.state, { cu: res.unitsConsumed });
 
-  const isGame = activeCart.mode === 'game';
-  const hasDanger = !isGame && res.state.wram[0x4b];
-  const title = actionLabel || `Boot ${activeCart.title}`;
-  pushTxRow({
-    title,
-    tag: hasDanger ? 'DANGER' : 'SIM',
-    tagCls: hasDanger ? 'tag-danger' : (isGame ? 'tag-game' : 'tag-ok'),
-    meta: `${res.unitsConsumed.toLocaleString()} CU · ${res.state.totalInsns.toLocaleString()} insns`,
-    addr: rom,
-  });
+  if (!silent) {
+    const isGame = activeCart.mode === 'game';
+    const hasDanger = !isGame && res.state.wram[0x4b];
+    const title = actionLabel || `Boot ${activeCart.title}`;
+    pushTxRow({
+      title,
+      tag: hasDanger ? 'DANGER' : 'SIM',
+      tagCls: hasDanger ? 'tag-danger' : (isGame ? 'tag-game' : 'tag-ok'),
+      meta: `${res.unitsConsumed.toLocaleString()} CU · ${res.state.totalInsns.toLocaleString()} insns`,
+      addr: rom,
+    });
+  }
   return res;
 }
 
@@ -524,9 +626,6 @@ async function ensureSessionKeypairs() {
     }
   }
   sessionPubkeyEl.textContent = sessionKp.pubkey;
-  if (faucetLink) {
-    faucetLink.href = `https://faucet.solana.com/?walletAddress=${sessionKp.pubkey}&cluster=${deployment.cluster}`;
-  }
 }
 
 async function refreshSessionBalance() {
@@ -559,14 +658,12 @@ async function ensureOnChainStateAccount() {
 async function activateLiveSession() {
   try {
     busy = true;
-    setChainDot('busy');
     await ensureSessionKeypairs();
     const bal = await refreshSessionBalance();
     const rent = await rpc.getMinimumBalanceForRentExemption(STATE_SIZE);
     const existing = await rpc.getAccountBytes(stateKp.pubkey);
     if (!existing && bal < rent + 500_000) {
       sessionMsg.textContent = `Fund ${shortPk(sessionKp.pubkey)} with ≥0.08 ${deployment.cluster} SOL, then click Refresh & Boot.`;
-      setChainDot('live');
       setModeSwitch('sim');
       return;
     }
@@ -580,7 +677,6 @@ async function activateLiveSession() {
 
     if (activeCart) await bootCurrentCartridgeOnChain();
   } catch (err) {
-    setChainDot('err');
     sessionMsg.textContent = err.message || String(err);
   } finally {
     busy = false;
@@ -591,7 +687,6 @@ async function bootCurrentCartridgeOnChain() {
   const prog = deployment.programId;
   const rom = activeRomPubkey;
   const bootJoy = activeRomEntry()?.bootJoy ?? 0;
-  setChainDot('busy');
   const sig = await rpc.sendAndConfirm(
     sessionKp,
     [],
@@ -604,7 +699,6 @@ async function bootCurrentCartridgeOnChain() {
   const raw = await rpc.getAccountBytes(stateKp.pubkey);
   const st = parseStateAccount(raw);
   const bootCu = deployment.roms[activeCart.id]?.bootCu ?? null;
-  setChainDot('live');
   renderSolanaState(st, { cu: bootCu });
   pushTxRow({
     title: `Boot ${activeCart.title}`,
@@ -614,33 +708,13 @@ async function bootCurrentCartridgeOnChain() {
     txSig: sig,
   });
   await refreshSessionBalance();
+  if (activeCart.mode === 'game') startGameLoop();
 }
 
 async function sendOnChainButton(bit) {
   const prog = deployment.programId;
   const rom = activeRomPubkey;
   const btnName = BTN_LABEL[bit] || 'Input';
-  setChainDot('busy');
-
-  if (activeCart.mode === 'game') {
-    const sig = await rpc.sendAndConfirm(
-      sessionKp,
-      [],
-      [stepFrameIx(prog, rom, stateKp.pubkey, bit, 25000, 1)],
-      { cuLimit: 400_000 },
-    );
-    const st = parseStateAccount(await rpc.getAccountBytes(stateKp.pubkey));
-    setChainDot('live');
-    renderSolanaState(st);
-    pushTxRow({
-      title: `Frame ${st.frameCount} · ${btnName}`,
-      tag: 'CONFIRMED',
-      tagCls: 'tag-game',
-      meta: `${st.lastInsns.toLocaleString()} insns`,
-      txSig: sig,
-    });
-    return;
-  }
 
   const sig = await rpc.sendAndConfirm(
     sessionKp,
@@ -663,8 +737,11 @@ async function sendOnChainButton(bit) {
     { cuLimit: 400_000 },
   );
   st = parseStateAccount(await rpc.getAccountBytes(stateKp.pubkey));
-  setChainDot('live');
   renderSolanaState(st);
+  if (st.wram[0] === 0x51) {
+    await runOnChainEd25519Signing(st.totalInsns, relSig || sig);
+    return;
+  }
   pushTxRow({
     title: `${activeCart.title} · ${btnName}`,
     tag: 'CONFIRMED',
@@ -744,7 +821,6 @@ async function runOnChainEd25519Signing(insnsStart, startSig) {
         { cuLimit: 400_000 },
       );
       const finalState = parseStateAccount(await rpc.getAccountBytes(stateKp.pubkey));
-      setChainDot('live');
       renderSolanaState(finalState);
       updateTxRow(signingRowEl, {
         title: 'On-chain Ed25519 signed',
@@ -763,27 +839,205 @@ async function runOnChainEd25519Signing(insnsStart, startSig) {
 }
 
 // ---------------------------------------------------------------------------
+// Continuous Game Loop (Space Invaders)
+// ---------------------------------------------------------------------------
+function updateGameControlUI() {
+  const isGame = activeCart?.mode === 'game';
+  gameControls.hidden = !isGame;
+  if (!isGame) return;
+  const stopped = gamePaused || gameBurstDone;
+  gamePauseBtn.textContent = stopped ? 'Play' : 'Pause';
+  gamePauseBtn.classList.toggle('btn-primary', stopped);
+}
+
+function handleGameHold(name, down) {
+  if (!GAME_HOLD_KEYS.has(name)) return;
+  const bit = BTN_MAP[name];
+  if (!bit) return;
+  if (down) {
+    heldGameMask |= bit;
+    tapGameMask |= bit;
+    if (gameBurstDone) {
+      simInputHistory = [];
+      gameBurstDone = false;
+    }
+    if (!gamePaused) startGameLoop();
+  } else {
+    heldGameMask &= ~bit;
+  }
+}
+
+function stopGameLoop() {
+  gameLoopEpoch++;
+  gameLoopActive = false;
+  updateGameControlUI();
+}
+
+async function haltGameLoop() {
+  const pending = gameLoopPromise;
+  stopGameLoop();
+  if (pending) await pending.catch(() => {});
+}
+
+function finishSimBurst(meta) {
+  gameBurstDone = true;
+  if (gameRowEl) {
+    updateTxRow(gameRowEl, {
+      title: 'Free sim burst complete · Switch to On-Chain for continuous play',
+      tag: 'SIM',
+      tagCls: 'tag-game',
+      meta,
+    });
+  }
+  updateGameControlUI();
+}
+
+async function runSimGameLoop(epoch) {
+  const title = activeCart.title;
+  if (!gameRowEl) {
+    gameRowEl = pushTxRow({
+      title: `${title} · Frame ${lastState?.frameCount ?? 0} (sim)`,
+      tag: 'SIM',
+      tagCls: 'tag-game',
+      meta: 'Free continuous sim',
+      addr: activeRomPubkey,
+    });
+  }
+  while (epoch === gameLoopEpoch && gameLoopActive && !gamePaused) {
+    const remaining = SIM_GAME_MAX_FRAMES - simInputHistory.length;
+    if (remaining <= 0) {
+      finishSimBurst(`${SIM_GAME_MAX_FRAMES}-frame burst ceiling`);
+      return;
+    }
+    const add = Math.min(SIM_GAME_FRAMES_PER_TICK, remaining);
+    const mask = heldGameMask | tapGameMask;
+    tapGameMask = 0;
+    for (let i = 0; i < add; i++) simInputHistory.push(mask);
+    let res;
+    try {
+      res = await runSolanaSimulation(simInputHistory, null, {
+        silent: true,
+        isStale: () => epoch !== gameLoopEpoch,
+      });
+    } catch (err) {
+      if (epoch !== gameLoopEpoch) return;
+      finishSimBurst(err.message || String(err));
+      return;
+    }
+    if (epoch !== gameLoopEpoch) return;
+    updateTxRow(gameRowEl, {
+      title: `${title} · Frame ${res.state.frameCount} (sim)`,
+      tag: 'SIM',
+      tagCls: 'tag-game',
+      meta: `${res.unitsConsumed.toLocaleString()} CU · ${res.state.totalInsns.toLocaleString()} insns`,
+    });
+    if (res.unitsConsumed >= SIM_GAME_CEILING_CU || simInputHistory.length >= SIM_GAME_MAX_FRAMES) {
+      finishSimBurst(`${res.unitsConsumed.toLocaleString()} CU · ${res.state.frameCount} frames`);
+      return;
+    }
+    await new Promise((r) => setTimeout(r, SIM_GAME_TICK_MS));
+  }
+}
+
+async function runOnChainGameLoop(epoch) {
+  const prog = deployment.programId;
+  const rom = activeRomPubkey;
+  const title = activeCart.title;
+  if (!gameRowEl) {
+    gameRowEl = pushTxRow({
+      title: `${title} · Frame ${lastState?.frameCount ?? 0}`,
+      tag: 'LIVE',
+      tagCls: 'tag-game',
+      meta: 'Continuous on-chain play',
+      addr: rom,
+    });
+  }
+  while (epoch === gameLoopEpoch && gameLoopActive && !gamePaused) {
+    const mask = heldGameMask | tapGameMask;
+    tapGameMask = 0;
+    const ixs = [
+      stepFrameIx(prog, rom, stateKp.pubkey, mask, 15000, 0),
+      stepFrameIx(prog, rom, stateKp.pubkey, mask, 15000, 0),
+      stepFrameIx(prog, rom, stateKp.pubkey, mask, 15000, 1),
+    ];
+    const sig = await rpc.sendAndConfirm(sessionKp, [], ixs, { cuLimit: 400_000 });
+    if (epoch !== gameLoopEpoch) {
+      return;
+    }
+    const st = parseStateAccount(await rpc.getAccountBytes(stateKp.pubkey));
+    if (epoch !== gameLoopEpoch) {
+      return;
+    }
+    renderSolanaState(st);
+    updateTxRow(gameRowEl, {
+      title: `${title} · Frame ${st.frameCount}`,
+      tag: 'LIVE',
+      tagCls: 'tag-game',
+      meta: `${st.lastInsns.toLocaleString()} insns · 3 frames/tx`,
+      txSig: sig,
+    });
+  }
+}
+
+async function runGameLoop(epoch) {
+  try {
+    if (liveSessionActive) await runOnChainGameLoop(epoch);
+    else await runSimGameLoop(epoch);
+  } catch (err) {
+    if (epoch !== gameLoopEpoch) return;
+    pushTxRow({
+      title: 'Game loop error',
+      tag: 'ERROR',
+      tagCls: 'tag-danger',
+      meta: err.message || String(err),
+    });
+  } finally {
+    if (epoch === gameLoopEpoch) {
+      gameLoopActive = false;
+      gameLoopPromise = null;
+      updateGameControlUI();
+    }
+  }
+}
+
+function startGameLoop() {
+  if (!activeCart || activeCart.mode !== 'game' || gamePaused || gameLoopActive) return;
+  if (!deployment || !activeRomPubkey) return;
+  gameLoopActive = true;
+  const epoch = ++gameLoopEpoch;
+  updateGameControlUI();
+  gameLoopPromise = runGameLoop(epoch);
+}
+
+// ---------------------------------------------------------------------------
 // Cartridge Selection & Input Handling
 // ---------------------------------------------------------------------------
 async function selectCartridge(cart) {
   if (busy) return;
-  signingAbort = true;
-  activeCart = cart;
-  activeRomPubkey = deployment.roms[cart.id]?.pubkey;
-  downloadRomBtn.hidden = !activeRomPubkey;
-  simInputHistory = [];
-  applyCartridgeModeUI(cart);
-  syncCartSelection();
-
   busy = true;
+  let bootOk = false;
   try {
+    await haltGameLoop();
+    heldGameMask = 0;
+    tapGameMask = 0;
+    gamePaused = false;
+    gameBurstDone = false;
+    gameRowEl = null;
+    signingAbort = true;
+    activeCart = cart;
+    activeRomPubkey = deployment.roms[cart.id]?.pubkey;
+    downloadRomBtn.hidden = !activeRomPubkey;
+    simInputHistory = [];
+    applyCartridgeModeUI(cart);
+    syncCartSelection();
+
     if (liveSessionActive) {
       await bootCurrentCartridgeOnChain();
     } else {
       await runSolanaSimulation([]);
     }
+    bootOk = true;
   } catch (err) {
-    setChainDot('err');
     mStatus.textContent = 'RPC ERROR';
     mStatus.className = 'metric-v danger';
     pushTxRow({
@@ -794,39 +1048,24 @@ async function selectCartridge(cart) {
     });
   } finally {
     busy = false;
+    if (bootOk && activeCart?.mode === 'game') startGameLoop();
   }
 }
 
 async function handleButtonPress(name) {
   const bit = BTN_MAP[name];
   if (!bit || !deployment || !activeRomPubkey || busy) return;
+  if (activeCart?.mode === 'game') return;
   busy = true;
   try {
     if (liveSessionActive) {
       await sendOnChainButton(bit);
     } else {
-      const limit = activeCart.mode === 'game' ? 6 : 7;
-      if (simInputHistory.length >= limit) {
-        if (activeCart.mode === 'game') {
-          pushTxRow({
-            title: 'Simulation cap reached',
-            tag: 'LIMIT',
-            tagCls: 'tag-danger',
-            meta: 'Switch to On-Chain for continuous play.',
-            addr: activeRomPubkey,
-          });
-          return;
-        }
-        simInputHistory = [];
-      }
+      if (simInputHistory.length >= 14) simInputHistory = [];
       simInputHistory.push(bit);
-      const label = activeCart.mode === 'game'
-        ? `Frame ${simInputHistory.length + 1} · ${BTN_LABEL[bit]}`
-        : `${activeCart.title} · ${BTN_LABEL[bit]}`;
-      await runSolanaSimulation(simInputHistory, label);
+      await runSolanaSimulation(simInputHistory, `${activeCart.title} · ${BTN_LABEL[bit]}`);
     }
   } catch (err) {
-    setChainDot('err');
     pushTxRow({
       title: 'RPC error',
       tag: 'ERROR',
@@ -838,12 +1077,28 @@ async function handleButtonPress(name) {
   }
 }
 
+async function tapDemoKey() {
+  if (busy || demoKeyRunning || !deployment || !activeRomPubkey) return;
+  const startLen = Math.min(4, lastState?.scrub?.passLen ?? 0);
+  if (startLen >= 4) return;
+  demoKeyRunning = true;
+  demoKeyBtn.disabled = true;
+  try {
+    for (let i = startLen; i < DEMO_KEY_NAMES.length; i++) {
+      if (!lastState || lastState.wram[0] !== 0x50) break;
+      await handleButtonPress(DEMO_KEY_NAMES[i]);
+    }
+  } finally {
+    demoKeyRunning = false;
+    demoKeyBtn.disabled = lastState?.wram?.[0] === 0x50 && (lastState.scrub?.passLen ?? 0) >= 4;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // UI Wiring: Cartridges, Proofs, Mode Switch, Session Drawer
 // ---------------------------------------------------------------------------
 const cartGrid = document.getElementById('cartGrid');
 const invadersSlot = document.getElementById('invadersSlot');
-const cartArtEls = new Map();
 
 function makeCartButton(cart, variant) {
   const btn = document.createElement('button');
@@ -854,10 +1109,9 @@ function makeCartButton(cart, variant) {
   btn.setAttribute('aria-label', cart.fullTitle);
   const tagHtml = cart.tag ? `<span class="tag ${cart.tagCls}">${cart.tag}</span>` : '';
   btn.innerHTML =
-    `<span class="cart-art-wrap"><img class="cart-art" alt="" width="440" height="520" hidden /></span>` +
+    `<span class="cart-art-wrap"><img class="cart-art" src="assets/carts/${cart.id}.webp" alt="" width="440" height="520" decoding="async" /></span>` +
     `<span class="cart-meta"><span class="cart-title">${cart.title}${tagHtml}</span></span>`;
   btn.addEventListener('click', () => selectCartridge(cart));
-  cartArtEls.set(cart.id, btn.querySelector('.cart-art'));
   return btn;
 }
 
@@ -866,26 +1120,112 @@ for (const c of CARTRIDGES.slice(0, 4)) {
 }
 invadersSlot.appendChild(makeCartButton(CARTRIDGES[4], 'invaders'));
 
-async function initCartridgeArt() {
-  try {
-    const { renderCartridgeArt } = await import('./cartridge_art.js?v=7');
-    const art = await renderCartridgeArt();
-    for (const [id, url] of Object.entries(art)) {
-      const img = cartArtEls.get(id);
-      if (!img || !url) continue;
-      img.src = url;
-      img.hidden = false;
-    }
-  } catch (err) {
-    console.warn('[cartridge_art] 3D cartridge art unavailable:', err && err.message ? err.message : err);
+const proofsModal = document.getElementById('proofsModal');
+const openProofsBtn = document.getElementById('openProofsBtn');
+const closeProofsBtn = document.getElementById('closeProofsBtn');
+const closeProofsDot = document.getElementById('closeProofsDot');
+const proofsModalTitle = document.getElementById('proofsModalTitle');
+const proofsCountBadge = document.getElementById('proofsCountBadge');
+const proofsFilters = document.getElementById('proofsFilters');
+const proofsList = document.getElementById('proofsList');
+
+let activeProofFilter = 'All';
+
+function shortProofFile(file) {
+  return file.replace('LeanGB/', '');
+}
+
+function proofFilterLabel(file) {
+  return shortProofFile(file).replace(/^Proofs/, '').replace(/\.lean$/, '') || 'Core';
+}
+
+function renderProofsList(filter = 'All') {
+  activeProofFilter = filter;
+  proofsList.textContent = '';
+  const items = filter === 'All'
+    ? PROOFS
+    : PROOFS.filter(([, , file]) => proofFilterLabel(file) === filter);
+  for (const [name, desc, file] of items) {
+    const row = document.createElement('div');
+    row.className = 'proof-row';
+    row.innerHTML =
+      `<div class="proof-row-top">` +
+        `<code class="proof-name">${name}</code>` +
+        `<a class="proof-file" href="${REPO}${file}" target="_blank" rel="noopener">${shortProofFile(file)} ↗</a>` +
+      `</div>` +
+      `<div class="proof-desc">${desc}</div>`;
+    proofsList.appendChild(row);
+  }
+  for (const btn of proofsFilters.querySelectorAll('.seg-btn')) {
+    const isActive = btn.dataset.filter === filter;
+    btn.classList.toggle('active', isActive);
+    btn.setAttribute('aria-selected', String(isActive));
   }
 }
 
-const proofsBody = document.getElementById('proofsBody');
-for (const [name, desc, file] of PROOFS) {
-  const tr = document.createElement('tr');
-  tr.innerHTML = `<td><code>${name}</code></td><td>${desc}</td><td><a href="${REPO}${file}" target="_blank" rel="noopener"><code>${file.replace('LeanGB/', '')}</code></a></td>`;
-  proofsBody.appendChild(tr);
+function openProofsModal() {
+  if (!proofsModal.hidden) return;
+  heldGameMask = 0;
+  tapGameMask = 0;
+  proofsModal.hidden = false;
+  requestAnimationFrame(() => proofsModal.classList.add('open'));
+  document.body.classList.add('modal-open');
+  closeProofsBtn.focus({ preventScroll: true });
+}
+
+function closeProofsModal() {
+  if (proofsModal.hidden) return;
+  proofsModal.classList.remove('open');
+  document.body.classList.remove('modal-open');
+  setTimeout(() => {
+    if (!proofsModal.classList.contains('open')) proofsModal.hidden = true;
+  }, 200);
+  openProofsBtn.focus({ preventScroll: true });
+}
+
+proofsModalTitle.textContent = `${PROOFS.length} Lean proofs`;
+proofsCountBadge.textContent = String(PROOFS.length);
+
+const uniqueProofFilters = ['All', ...new Set(PROOFS.map(([, , file]) => proofFilterLabel(file)))];
+for (const label of uniqueProofFilters) {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'seg-btn';
+  btn.dataset.filter = label;
+  btn.setAttribute('role', 'tab');
+  btn.textContent = label;
+  btn.addEventListener('click', () => renderProofsList(label));
+  proofsFilters.appendChild(btn);
+}
+renderProofsList('All');
+
+openProofsBtn.addEventListener('click', openProofsModal);
+closeProofsBtn.addEventListener('click', closeProofsModal);
+if (closeProofsDot) closeProofsDot.addEventListener('click', closeProofsModal);
+proofsModal.addEventListener('click', (e) => {
+  if (e.target === proofsModal) closeProofsModal();
+});
+
+const menuClock = document.getElementById('menuClock');
+function updateMenuClock() {
+  if (!menuClock) return;
+  menuClock.textContent = new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+}
+updateMenuClock();
+setInterval(updateMenuClock, 15000);
+
+demoKeyBtn.addEventListener('click', tapDemoKey);
+
+for (const btn of document.querySelectorAll('.keyless-pad-btn')) {
+  btn.addEventListener('click', () => {
+    const name = btn.dataset.btn;
+    if (!name) return;
+    if (viewer) {
+      viewer.pressVisual(name, true);
+      setTimeout(() => viewer.pressVisual(name, false), 140);
+    }
+    handleButtonPress(name);
+  });
 }
 
 // Keyboard shortcuts stay wired silently (no on-page key legend)
@@ -899,21 +1239,60 @@ const KEY_MAP = {
 };
 
 window.addEventListener('keydown', (e) => {
+  if (!proofsModal.hidden) {
+    if (e.code === 'Escape') {
+      e.preventDefault();
+      closeProofsModal();
+    }
+    return;
+  }
   const name = KEY_MAP[e.code];
   if (!name || e.repeat) return;
   e.preventDefault();
   if (viewer) viewer.pressVisual(name, true);
-  handleButtonPress(name);
+  if (activeCart?.mode === 'game') handleGameHold(name, true);
+  else handleButtonPress(name);
 });
 
 window.addEventListener('keyup', (e) => {
+  if (!proofsModal.hidden) return;
   const name = KEY_MAP[e.code];
   if (!name) return;
   if (viewer) viewer.pressVisual(name, false);
+  if (activeCart?.mode === 'game') handleGameHold(name, false);
+});
+
+window.addEventListener('blur', () => {
+  heldGameMask = 0;
+  tapGameMask = 0;
+});
+
+gamePauseBtn.addEventListener('click', () => {
+  if (busy || !activeCart || activeCart.mode !== 'game') return;
+  if (gamePaused || gameBurstDone) {
+    gamePaused = false;
+    if (gameBurstDone) {
+      gameBurstDone = false;
+      simInputHistory = [];
+    }
+    startGameLoop();
+  } else {
+    gamePaused = true;
+    stopGameLoop();
+  }
+  updateGameControlUI();
 });
 
 // Left-to-right mode toggle: Simulate <-> On-Chain
 modeSwitchBtn.addEventListener('click', async () => {
+  if (busy) return;
+  await haltGameLoop();
+  heldGameMask = 0;
+  tapGameMask = 0;
+  gamePaused = false;
+  gameBurstDone = false;
+  gameRowEl = null;
+  simInputHistory = [];
   const wantLive = modeSwitchBtn.dataset.mode !== 'live';
   if (!wantLive) {
     sessionDrawer.hidden = true;
@@ -980,28 +1359,18 @@ fundWalletBtn.addEventListener('click', async () => {
   }
 });
 
-if (airdropBtn) {
-  airdropBtn.addEventListener('click', async () => {
-    try {
-      await ensureSessionKeypairs();
-      sessionMsg.textContent = 'Requesting 1 SOL Devnet airdrop…';
-      const sig = await rpc.requestAirdrop(sessionKp.pubkey, 1_000_000_000);
-      await rpc.confirmSignatures([sig]);
-      sessionMsg.textContent = 'Airdrop confirmed. Booting on-chain…';
-      await activateLiveSession();
-    } catch {
-      sessionMsg.textContent = `RPC airdrop rate-limited. Fund ${shortPk(sessionKp.pubkey)} directly, then click Refresh & Boot.`;
-    }
-  });
-}
-
 refreshBalBtn.addEventListener('click', () => activateLiveSession());
 
 closeSessionBtn.addEventListener('click', async () => {
   if (!liveSessionActive || busy) return;
   busy = true;
   try {
-    setChainDot('busy');
+    await haltGameLoop();
+    heldGameMask = 0;
+    tapGameMask = 0;
+    gamePaused = false;
+    gameBurstDone = false;
+    gameRowEl = null;
     const dest = connectedWalletPubkey || sessionKp.pubkey;
     const closeIxs = [closeAcctIx(deployment.programId, stateKp.pubkey, dest)];
     const sig = await rpc.sendAndConfirm(sessionKp, [stateKp], closeIxs, { cuLimit: 50_000 });
@@ -1021,7 +1390,6 @@ closeSessionBtn.addEventListener('click', async () => {
     setModeSwitch('sim');
     closeSessionBtn.hidden = true;
     sessionDrawer.hidden = true;
-    setChainDot('live');
     pushTxRow({
       title: 'Closed StateAcct',
       tag: 'RECLAIMED',
@@ -1031,7 +1399,6 @@ closeSessionBtn.addEventListener('click', async () => {
     });
     await refreshSessionBalance();
   } catch (err) {
-    setChainDot('err');
     pushTxRow({
       title: 'Close error',
       tag: 'ERROR',
@@ -1074,10 +1441,15 @@ async function initViewer3D() {
   if (viewer || viewerLoading) return;
   viewerLoading = true;
   try {
-    const mod = await import('./viewer3d.js?v=7');
+    const mod = await import('./viewer3d.js?v=8');
     const instance = await mod.createModRetroViewer(viewer3dMount, canvas, {
-      onButtonDown: handleButtonPress,
-      onButtonUp: () => {},
+      onButtonDown: (name) => {
+        if (activeCart?.mode === 'game') handleGameHold(name, true);
+        else handleButtonPress(name);
+      },
+      onButtonUp: (name) => {
+        if (activeCart?.mode === 'game') handleGameHold(name, false);
+      },
     });
     viewer = instance;
     viewerLoading = false;
@@ -1103,7 +1475,6 @@ async function bootstrap() {
     document.fonts.ready.then(() => { if (!activeCart) drawHomeScreen(); });
   }
   initViewer3D();
-  initCartridgeArt();
   try {
     const res = await fetch('deployment.json', { cache: 'no-cache' });
     if (!res.ok) throw new Error(`Missing deployment.json (HTTP ${res.status})`);
@@ -1115,16 +1486,9 @@ async function bootstrap() {
     chainLabel.textContent = shortCluster;
     sessionCluster.textContent = prettyCluster;
 
-    if (deployment.cluster === 'mainnet-beta') {
-      if (airdropBtn) { airdropBtn.remove(); airdropBtn = null; }
-      if (faucetLink) { faucetLink.remove(); faucetLink = null; }
-    }
-
     explorerProgramLink.href = explorerAddress(deployment.programId);
-    setChainDot('live');
     mStatus.textContent = 'STANDBY';
   } catch (err) {
-    setChainDot('err');
     mStatus.textContent = 'OFFLINE';
     mStatus.className = 'metric-v danger';
     pushTxRow({

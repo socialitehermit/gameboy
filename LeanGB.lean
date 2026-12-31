@@ -4,8 +4,10 @@ import LeanGB.Sha512Rom
 import LeanGB.Field25519Rom
 import LeanGB.Ed25519Tables
 import LeanGB.Ed25519SignRom
+import LeanGB.ScrubRom
 import LeanGB.SignerRom
 import LeanGB.Proofs
 import LeanGB.ProofsByte
 import LeanGB.ProofsCompactU16
 import LeanGB.ProofsTrailing
+import LeanGB.ProofsWipe

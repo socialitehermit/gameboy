@@ -15,97 +15,131 @@
   </script>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="style.css?v=9" />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="style.css?v=17" />
   <link rel="preload" href="assets/modretro.glb?v=4" as="fetch" crossorigin />
   <link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js" />
   <link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/loaders/GLTFLoader.js" />
   <link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/controls/OrbitControls.js" />
   <link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/environments/RoomEnvironment.js" />
-  <link rel="modulepreload" href="viewer3d.js?v=7" />
-  <link rel="modulepreload" href="cartridge_art.js?v=7" />
+  <link rel="modulepreload" href="viewer3d.js?v=8" />
 </head>
 <body>
   <header class="topbar">
-    <nav class="top-links" aria-label="Project links">
-      <a id="explorerProgramLink" href="#" target="_blank" rel="noopener">Solana Program</a>
-      <a href="https://github.com/socialitehermit/gameboy" target="_blank" rel="noopener">GitHub</a>
-    </nav>
+    <div class="menubar-right">
+      <div class="menubar-icons" aria-hidden="true">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+          <path d="M1.8 6.2a9.2 9.2 0 0 1 12.4 0M4.3 8.9a5.6 5.6 0 0 1 7.4 0M6.8 11.6a2 2 0 0 1 2.4 0" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
+          <circle cx="8" cy="13.2" r="0.9" fill="currentColor" />
+        </svg>
+        <svg width="13" height="13" viewBox="0 0 16 16" fill="none">
+          <path d="M3 10V8a5 5 0 0 1 10 0v2" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
+          <rect x="2" y="9.5" width="2.6" height="4.2" rx="1.2" stroke="currentColor" stroke-width="1.2" />
+          <rect x="11.4" y="9.5" width="2.6" height="4.2" rx="1.2" stroke="currentColor" stroke-width="1.2" />
+        </svg>
+        <svg width="12" height="13" viewBox="0 0 14 16" fill="none">
+          <path d="M3.5 4.8L10.3 10.7L7 13.8V2.2L10.3 5.3L3.5 11.2" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" />
+        </svg>
+        <svg width="20" height="12" viewBox="0 0 24 14" fill="none">
+          <rect x="1" y="2" width="19" height="10" rx="2.5" stroke="currentColor" stroke-width="1.3" />
+          <path d="M21.8 5.2v3.6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+          <path d="M11.6 3.9L8.4 7.6h2.6l-.8 2.6 3.4-3.8H11l.6-2.5z" fill="currentColor" />
+        </svg>
+      </div>
+      <span id="menuClock" class="menubar-clock" aria-hidden="true"></span>
+      <nav class="top-links" aria-label="Project links">
+        <a id="explorerProgramLink" href="#" target="_blank" rel="noopener">Solana Program</a>
+        <a href="https://github.com/socialitehermit/gameboy" class="menu-accent" target="_blank" rel="noopener">GitHub</a>
+      </nav>
+    </div>
   </header>
 
   <main class="workbench">
-    <aside class="col-left" aria-label="Cartridges and proofs">
+    <aside class="col-left" aria-label="Cartridges">
       <div id="cartGrid" class="cart-grid" role="group" aria-label="Select signature cartridge"></div>
       <div id="invadersSlot" class="invaders-slot"></div>
-
-      <details class="proofs">
-        <summary>19 Lean proofs</summary>
-        <p class="note">
-          All 19 theorems compile in Lean 4.37.1 with zero <code>sorry</code>, zero custom axioms, zero <code>native_decide</code>, and zero <code>bv_decide</code>. Every theorem depends strictly on a subset of <code>[propext, Classical.choice, Quot.sound]</code>.
-        </p>
-        <div class="spec-table-wrap">
-          <table class="spec-table">
-            <thead>
-              <tr>
-                <th>Theorem</th>
-                <th>Verified guarantee</th>
-                <th>File</th>
-              </tr>
-            </thead>
-            <tbody id="proofsBody"></tbody>
-          </table>
-        </div>
-      </details>
     </aside>
 
     <section id="handheldCol" class="handheld-col" aria-label="Interactive ModRetro Chromatic">
+      <div class="control-dock" role="toolbar" aria-label="Mode and proofs controls">
+        <button type="button" id="modeSwitchBtn" class="mode-switch" data-mode="sim" role="switch" aria-checked="false" aria-label="Toggle between Simulate and On-Chain mode">
+          <span class="ms-opt ms-left">Simulate</span>
+          <span class="ms-track" aria-hidden="true"><span class="ms-thumb"></span></span>
+          <span class="ms-opt ms-right">On-Chain</span>
+        </button>
+        <span class="dock-sep" aria-hidden="true"></span>
+        <button type="button" id="openProofsBtn" class="dock-btn" aria-haspopup="dialog" aria-controls="proofsModal">
+          <span>Lean proofs</span>
+          <span id="proofsCountBadge" class="dock-count">26</span>
+        </button>
+      </div>
+
       <div id="stage3d" class="stage-3d" role="group" aria-label="Interactive 3D ModRetro Chromatic">
         <div id="viewer3dMount" class="stage3d-mount"></div>
-        <div id="stage3dStatus" class="stage3d-status" role="status">Loading 3D Chromatic…</div>
+        <div id="stage3dStatus" class="stage3d-status" role="status">
+          <div class="win stage3d-loader">
+            <div class="win-bar">
+              <div class="win-dots" aria-hidden="true">
+                <span class="win-dot dot-r"></span>
+                <span class="win-dot dot-y"></span>
+                <span class="win-dot dot-g"></span>
+              </div>
+              <strong class="win-title">Loading Chromatic</strong>
+              <span class="win-spacer" aria-hidden="true"></span>
+            </div>
+            <div class="win-body stage3d-loader-body">
+              <div class="aqua-bar" aria-hidden="true"><div class="aqua-bar-fill"></div></div>
+            </div>
+          </div>
+        </div>
       </div>
 
       <div id="lcdFallback" class="lcd-fallback" hidden>
         <canvas id="lcd" width="480" height="432" aria-label="160 by 144 ModRetro Chromatic IPS display"></canvas>
       </div>
 
-      <button type="button" id="modeSwitchBtn" class="mode-switch" data-mode="sim" role="switch" aria-checked="false" aria-label="Toggle between Simulate and On-Chain mode">
-        <span class="ms-opt ms-left"><span class="ms-dot"></span>Simulate</span>
-        <span class="ms-track" aria-hidden="true"><span class="ms-thumb"></span></span>
-        <span class="ms-opt ms-right">On-Chain</span>
-      </button>
-
-      <div id="sessionDrawer" class="card session-drawer" hidden>
-        <p class="note">
-          <strong>On-Chain Mode</strong> creates a personal <code>StateAcct</code> on <span id="sessionCluster">Solana Devnet</span> (~0.058 SOL refundable rent) and sends real transactions for every button press and Ed25519 signature.
-        </p>
-        <div class="session-key-row">
-          <span>Session wallet: <code id="sessionPubkey">generating…</code></span>
-          <span id="sessionBalance" class="tag">0.0000 SOL</span>
+      <div id="sessionDrawer" class="win session-drawer" hidden>
+        <div class="win-bar">
+          <div class="win-dots" aria-hidden="true">
+            <span class="win-dot dot-r"></span>
+            <span class="win-dot dot-y"></span>
+            <span class="win-dot dot-g"></span>
+          </div>
+          <strong class="win-title">On-Chain Session</strong>
+          <span class="win-spacer" aria-hidden="true"></span>
         </div>
-        <div class="session-btns">
-          <button type="button" id="fundWalletBtn" class="btn btn-primary">Fund 0.10 SOL via Wallet</button>
-          <button type="button" id="airdropBtn" class="btn">Try Devnet Airdrop</button>
-          <a id="faucetLink" class="btn" href="https://faucet.solana.com/" target="_blank" rel="noopener">Faucet ↗</a>
-          <button type="button" id="refreshBalBtn" class="btn">Refresh &amp; Boot</button>
-          <button type="button" id="closeSessionBtn" class="btn" hidden>Close &amp; Reclaim Rent</button>
+        <div class="win-body">
+          <p class="note">
+            <strong>On-Chain Mode</strong> creates a personal <code>StateAcct</code> on <span id="sessionCluster">Solana Devnet</span> (~0.058 SOL refundable rent) and sends real transactions for every button press and Ed25519 signature.
+          </p>
+          <div class="session-key-row">
+            <span>Session wallet: <code id="sessionPubkey">generating…</code></span>
+            <span id="sessionBalance" class="tag">0.0000 SOL</span>
+          </div>
+          <div class="session-btns">
+            <button type="button" id="fundWalletBtn" class="btn btn-primary">Fund 0.10 SOL via Wallet</button>
+            <button type="button" id="refreshBalBtn" class="btn">Refresh &amp; Boot</button>
+            <button type="button" id="closeSessionBtn" class="btn" hidden>Close &amp; Reclaim Rent</button>
+          </div>
+          <div id="sessionMsg" class="session-msg"></div>
         </div>
-        <div id="sessionMsg" class="session-msg"></div>
       </div>
     </section>
 
     <aside class="col-right" aria-label="Cluster status and transactions">
-      <div class="card right-card">
-        <div class="card-head">
-          <div class="chain-status">
-            <span id="chainDot" class="chain-dot"></span>
-            <strong id="chainLabel">Devnet</strong>
+      <div class="win right-card">
+        <div class="win-bar">
+          <div class="win-dots" aria-hidden="true">
+            <span class="win-dot dot-r"></span>
+            <span class="win-dot dot-y"></span>
+            <span class="win-dot dot-g"></span>
           </div>
+          <strong id="chainLabel" class="win-title">Devnet</strong>
           <button type="button" id="downloadRomBtn" class="link-btn" hidden>Download .gb</button>
         </div>
 
-        <div class="divider"></div>
-
-        <div class="telemetry-row">
+        <div class="win-body">
+          <div class="telemetry-row">
           <div class="metric">
             <span class="metric-k">Status</span>
             <span id="mStatus" class="metric-v">STANDBY</span>
@@ -122,21 +156,66 @@
 
         <div class="divider"></div>
 
+        <div id="gameControls" class="game-controls" hidden>
+          <span class="game-controls-label">Space Invaders · continuous</span>
+          <button type="button" id="gamePauseBtn" class="btn">Pause</button>
+        </div>
+
         <div id="sigBlock" class="sig-block" hidden>
           <div class="sig-head">
             <strong id="sigHeadLabel">Ed25519 signature</strong>
             <span id="verifyBadge" class="verify-badge"></span>
           </div>
           <pre id="sigHex" class="mono-box"></pre>
+          <div id="keylessPrompt" class="keyless-prompt" hidden>
+            <strong id="keylessTitle">Keyless passphrase (0/4)</strong>
+            <p id="keylessBody" class="note">0 key bytes in cartridge ROM. Tap 4 buttons on the Chromatic (demo key: ↑ ↓ ← →) to derive the key in temporary RAM, sign, and shred it 8x.</p>
+            <div class="keyless-controls">
+              <button type="button" id="demoKeyBtn" class="btn btn-primary">Tap Demo Key (↑ ↓ ← →)</button>
+              <div class="keyless-pad" role="group" aria-label="Keyless passphrase buttons">
+                <button type="button" class="btn keyless-pad-btn" data-btn="up" aria-label="Up">▲</button>
+                <button type="button" class="btn keyless-pad-btn" data-btn="down" aria-label="Down">▼</button>
+                <button type="button" class="btn keyless-pad-btn" data-btn="left" aria-label="Left">◀</button>
+                <button type="button" class="btn keyless-pad-btn" data-btn="right" aria-label="Right">▶</button>
+                <button type="button" class="btn keyless-pad-btn" data-btn="a" aria-label="A">A</button>
+                <button type="button" class="btn keyless-pad-btn" data-btn="b" aria-label="B">B</button>
+              </div>
+            </div>
+          </div>
+          <div id="scrubStrip" class="scrub-strip" hidden></div>
         </div>
 
         <div id="txFeed" class="tx-feed" aria-live="polite">
           <div id="txEmpty" class="tx-empty">Pick a cartridge to start.</div>
         </div>
+        </div>
       </div>
     </aside>
   </main>
 
-  <script type="module" src="app.js?v=8"></script>
+  <div id="proofsModal" class="proofs-overlay" role="dialog" aria-modal="true" aria-labelledby="proofsModalTitle" hidden>
+    <div class="win proofs-sheet">
+      <div class="win-bar win-bar-notes">
+        <div class="win-dots">
+          <button type="button" id="closeProofsDot" class="win-dot dot-r dot-btn" aria-label="Close Lean proofs"></button>
+          <span class="win-dot dot-y" aria-hidden="true"></span>
+          <span class="win-dot dot-g" aria-hidden="true"></span>
+        </div>
+        <strong id="proofsModalTitle" class="win-title">26 Lean proofs</strong>
+        <button type="button" id="closeProofsBtn" class="modal-close" aria-label="Close Lean proofs">
+          <svg width="11" height="11" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+            <path d="M2 2L10 10M10 2L2 10" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+          </svg>
+        </button>
+      </div>
+      <div class="proofs-intro">
+        <p class="proofs-sub">Lean 4.37.1 &middot; <mark class="hl">zero sorry &middot; zero custom axioms</mark> &middot; zero <code>native_decide</code> / <code>bv_decide</code> &middot; <code>[propext, Classical.choice, Quot.sound]</code></p>
+        <div id="proofsFilters" class="segmented" role="tablist" aria-label="Filter proofs by file"></div>
+      </div>
+      <div id="proofsList" class="proofs-list" role="region" aria-label="Verified theorems"></div>
+    </div>
+  </div>
+
+  <script type="module" src="app.js?v=17"></script>
 </body>
 </html>

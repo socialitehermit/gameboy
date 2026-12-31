@@ -12,15 +12,30 @@
  */
 import fs from 'fs';
 import path from 'path';
+import crypto from 'crypto';
 
 const ROOT = path.resolve(new URL('..', import.meta.url).pathname);
 const BUILD = path.join(ROOT, 'build');
 const DOCS_ROMS = path.join(ROOT, 'docs', 'roms');
 
-// Base ROM emitted by Lean 4 using RFC 8032 test vector 1 seed/pubkey
+// Base ROM emitted by Lean 4 (code template; its embedded seed/pubkey are overwritten below)
 const baseRom = new Uint8Array(fs.readFileSync(path.join(BUILD, 'signer_v1.gb')));
 if (baseRom.length !== 32768) throw new Error(`Unexpected ROM size: ${baseRom.length}`);
-const walletPub = baseRom.subarray(0x3fdc, 0x3ffc); // d75a980182b10ab7...
+
+// 100% STATELESS KEYLESS MODE:
+// Demo passphrase = 4-button combo UP, DOWN, LEFT, RIGHT -> bytes [0x04, 0x08, 0x02, 0x01].
+// On-device keyless path computes SHA-512(pass)[0..31] in volatile WRAM and hashes it as the
+// Ed25519 seed. The ROM stores ZERO private-key bytes at 0x3FBC..0x3FDB.
+const PASS_BUTTONS = [0x04, 0x08, 0x02, 0x01];
+const passSeed = crypto.createHash('sha512').update(Buffer.from(PASS_BUTTONS)).digest().subarray(0, 32);
+const PKCS8_ED25519_PREFIX = Buffer.from('302e020100300506032b657004220420', 'hex');
+const privKey = crypto.createPrivateKey({
+  key: Buffer.concat([PKCS8_ED25519_PREFIX, passSeed]),
+  format: 'der',
+  type: 'pkcs8',
+});
+const spkiDer = crypto.createPublicKey(privKey).export({ format: 'der', type: 'spki' });
+const walletPub = new Uint8Array(spkiDer.subarray(spkiDer.length - 32));
 
 function readHex(file) {
   const hex = fs.readFileSync(path.join(BUILD, file), 'utf8').trim();
@@ -29,12 +44,33 @@ function readHex(file) {
   return out;
 }
 
+const OLD_PUB_VEC1 = Buffer.from('d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a', 'hex');
+const OLD_PUB_VEC2 = Buffer.from('3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c', 'hex');
+
+function replaceAll(buf, needle, repl) {
+  const view = Buffer.from(buf.buffer, buf.byteOffset, buf.byteLength);
+  let count = 0;
+  let idx = 0;
+  while ((idx = view.indexOf(needle, idx)) !== -1) {
+    buf.set(repl, idx);
+    count++;
+    idx += repl.length;
+  }
+  return count;
+}
+
 const txV2 = readHex('tx_v2_pq.hex');
-// Align V2 PQ payer pubkey (offset 42..73) with the shared RFC 8032 test vector 1 wallet
-txV2.set(walletPub, 42);
 const txLegacy = readHex('tx_legacy_multi_danger.hex');
 const txV0Alt = readHex('tx_v0_alt.hex');
 const txV1 = readHex('tx_v1.hex');
+
+// Patch walletPub into ALL 4 tx fixtures so every slot recognizes the keyless wallet signer.
+// V2 PQ fixture uses its own custom payer pubkey at byte offset 42..73; Legacy/V0/V1 use RFC 8032 vec1/vec2.
+txV2.set(walletPub, 42);
+for (const [name, tx] of [['txLegacy', txLegacy], ['txV0Alt', txV0Alt], ['txV1', txV1]]) {
+  const n = replaceAll(tx, OLD_PUB_VEC1, walletPub) + replaceAll(tx, OLD_PUB_VEC2, walletPub);
+  if (n === 0) throw new Error(`${name}: old wallet pubkey not found for patching`);
+}
 
 const slots = [
   { id: 'v2_pq', bootJoy: 0x00, bytes: txV2 },
@@ -45,6 +81,9 @@ const slots = [
 
 const rom = new Uint8Array(baseRom);
 rom.fill(0, 0x4000, 0x5000);
+// Stateless keyless mode: zero all 32 seed bytes and install the passphrase-derived pubkey.
+rom.fill(0, 0x3fbc, 0x3fdc);
+rom.set(walletPub, 0x3fdc);
 
 // Write "M4" magic at 0x3FB8 and 4 x u16 LE slot lengths at 0x3FB0..0x3FB7
 rom[0x3fb8] = 0x4d; // 'M'
@@ -75,7 +114,11 @@ rom[0x014f] = g & 0xff;
 
 const multiPath = path.join(DOCS_ROMS, 'signer_multi4.gb');
 fs.writeFileSync(multiPath, rom);
-console.log(`Wrote ${multiPath} (32,768 B, M4 4-in-1, hdrChk=0x${chk.toString(16).padStart(2, '0')})`);
+console.log(`Wrote ${multiPath} (32,768 B, M4 4-in-1, STATELESS KEYLESS, hdrChk=0x${chk.toString(16).padStart(2, '0')})`);
+console.log(`  passphrase buttons : UP,DOWN,LEFT,RIGHT = [0x04,0x08,0x02,0x01]`);
+console.log(`  keyless seed       : SHA-512(pass)[0..31] = ${Buffer.from(passSeed).toString('hex')} (never stored in ROM)`);
+console.log(`  ROM seed 0x3FBC..  : all zero (32 B)`);
+console.log(`  walletPub 0x3FDC.. : ${Buffer.from(walletPub).toString('hex')}`);
 for (let i = 0; i < 4; i++) {
   console.log(`  slot ${i} (bootJoy=0x${slots[i].bootJoy.toString(16).padStart(2, '0')}): ${slots[i].id.padEnd(20)} ${slots[i].bytes.length} B @ 0x${(0x4000 + i * 0x400).toString(16)}`);
 }

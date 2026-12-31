@@ -17,6 +17,7 @@ const OFF_TOTAL_INSNS = 56;
 const OFF_LAST_INSNS = 72;
 const OFF_INITIALIZED = 77;
 const OFF_WRAM = 8320;
+const OFF_HRAM = 16672;
 const OFF_SIG = OFF_WRAM + 0x100;
 const OFF_FB = 16800;
 const FB_SIZE = 5760;
@@ -172,6 +173,34 @@ function encodeShortVec(len) {
 // ---------------------------------------------------------------------------
 // StateAcct binary parser + 2bpp framebuffer unpacker (display only)
 // ---------------------------------------------------------------------------
+const SCRUB_WRAM_START = OFF_WRAM + 0x0600;
+const SCRUB_WRAM_END = OFF_WRAM + 0x0F00;
+const SCRUB_HRAM_LEN = 32;
+
+export function inspectSigningRam(buf) {
+  const wramScrub = buf.subarray(SCRUB_WRAM_START, SCRUB_WRAM_END);
+  const hramScrub = buf.subarray(OFF_HRAM, OFF_HRAM + SCRUB_HRAM_LEN);
+  let zeroBytes = 0;
+  for (let i = 0; i < wramScrub.length; i++) if (wramScrub[i] === 0) zeroBytes++;
+  for (let i = 0; i < hramScrub.length; i++) if (hramScrub[i] === 0) zeroBytes++;
+  const totalBytes = wramScrub.length + hramScrub.length;
+  const nonZeroBytes = totalBytes - zeroBytes;
+  const scrubRounds = buf[OFF_WRAM + 0x51];
+  const keyMode = buf[OFF_WRAM + 0x52];
+  const passLen = buf[OFF_WRAM + 0x53];
+  const entropySeed = buf[OFF_WRAM + 0x50];
+  return {
+    totalBytes,
+    zeroBytes,
+    nonZeroBytes,
+    scrubRounds,
+    keyMode,
+    passLen,
+    entropySeed,
+    allClean: nonZeroBytes === 0 && scrubRounds >= 8,
+  };
+}
+
 export function parseStateAccount(buf) {
   if (!buf || buf.length < STATE_SIZE) {
     throw new Error(`Invalid StateAcct length: ${buf ? buf.length : 0} (expected ${STATE_SIZE})`);
@@ -186,6 +215,7 @@ export function parseStateAccount(buf) {
     wram: buf.subarray(OFF_WRAM, OFF_WRAM + 96),
     sig: buf.subarray(OFF_SIG, OFF_SIG + 64),
     fb: buf.subarray(OFF_FB, OFF_FB + FB_SIZE),
+    scrub: inspectSigningRam(buf),
   };
 }
 

@@ -4,6 +4,7 @@ import LeanGB.Sha512Rom
 import LeanGB.Field25519Rom
 import LeanGB.Ed25519Tables
 import LeanGB.Ed25519SignRom
+import LeanGB.ScrubRom
 
 namespace LeanGB.SignerRom
 
@@ -13,6 +14,7 @@ open LeanGB.Sha512Rom
 open LeanGB.Field25519Rom
 open LeanGB.Ed25519Tables
 open LeanGB.Ed25519SignRom
+open LeanGB.ScrubRom
 
 /-! ## Fixed ROM addresses for formally verified LR35902 subroutines -/
 
@@ -22,7 +24,8 @@ def addrCheckedAdvance  : Nat := 0x01C0
 def addrCheckExactEnd   : Nat := 0x01E0
 def addrCompactU16      : Nat := 0x0200
 def addrApprovalGate    : Nat := 0x0260
-def addrMain            : Nat := 0x02A0
+-- addrScrubRam (0x02A0) and the keyless/entropy/scrub WRAM bytes come from LeanGB.ScrubRom.
+def addrMain            : Nat := 0x0300
 def addrMultiLens       : Nat := 0x3FB0  -- 4 x u16 LE slot lengths (slots 0..3 at 0x4000+k*0x400)
 def addrMultiMagic      : Nat := 0x3FB8  -- "M4" (0x4D, 0x34) enables 4-in-1 multi-tx ROM mode
 def addrWalletSeed      : Nat := 0x3FBC
@@ -178,18 +181,21 @@ def wramHasWarn        : Nat := 0xC04C  -- 1 byte (sticky)
 def wramActiveIxKind   : Nat := 0xC04D  -- 1 byte
 def wramAltBadge       : Nat := 0xC04E  -- 1 byte (active page)
 def wramActiveAltIdx   : Nat := 0xC04F  -- 1 byte (active page)
-def wramIxProgIdx      : Nat := 0xC050  -- 1 byte
-def wramIxNAccts       : Nat := 0xC051  -- 1 byte
-def wramIxAcctsPtr     : Nat := 0xC052  -- 2 bytes u16 LE
-def wramIxDataOff      : Nat := 0xC054  -- 2 bytes u16 LE
-def wramIxDataLen      : Nat := 0xC056  -- 2 bytes u16 LE
-def wramIxProgPtr      : Nat := 0xC058  -- 2 bytes u16 LE
-def wramIxKind         : Nat := 0xC05A  -- 1 byte
-def wramIxProgKind     : Nat := 0xC05B  -- 1 byte
-def wramIxRisk         : Nat := 0xC05C  -- 1 byte
-def wramIxAltBadge     : Nat := 0xC05D  -- 1 byte
-def wramIxAltIdx       : Nat := 0xC05E  -- 1 byte
+-- Parser scratch relocated to 0xC0A0..0xC0AE so 0xC050..0xC053 hold the
+-- shared keyless/entropy/scrub state (see ScrubRom).
+def wramIxProgIdx      : Nat := 0xC0A0  -- 1 byte
+def wramIxNAccts       : Nat := 0xC0A1  -- 1 byte
+def wramIxAcctsPtr     : Nat := 0xC0A2  -- 2 bytes u16 LE
+def wramIxDataOff      : Nat := 0xC0A4  -- 2 bytes u16 LE
+def wramIxDataLen      : Nat := 0xC0A6  -- 2 bytes u16 LE
+def wramIxProgPtr      : Nat := 0xC0A8  -- 2 bytes u16 LE
+def wramIxKind         : Nat := 0xC0AA  -- 1 byte
+def wramIxProgKind     : Nat := 0xC0AB  -- 1 byte
+def wramIxRisk         : Nat := 0xC0AC  -- 1 byte
+def wramIxAltBadge     : Nat := 0xC0AD  -- 1 byte
+def wramIxAltIdx       : Nat := 0xC0AE  -- 1 byte
 def wramActiveRisk     : Nat := 0xC05F  -- 1 byte
+def edPassBuf          : Nat := 0xCE40  -- 16 B keyless passphrase buffer (scrubbed range)
 def wramIxAmount       : Nat := 0xC060  -- 8 bytes
 def wramIxTo8          : Nat := 0xC068  -- 8 bytes
 def wramIxProgId8      : Nat := 0xC070  -- 8 bytes
@@ -272,7 +278,9 @@ def fontTiles : List (List UInt8) := [
   mkGlyph ["..##....","..##....","..######","..##....","..##....","..##....","..##....","..##...."],
   mkGlyph ["....##..","....##..","######..","....##..","....##..","....##..","....##..","....##.."],
   mkGlyph [".##.....","..##....","...##...","....##..","...##...","..##....",".##.....","........"], -- 54: '>'
-  mkGlyph ["..##.##.","..##.##.",".#######","..##.##.",".#######","..##.##.","..##.##.","........"]  -- 55: '#'
+  mkGlyph ["..##.##.","..##.##.",".#######","..##.##.",".#######","..##.##.","..##.##.","........"], -- 55: '#'
+  mkGlyph ["........","........","...##...","##.##.##","...##...","........","........","........"], -- 56: '*'
+  mkGlyph ["........","........","........","........","........","........","#######.","........"]  -- 57: '_'
 ]
 
 def tileTL : UInt8 := 46
@@ -299,6 +307,8 @@ def charToTile (c : Char) : UInt8 :=
   else if c == '/' then 45
   else if c == '>' then 54
   else if c == '#' then 55
+  else if c == '*' then 56
+  else if c == '_' then 57
   else 0
 
 def encodeStr (s : String) : List UInt8 :=
@@ -326,7 +336,7 @@ def pow10Lamports : List UInt8 :=
     let bytes := (List.range 8).map (fun i => UInt8.ofNat ((v.toNat >>> (i * 8)) &&& 0xFF))
     acc ++ bytes) []
 
-/-! ## Complete Clear-Signer Main Program Builder (at 0x02A0) -/
+/-! ## Complete Clear-Signer Main Program Builder (at 0x0300) -/
 
 private def ldDE (addr : Nat) (b : Builder) : Builder :=
   b.emit (0xFA :: u16le addr) |>.emit [0x5F] |>.emit (0xFA :: u16le (addr + 1)) |>.emit [0x57]
@@ -379,6 +389,27 @@ private def emitMainHeader (b0 : Builder) : Builder :=
     |>.emit [0x3E, 0xFF]
     |>.emit (0xEA :: u16le wramVer)
     |>.emit (0xEA :: u16le wramProgKind)
+    -- Boot entropy seed = DIV ^ LY ^ 0x5A; clear scrub/pass counters; detect stateless ROM
+    |>.emit [0xF0, 0x04, 0x47]                -- A = DIV; B = DIV
+    |>.emit [0xF0, 0x44, 0xA8, 0xEE, 0x5A]    -- A = LY; XOR B; XOR 0x5A
+    |>.emit (0xEA :: u16le wramEntropySeed)
+    |>.emit [0xAF]
+    |>.emit (0xEA :: u16le wramScrubRounds)
+    |>.emit (0xEA :: u16le wramPassLen)
+    -- wramKeyMode = 1 iff all 32 bytes of addrWalletSeed are zero (stateless keyless ROM)
+    |>.emit (0x21 :: u16le addrWalletSeed)
+    |>.emit [0x06, 32, 0xAF]
+    |>.lbl "boot_seed_lp"
+    |>.emit [0xB6, 0x23, 0x05]
+    |>.jrNZ "boot_seed_lp"
+    |>.emit [0xB7]                            -- OR A (A still holds OR of all 32 bytes)
+    |>.jrNZ "boot_seed_nz"
+    |>.emit [0x3E, 0x01]
+    |>.jr "boot_seed_st"
+    |>.lbl "boot_seed_nz"
+    |>.emit [0xAF]
+    |>.lbl "boot_seed_st"
+    |>.emit (0xEA :: u16le wramKeyMode)
     -- Default single-tx slot: txBase = 0x4000, txLen = *(u16*)0x3FFE
     |>.emit (0x21 :: u16le addrTxPayload)
     |> stHL wramTxBase
@@ -1299,7 +1330,10 @@ private def emitDrawAndLoop (b0 : Builder) : Builder :=
     |>.emit [0x76]                            -- HALT
     |>.emit (0xFA :: u16le wramStatus)
     |>.emit [0xFE, 0x01]
+    |>.jrZ "ml_input"                         -- clear-signing input
+    |>.emit [0xFE, 0x50]
     |>.jpNZ "main_loop"                       -- approved/rejected/invalid are absorbing!
+    |>.lbl "ml_input"
     -- Read D-pad (low nibble: b0=R, b1=L) and Buttons (high nibble: b4=A, b5=B) into B
     |>.emit [0x3E, 0x20, 0xE0, 0x00, 0xF0, 0x00, 0xF0, 0x00, 0x2F, 0xE6, 0x0F, 0x47]
     |>.emit [0x3E, 0x10, 0xE0, 0x00, 0xF0, 0x00, 0xF0, 0x00, 0x2F, 0xE6, 0x0F, 0xCB, 0x37]
@@ -1308,6 +1342,19 @@ private def emitDrawAndLoop (b0 : Builder) : Builder :=
     |>.emit (0xFA :: u16le wramPrevPad)
     |>.emit [0x2F, 0xA0, 0x4F]                -- C = edge
     |>.emit [0x78] |>.emit (0xEA :: u16le wramPrevPad)
+    -- Entropy harvest on EVERY rising-edge press (C != 0; C and prevPad preserved)
+    |>.emit [0x79, 0xB7]                      -- A = C; OR A (Z iff C == 0)
+    |>.jrZ "ml_no_entropy"
+    |>.emit (0xFA :: u16le wramEntropySeed)   -- A = seed
+    |>.emit [0x0F, 0xA9, 0x47]                -- RRCA; XOR C; B = A
+    |>.emit [0xF0, 0x04, 0xA8, 0x47]          -- A = DIV; XOR B; B = A
+    |>.emit [0xF0, 0x44, 0xA8]                -- A = LY; XOR B
+    |>.emit (0xEA :: u16le wramEntropySeed)   -- store mixed seed
+    |>.lbl "ml_no_entropy"
+    -- Status 0x50 enters keyless 4-button passphrase handler
+    |>.emit (0xFA :: u16le wramStatus)
+    |>.emit [0xFE, 0x50]
+    |>.jpZ "keyless_input"
     -- Check Right (bit 0 of C)
     |>.emit [0xCB, 0x41]                      -- BIT 0, C
     |>.jrZ "chk_left"
@@ -1346,6 +1393,19 @@ private def emitDrawAndLoop (b0 : Builder) : Builder :=
     |>.jrZ "chk_btn_b"
     |>.callAddr addrApprovalGate              -- formally verified multi-page approval gate!
     |>.jpC "main_loop"
+    -- Stateless keyless ROM? (wramKeyMode == 1) -> enter 4-button passphrase entry
+    |>.emit (0xFA :: u16le wramKeyMode)
+    |>.emit [0xB7]
+    |>.jrZ "do_ed25519_sign"
+    |>.emit [0x3E, 0x50]                      -- status = 0x50 (KEYLESS PASS ENTRY)
+    |>.emit (0xEA :: u16le wramStatus)
+    |>.emit [0xAF]
+    |>.emit (0xEA :: u16le wramPassLen)
+    |>.emit [0xAF, 0xE0, 0x40]
+    |>.callLbl "draw_status_row"
+    |>.emit [0x3E, 0x91, 0xE0, 0x40]
+    |>.jp "main_loop"
+    |>.lbl "do_ed25519_sign"
     -- Real on-device Ed25519 signing!
     |>.emit [0xF3]                            -- DI during crypto
     |>.emit [0x3E, 0x51]                      -- status = 0x51 (SIGNING)
@@ -1374,6 +1434,43 @@ private def emitDrawAndLoop (b0 : Builder) : Builder :=
     |>.callLbl "draw_status_row"
     |>.emit [0x3E, 0x91, 0xE0, 0x40]
     |>.jp "main_loop"
+    -- Keyless 4-button passphrase entry (wramStatus == 0x50)
+    |>.lbl "keyless_input"
+    |>.emit [0x79, 0xE6, 0x3F]                -- A = C & 0x3F (R/L/U/D/A/B)
+    |>.emit [0xB7]
+    |>.jpZ "main_loop"
+    |>.emit [0x4F]                            -- C = masked press
+    |>.emit (0xFA :: u16le wramPassLen)
+    |>.emit [0x5F, 0x16, 0x00]                -- E = passLen, D = 0
+    |>.emit (0x21 :: u16le edPassBuf)
+    |>.emit [0x19]                            -- HL = edPassBuf + passLen
+    |>.emit [0x71]                            -- (HL) = C
+    |>.emit (0xFA :: u16le wramPassLen)
+    |>.emit [0x3C]                            -- passLen++
+    |>.emit (0xEA :: u16le wramPassLen)
+    |>.emit [0xAF, 0xE0, 0x40]
+    |>.callLbl "draw_status_row"
+    |>.emit [0x3E, 0x91, 0xE0, 0x40]
+    |>.emit (0xFA :: u16le wramPassLen)
+    |>.emit [0xFE, 4]
+    |>.jpC "main_loop"                        -- fewer than 4 presses -> keep waiting
+    -- 4 presses entered: DI, mark SIGNING, derive ephemeral seed = SHA-512(pass[0..3])[0..31]
+    |>.emit [0xF3]
+    |>.emit [0x3E, 0x51]
+    |>.emit (0xEA :: u16le wramStatus)
+    |>.emit [0xAF, 0xE0, 0x40]
+    |>.callLbl "draw_status_row"
+    |>.emit [0x3E, 0x91, 0xE0, 0x40]
+    |>.callLbl "sha512_init"
+    |>.emit (0x21 :: u16le edPassBuf)
+    |>.emit [0x01, 4, 0]
+    |>.callLbl "sha512_update"
+    |>.emit (0x11 :: u16le edHashBuf)
+    |>.callLbl "sha512_final"
+    |>.emit (0x21 :: u16le edHashBuf)
+    |>.emit (0x11 :: u16le edEphemeralSeed)
+    |>.callLbl "fe_copy"
+    |>.jp "do_ed25519_sign"
 
 /-- Draw the active page body (rows 6..12), page indicator on row 3, and footer rows 14 & 16. -/
 private def emitDrawPage (b0 : Builder) : Builder :=
@@ -1518,16 +1615,19 @@ private def emitDrawPage (b0 : Builder) : Builder :=
     |>.emit [0xC9]
 
     |>.lbl "draw_status_row"
-    -- Clear row 14 and row 16 inner 18 cols
+    -- Clear rows 14, 15, 16 inner 18 cols
     |>.emit (0x21 :: u16le (tilemapAddr 14 1))
     |>.emit [0x06, 18, 0xAF]
     |>.lbl "dsr_c1" |>.emit [0x22, 0x05] |>.jrNZ "dsr_c1"
+    |>.emit (0x21 :: u16le (tilemapAddr 15 1))
+    |>.emit [0x06, 18, 0xAF]
+    |>.lbl "dsr_c15" |>.emit [0x22, 0x05] |>.jrNZ "dsr_c15"
     |>.emit (0x21 :: u16le (tilemapAddr 16 1))
     |>.emit [0x06, 18, 0xAF]
     |>.lbl "dsr_c2" |>.emit [0x22, 0x05] |>.jrNZ "dsr_c2"
     |>.emit (0x21 :: u16le (tilemapAddr 14 1))
     |>.emit (0xFA :: u16le wramStatus)
-    |>.emit [0xFE, 0x01] |>.jrNZ "dsr_chk_a1"
+    |>.emit [0xFE, 0x01] |>.jrNZ "dsr_chk_50"
     -- Ready: check if curPage + 1 == numIx && maxViewed + 1 == numIx
     |>.emit (0xFA :: u16le wramCurPage)
     |>.emit [0x3C, 0x47]
@@ -1544,14 +1644,44 @@ private def emitDrawPage (b0 : Builder) : Builder :=
     |>.ldDE_lbl "str_bar_next" |>.callLbl "draw_str_de"
     |>.emit (0x21 :: u16le (tilemapAddr 16 1))
     |>.ldDE_lbl "str_foot_lock" |>.jp "draw_str_de"
+    |>.lbl "dsr_chk_50"
+    |>.emit [0xFE, 0x50] |>.jrNZ "dsr_chk_a1"
+    |>.ldDE_lbl "str_st_keyless" |>.callLbl "draw_str_de"
+    |>.emit (0x21 :: u16le (tilemapAddr 16 1))
+    |>.ldDE_lbl "str_pass_pfx" |>.callLbl "draw_str_de"
+    -- Draw 4 passphrase slots at row 16 cols 7,9,11,13 ('*' entered, '_' pending)
+    |>.emit (0x21 :: u16le (tilemapAddr 16 7))
+    |>.emit (0xFA :: u16le wramPassLen)
+    |>.emit [0x4F, 0x06, 4]                   -- C = passLen, B = 4 slots
+    |>.lbl "dsr_pass_slot"
+    |>.emit [0x79, 0xB7]                      -- A = C; OR A
+    |>.jrZ "dsr_pass_und"
+    |>.emit [0x3E, 56]                        -- '*' tile
+    |>.emit [0x0D]                            -- DEC C
+    |>.jr "dsr_pass_wr"
+    |>.lbl "dsr_pass_und"
+    |>.emit [0x3E, 57]                        -- '_' tile
+    |>.lbl "dsr_pass_wr"
+    |>.emit [0x77, 0x23, 0x23]                -- (HL)=A; HL += 2 (skip space)
+    |>.emit [0x05]
+    |>.jrNZ "dsr_pass_slot"
+    |>.emit [0xC9]
     |>.lbl "dsr_chk_a1"
     |>.emit [0xFE, 0xA1] |>.jrNZ "dsr_chk_51"
     |>.ldDE_lbl "str_st_signed" |>.callLbl "draw_str_de"
-    |>.emit (0x21 :: u16le (tilemapAddr 16 1))
+    -- Signature hex on row 15
+    |>.emit (0x21 :: u16le (tilemapAddr 15 1))
     |>.ldDE_lbl "str_sig_pfx" |>.callLbl "draw_str_de"
     |>.emit (0x11 :: u16le wramSigOut)
     |>.emit [0x06, 8]
-    |>.jp "draw_hex_de_b"
+    |>.callLbl "draw_hex_de_b"
+    -- Bottom footer row 16: report 8-round RAM wipe when verified
+    |>.emit (0x21 :: u16le (tilemapAddr 16 1))
+    |>.emit (0xFA :: u16le wramScrubRounds)
+    |>.emit [0xFE, 8] |>.jrNZ "dsr_a1_nowipe"
+    |>.ldDE_lbl "str_foot_wiped" |>.jp "draw_str_de"
+    |>.lbl "dsr_a1_nowipe"
+    |>.ldDE_lbl "str_foot_done" |>.jp "draw_str_de"
     |>.lbl "dsr_chk_51"
     |>.emit [0xFE, 0x51] |>.jrNZ "dsr_chk_b0"
     |>.ldDE_lbl "str_st_signing" |>.callLbl "draw_str_de"
@@ -1758,12 +1888,15 @@ private def emitStaticData (b0 : Builder) : Builder :=
     |>.lbl "str_sign_locked"   |>.emit (encodeStr "APPROVAL LOCKED")
     |>.lbl "str_st_signed"     |>.emit (encodeInvStr " SIGNED! ED25519  ")
     |>.lbl "str_st_signing"    |>.emit (encodeInvStr " SIGNING ED25519  ")
+    |>.lbl "str_st_keyless"    |>.emit (encodeInvStr "KEYLESS: TAP 4-BTN")
+    |>.lbl "str_pass_pfx"      |>.emit (encodeStr "PASS: ")
     |>.lbl "str_sig_pfx"       |>.emit (encodeStr "S:")
     |>.lbl "str_foot_wait"     |>.emit (encodeStr "COMPUTING ON CPU")
     |>.lbl "str_st_rejected"   |>.emit (encodeInvStr "  TX REJECTED!    ")
     |>.lbl "str_foot_ready"    |>.emit (encodeStr "ALL PAGES VIEWED")
     |>.lbl "str_foot_lock"     |>.emit (encodeStr "VIEW ALL TO SIGN")
     |>.lbl "str_foot_done"     |>.emit (encodeStr "LEAN4 VERIFIED")
+    |>.lbl "str_foot_wiped"    |>.emit (encodeStr "RAM WIPED 8X OK!")
     |>.lbl "str_foot_err"      |>.emit (encodeStr "KERNEL GATE: DENY")
     -- Instruction labels (<= 18 chars each)
     |>.lbl "str_ix_sys_crt"    |>.emit (encodeStr "SYS CREATE ACCT")
@@ -1804,8 +1937,9 @@ def buildMainProgram : List UInt8 :=
   b.resolve
 
 /-- Build a complete 32 KB MBC0 `.gb` cartridge (DMG + GBC/ModRetro Chromatic dual-mode `$80`)
-embedding `txPayload` at `0x4000..0x4FFF`, the 32-byte `walletSeed` at `0x3FBC..0x3FDB`,
-the 32-byte `walletPubkey` at `0x3FDC..0x3FFB`, the 1 KB quarter-square table at `0x3A00..0x3DFF`,
+embedding `txPayload` at `0x4000..0x4FFF`, the 32-byte `walletSeed` at `0x3FBC..0x3FDB`
+(all-zero bytes select stateless keyless mode), the 32-byte `walletPubkey` at `0x3FDC..0x3FFB`,
+the 1 KB quarter-square table at `0x3A00..0x3DFF`, the 8-round scrub routine at `0x02A0..0x02FF`,
 and the 12,288 B precomputed Ed25519 basepoint comb at `0x5000..0x7FFF`. -/
 def buildSignerRomWithSeed (txPayload walletPubkey walletSeed : ByteArray) : ByteArray :=
   let base := ByteArray.mk (Array.replicate romSize (0 : UInt8))
@@ -1822,10 +1956,12 @@ def buildSignerRomWithSeed (txPayload walletPubkey walletSeed : ByteArray) : Byt
   let r9 := patchBytes r8 addrCheckExactEnd emitCheckExactEnd
   let r10 := patchBytes r9 addrCompactU16 emitCompactU16
   let r11 := patchBytes r10 addrApprovalGate emitApprovalGate
-  let r12 := patchBytes r11 addrMain buildMainProgram
+  let r11b := patchBytes r11 addrScrubRam emitScrubSigningRam
+  let r12 := patchBytes r11b addrMain buildMainProgram
   let r13 := patchBytes r12 addrQuarterSquare quarterSquareTable
   let slen := min walletSeed.size 32
-  let r14 := patchByteArray r13 addrWalletSeed (walletSeed.extract 0 slen)
+  let r14 := if walletSeed.size == 0 then patchBytes r13 addrWalletSeed (List.replicate 32 0)
+             else patchByteArray r13 addrWalletSeed (walletSeed.extract 0 slen)
   let wlen := min walletPubkey.size 32
   let r15 := patchByteArray r14 addrWalletPubkey (walletPubkey.extract 0 wlen)
   let len := min txPayload.size maxTxPayloadLen

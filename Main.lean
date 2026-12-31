@@ -5,6 +5,7 @@ open LeanGB.SolanaTx
 open LeanGB.SignerRom
 open LeanGB.Field25519Rom
 open LeanGB.Ed25519Tables
+open LeanGB.ScrubRom
 
 private def hexVal (c : Char) : Option Nat :=
   if '0' ≤ c && c ≤ '9' then some (c.toNat - '0'.toNat)
@@ -47,14 +48,29 @@ private def decodeKey32 (flagName : String) (hex : String) : Except String ByteA
     else throw s!"error: {flagName} must decode to exactly 32 bytes (got {w.size})"
   | none => throw s!"error: {flagName} must be 64 hex characters"
 
-private def resolveKeys (seedOpt walletOpt : Option String) : Except String (ByteArray × ByteArray) := do
-  let seed ← match seedOpt with
-    | none => pure defaultWalletSeed
-    | some h => decodeKey32 "--seed-hex" h
+private def resolvePassSeed (hex : String) : Except String ByteArray := do
+  let pass ← match decodeHex hex with
+    | some b =>
+      if b.size == 0 then throw "error: --pass-hex must decode to at least 1 byte"
+      else pure b
+    | none => throw "error: --pass-hex must be valid hex"
+  let digest := sha512 pass
+  return digest.extract 0 32
+
+private def resolveKeys (stateless : Bool) (passOpt seedOpt walletOpt : Option String) :
+    Except String (ByteArray × ByteArray × Bool) := do
+  let isStateless := stateless || passOpt.isSome
+  let seedForWallet ← match passOpt with
+    | some h => resolvePassSeed h
+    | none =>
+      match seedOpt with
+      | some h => decodeKey32 "--seed-hex" h
+      | none => pure defaultWalletSeed
   let wallet ← match walletOpt with
-    | none => pure (ed25519PubkeyFromSeed seed)
+    | none => pure (ed25519PubkeyFromSeed seedForWallet)
     | some h => decodeKey32 "--wallet-hex" h
-  return (seed, wallet)
+  let romSeed := if isStateless then ByteArray.empty else seedForWallet
+  return (romSeed, wallet, isStateless)
 
 private def runSelfTest : IO UInt32 := do
   let derived := ed25519PubkeyFromSeed defaultWalletSeed
@@ -68,22 +84,26 @@ private def runSelfTest : IO UInt32 := do
   IO.println s!"  emitCheckExactEnd   : {emitCheckExactEnd.length} B @ 0x01E0"
   IO.println s!"  emitCompactU16      : {emitCompactU16.length} B @ 0x0200"
   IO.println s!"  emitApprovalGate    : {emitApprovalGate.length} B @ 0x0260"
-  IO.println s!"  mainProgram (+Ed25519): {mainLen} B @ 0x02A0"
+  IO.println s!"  emitScrubSigningRam : {emitScrubSigningRam.length} B @ 0x02A0 (limit 96)"
+  IO.println s!"  mainProgram (+Ed25519): {mainLen} B @ 0x0300"
   IO.println s!"  bank0 end           : 0x{bank0End |> Nat.toDigits 16 |> String.ofList} (limit 0x3a00)"
   IO.println s!"  quarterSquareTable  : {quarterSquareTable.length} B @ 0x3A00"
   IO.println s!"  ed25519CombTable    : {ed25519CombTable.size} B @ 0x5000"
   IO.println s!"  RFC8032 keypair ok  : {pubOk} ({encodeHex derived})"
   let emptyRom := buildSignerRom ByteArray.empty derived
   let hchkOk := calcHeaderChecksum emptyRom == emptyRom.get! 0x014D
+  let statelessRom := buildSignerRomWithSeed ByteArray.empty derived ByteArray.empty
+  let statelessOk := (List.range 32).all (fun i => statelessRom.get! (addrWalletSeed + i) == 0)
   IO.println s!"  romSize             : {emptyRom.size} B (headerChecksumOk={hchkOk}, cgbFlag=0x{Nat.toDigits 16 (emptyRom.get! 0x0143).toNat |> String.ofList})"
-  if emptyRom.size != 32768 || !hchkOk || !pubOk || bank0End ≥ addrQuarterSquare || quarterSquareTable.length != 1024 || ed25519CombTable.size != 12288 then
+  IO.println s!"  stateless zero seed : {statelessOk}"
+  if emptyRom.size != 32768 || !hchkOk || !pubOk || bank0End ≥ addrQuarterSquare || quarterSquareTable.length != 1024 || ed25519CombTable.size != 12288 || emitScrubSigningRam.length > 96 || !statelessOk then
     IO.eprintln "SELF-TEST FAILED"
     return 1
   return 0
 
-private def emitOne (hexMode : Bool) (inPath outGb : String) (seedOpt walletOpt : Option String) : IO UInt32 := do
-  let (seed, wallet) ← match resolveKeys seedOpt walletOpt with
-    | .ok pair => pure pair
+private def emitOne (hexMode : Bool) (inPath outGb : String) (stateless : Bool) (passOpt seedOpt walletOpt : Option String) : IO UInt32 := do
+  let (seed, wallet, isStateless) ← match resolveKeys stateless passOpt seedOpt walletOpt with
+    | .ok triple => pure triple
     | .error e => IO.eprintln e; return 1
   let msg ←
     if hexMode then
@@ -103,32 +123,37 @@ private def emitOne (hexMode : Bool) (inPath outGb : String) (seedOpt walletOpt 
   let ixStr := match parsed with
     | some p => s!"{p.numIx} ix"
     | none   => "-"
-  IO.println s!"Emitted {outGb}: {rom.size} B | msg={msg.size} B | parsed={verStr} ({ixStr}) | hdrChk=0x{Nat.toDigits 16 hchk.toNat |> String.ofList}"
+  let keyMode := if isStateless then "KEYLESS" else "ROM-SEED"
+  IO.println s!"Emitted {outGb}: {rom.size} B | msg={msg.size} B | parsed={verStr} ({ixStr}) | keyMode={keyMode} | hdrChk=0x{Nat.toDigits 16 hchk.toNat |> String.ofList}"
   return 0
 
 private def usage : IO UInt32 := do
   IO.eprintln "Usage: lean-gb-signer [--self-test]"
-  IO.eprintln "       lean-gb-signer (--emit-hex | --emit-bin) [--seed-hex <64-hex>] [--wallet-hex <64-hex>] <in> <out.gb>"
+  IO.eprintln "       lean-gb-signer (--emit-hex | --emit-bin) [--stateless] [--pass-hex <hex>] [--seed-hex <64-hex>] [--wallet-hex <64-hex>] <in> <out.gb>"
   return 1
 
-private def parseEmitArgs : List String → Option String → Option String → List String → Except String (Option String × Option String × String × String)
-  | [], s, w, [inP, outP] => .ok (s, w, inP, outP)
-  | "--seed-hex" :: v :: rest, _, w, pos => parseEmitArgs rest (some v) w pos
-  | "--wallet-hex" :: v :: rest, s, _, pos => parseEmitArgs rest s (some v) pos
-  | a :: rest, s, w, pos =>
+private def parseEmitArgs :
+    List String → Bool → Option String → Option String → Option String → List String →
+    Except String (Bool × Option String × Option String × Option String × String × String)
+  | [], st, pass, s, w, [inP, outP] => .ok (st, pass, s, w, inP, outP)
+  | "--stateless" :: rest, _, pass, s, w, pos => parseEmitArgs rest true pass s w pos
+  | "--pass-hex" :: v :: rest, st, _, s, w, pos => parseEmitArgs rest st (some v) s w pos
+  | "--seed-hex" :: v :: rest, st, pass, _, w, pos => parseEmitArgs rest st pass (some v) w pos
+  | "--wallet-hex" :: v :: rest, st, pass, s, _, pos => parseEmitArgs rest st pass s (some v) pos
+  | a :: rest, st, pass, s, w, pos =>
     if a.startsWith "--" then .error s!"unknown flag: {a}"
-    else parseEmitArgs rest s w (pos ++ [a])
-  | _, _, _, _ => .error "bad args"
+    else parseEmitArgs rest st pass s w (pos ++ [a])
+  | _, _, _, _, _, _ => .error "bad args"
 
 def main (args : List String) : IO UInt32 := do
   match args with
   | ["--self-test"] | [] => runSelfTest
   | "--emit-hex" :: rest =>
-    match parseEmitArgs rest none none [] with
-    | .ok (s, w, inP, outP) => emitOne true inP outP s w
+    match parseEmitArgs rest false none none none [] with
+    | .ok (st, pass, s, w, inP, outP) => emitOne true inP outP st pass s w
     | .error _ => usage
   | "--emit-bin" :: rest =>
-    match parseEmitArgs rest none none [] with
-    | .ok (s, w, inP, outP) => emitOne false inP outP s w
+    match parseEmitArgs rest false none none none [] with
+    | .ok (st, pass, s, w, inP, outP) => emitOne false inP outP st pass s w
     | .error _ => usage
   | _ => usage

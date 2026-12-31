@@ -1,12 +1,14 @@
 import LeanGB.Lr35902
 import LeanGB.Sha512Rom
 import LeanGB.Field25519Rom
+import LeanGB.ScrubRom
 
 namespace LeanGB.Ed25519SignRom
 
 open LeanGB.Lr35902
 open LeanGB.Sha512Rom
 open LeanGB.Field25519Rom
+open LeanGB.ScrubRom
 
 /-!
 ## Clean-Room 8-Bit Sharp LR35902 RFC 8032 Ed25519 Signer
@@ -27,6 +29,7 @@ def addrWalletSeed : Nat := 0x3FBC  -- 32 B Ed25519 seed
 def addrWalletPub  : Nat := 0x3FDC  -- 32 B Ed25519 pubkey A
 def addrCombTable  : Nat := 0x5000  -- 12,288 B (16 x 8 x 96 B)
 def wramSigOut     : Nat := 0xC100  -- 64 B output signature (R || S)
+def edEphemeralSeed : Nat := 0xCE20  -- 32 B ephemeral seed (inside scrubbed 0xC600..0xCEFF)
 
 -- Extended point P = (X, Y, Z, T)
 def edPX      : Nat := 0xCB00
@@ -115,8 +118,19 @@ def emitEd25519Sign (b0 : Builder) : Builder :=
     |>.emit [0x78] |>.emit (0xEA :: u16le (edMsgLen + 1))
 
     -- 1. h = SHA-512(seed[0..31]) -> edHashBuf
+    -- Stateless keyless mode (wramKeyMode == 1) hashes the 32-byte ephemeral
+    -- seed derived on-device from the 4-button passphrase; otherwise the ROM seed.
     |>.callLbl "sha512_init"
-    |> (callShaUpdFixed · addrWalletSeed 32)
+    |>.emit (0xFA :: u16le wramKeyMode)
+    |>.emit [0xFE, 0x01]
+    |>.jrNZ "ed_seed_rom"
+    |>.emit (0x21 :: u16le edEphemeralSeed)
+    |>.jr "ed_seed_upd"
+    |>.lbl "ed_seed_rom"
+    |>.emit (0x21 :: u16le addrWalletSeed)
+    |>.lbl "ed_seed_upd"
+    |>.emit (0x01 :: u16le 32)
+    |>.callLbl "sha512_update"
     |>.emit (0x11 :: u16le edHashBuf)
     |>.callLbl "sha512_final"
 
@@ -161,7 +175,8 @@ def emitEd25519Sign (b0 : Builder) : Builder :=
     -- 6. edWide = edR + edK * edClampedA; S = edWide mod L -> wramSigOut + 32
     |>.callLbl "ed_muladd_r_ka"
     |>.emit (0x11 :: u16le (wramSigOut + 32))
-    |>.jp "ed_mod_l"
+    |>.callLbl "ed_mod_l"
+    |>.emit (0xC3 :: u16le addrScrubRam)       -- tail-call verified 8-round entropy scrub + zero pass!
 
     -- =========================================================================
     -- ed_double: P = 2 * P in extended coordinates (a = -1)

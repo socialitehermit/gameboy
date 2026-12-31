@@ -9,6 +9,7 @@ Usage:
   python3 test_and_demo.py --emit          # force re-emit all ROMs via `lake exe lean-gb-signer`
   python3 test_and_demo.py --render-showcase  # render showcase PNG + approval GIF from agave_frames.json
 """
+import hashlib
 import json
 import struct
 import subprocess
@@ -22,7 +23,8 @@ BUILD = ROOT / "build"
 
 sys.path.insert(0, str(ROOT / "emulator"))
 from constants import (
-    OFF_WRAM, OFF_FB, OFF_TOTAL_INSNS, FB_SIZE, BTN_A, BTN_B, BTN_RIGHT,
+    OFF_WRAM, OFF_HRAM, OFF_FB, OFF_TOTAL_INSNS, FB_SIZE, WRAM_SIZE,
+    BTN_A, BTN_B, BTN_RIGHT, BTN_LEFT, BTN_UP, BTN_DOWN,
     calc_header_checksum, NINTENDO_LOGO, ROM_SIZE,
 )
 from ref_gameboy import RefGameBoy, fb_to_dmg_image, save_dmg_gif
@@ -53,6 +55,10 @@ W_CUR_PAGE     = 0x49
 W_MAX_VIEWED   = 0x4A
 W_HAS_DANGER   = 0x4B
 W_ALT_BADGE    = 0x4E
+W_ENTROPY_SEED = 0x50
+W_SCRUB_ROUNDS = 0x51
+W_KEY_MODE     = 0x52
+W_PASS_LEN     = 0x53
 W_SIG_OFF      = 0x100  # 64-byte Ed25519 signature (R || S) at 0xC100..0xC13F
 
 WRAM_BYTES = 96
@@ -71,6 +77,24 @@ def verify_ed25519_node(pub_hex: str, msg_hex: str, sig_hex: str) -> bool:
     )
     res = subprocess.run(["node", "-e", js, pub_hex, msg_hex, sig_hex])
     return res.returncode == 0
+
+
+def ed25519_pub_from_seed_node(seed_hex: str) -> str:
+    """Derive an Ed25519 public key from a 32-byte seed using Node/OpenSSL PKCS8 DER."""
+    js = (
+        "const crypto = require('crypto');"
+        "const seed = Buffer.from(process.argv[1], 'hex');"
+        "const pkcs8 = Buffer.concat([Buffer.from('302e020100300506032b657004220420','hex'), seed]);"
+        "const priv = crypto.createPrivateKey({key: pkcs8, format: 'der', type: 'pkcs8'});"
+        "const spki = crypto.createPublicKey(priv).export({format: 'der', type: 'spki'});"
+        "process.stdout.write(spki.subarray(spki.length - 32).toString('hex'));"
+    )
+    res = subprocess.run(["node", "-e", js, seed_hex], capture_output=True, text=True, check=True)
+    return res.stdout.strip()
+
+
+def build_multi_rom():
+    subprocess.run(["node", str(ROOT / "scripts" / "build_multi_rom.mjs")], cwd=ROOT, check=True)
 
 
 def emit_roms(force: bool = False):
@@ -138,6 +162,17 @@ def run_ref_suite():
                 sig_hex = sig_bytes.hex()
                 assert verify_ed25519_node(c["walletHex"], msg_hex, sig_hex), (
                     f"{name}: OpenSSL Ed25519 verify FAILED! pub={c['walletHex']} sig={sig_hex}"
+                )
+                full_wram = bytes(gb.state[OFF_WRAM : OFF_WRAM + WRAM_SIZE])
+                hram = bytes(gb.state[OFF_HRAM : OFF_HRAM + 0x80])
+                assert full_wram[0x600:0xF00] == bytes(2304), (
+                    f"{name}: RAM scrub failed: WRAM 0xC600..0xCEFF not all zero"
+                )
+                assert hram[0x00:0x20] == bytes(32), (
+                    f"{name}: RAM scrub failed: HRAM 0xFF80..0xFF9F not all zero"
+                )
+                assert full_wram[W_SCRUB_ROUNDS] == 8, (
+                    f"{name}: wramScrubRounds {full_wram[W_SCRUB_ROUNDS]} != 8"
                 )
             else:
                 assert gb.step_frame(joy, 25000, 1) == 0, f"{name}: frame {fi} error"
@@ -226,6 +261,82 @@ def run_ref_suite():
     print(f"\nReference LR35902 suite: {passed}/{total} PASSED (all Ed25519 sigs OpenSSL-verified) -> {BUILD / 'ref_vectors.json'}")
 
 
+def run_keyless_multi_test():
+    """8th test: docs/roms/signer_multi4.gb stateless keyless mode, slot 0 (V2 PQ)."""
+    multi_path = ROOT / "docs" / "roms" / "signer_multi4.gb"
+    assert multi_path.exists(), f"missing {multi_path} (run node scripts/build_multi_rom.mjs)"
+    rom = multi_path.read_bytes()
+    assert len(rom) == ROM_SIZE, f"signer_multi4.gb bad size {len(rom)}"
+    assert rom[0x0104:0x0134] == NINTENDO_LOGO
+    assert calc_header_checksum(rom) == rom[0x014D]
+    assert rom[0x3FBC:0x3FDC] == bytes(32), "stateless ROM seed 0x3FBC..0x3FDB is not all zero"
+    pass_buttons = bytes([0x04, 0x08, 0x02, 0x01])  # UP, DOWN, LEFT, RIGHT
+    seed = hashlib.sha512(pass_buttons).digest()[:32]
+    expected_pub = ed25519_pub_from_seed_node(seed.hex())
+    assert rom[0x3FDC:0x3FFC].hex() == expected_pub, (
+        f"ROM walletPub {rom[0x3FDC:0x3FFC].hex()} != pub(SHA-512(pass)[0..31]) {expected_pub}"
+    )
+
+    gb = RefGameBoy(rom)
+    assert gb.init() == 0
+    def wram():
+        return bytes(gb.state[OFF_WRAM : OFF_WRAM + WRAM_SIZE])
+    def hram():
+        return bytes(gb.state[OFF_HRAM : OFF_HRAM + 0x80])
+
+    assert gb.step_frame(0x00, 25000, 1) == 0, "keyless boot error"
+    w = wram()
+    assert w[W_STATUS] == STATUS_READY, f"keyless boot status 0x{w[W_STATUS]:02X}"
+    assert w[W_VER] == 3, f"keyless slot 0 expected V2 (ver=3), got {w[W_VER]}"
+    assert w[W_KEY_MODE] == 1, f"wramKeyMode {w[W_KEY_MODE]} != 1"
+    assert w[W_PASS_LEN] == 0
+    assert w[W_SCRUB_ROUNDS] == 0
+
+    assert gb.step_frame(BTN_A, 25000, 1) == 0, "keyless BTN_A error"
+    assert wram()[W_STATUS] == 0x50, f"expected keyless pass entry 0x50, got 0x{wram()[W_STATUS]:02X}"
+    assert wram()[W_PASS_LEN] == 0
+    assert gb.step_frame(0x00, 25000, 1) == 0, "keyless A release error"
+
+    for i, btn in enumerate([BTN_UP, BTN_DOWN, BTN_LEFT, BTN_RIGHT]):
+        assert gb.step_frame(btn, 65000 if i == 3 else 25000, 0) == 0, f"keyless press {i} error"
+        w = wram()
+        assert w[W_PASS_LEN] == i + 1, f"keyless passLen {w[W_PASS_LEN]} != {i + 1}"
+        if i < 3:
+            assert w[W_STATUS] == 0x50, f"keyless status after press {i}: 0x{w[W_STATUS]:02X}"
+            assert gb.step_frame(0x00, 25000, 1) == 0, f"keyless release {i} error"
+            assert wram()[W_STATUS] == 0x50
+            assert wram()[W_PASS_LEN] == i + 1
+        else:
+            assert w[W_STATUS] in (STATUS_SIGNING, STATUS_APPROVED), (
+                f"keyless status after 4th press: 0x{w[W_STATUS]:02X}"
+            )
+            chunks = 0
+            while wram()[W_STATUS] != STATUS_APPROVED:
+                assert gb.step_frame(0x00, 65000, 0) == 0, f"keyless sign chunk {chunks} error"
+                chunks += 1
+                assert chunks < 1200, "keyless Ed25519 sign did not complete in 1200 chunks"
+            assert gb.step_frame(0x00, 25000, 1) == 0, "keyless final render error"
+
+    w = wram()
+    h = hram()
+    assert w[W_STATUS] == STATUS_APPROVED, f"keyless final status 0x{w[W_STATUS]:02X}"
+    assert w[0x600:0xF00] == bytes(2304), "keyless RAM scrub failed: WRAM 0xC600..0xCEFF not zero"
+    assert h[0x00:0x20] == bytes(32), "keyless RAM scrub failed: HRAM 0xFF80..0xFF9F not zero"
+    assert w[W_SCRUB_ROUNDS] == 8, f"keyless wramScrubRounds {w[W_SCRUB_ROUNDS]} != 8"
+    assert w[W_KEY_MODE] == 1, f"keyless wramKeyMode {w[W_KEY_MODE]} != 1"
+    sig_hex = w[W_SIG_OFF:W_SIG_OFF + 64].hex()
+    msg_len = rom[0x3FB0] | (rom[0x3FB1] << 8)
+    msg_hex = rom[0x4000:0x4000 + msg_len].hex()
+    assert verify_ed25519_node(expected_pub, msg_hex, sig_hex), (
+        f"keyless OpenSSL Ed25519 verify FAILED! pub={expected_pub} sig={sig_hex}"
+    )
+    print(
+        "  [PASS] signer_multi4.gb (STATELESS KEYLESS) | slot 0 V2 PQ | Ed25519 VERIFIED | "
+        "scrub 2336/2336 zero | rounds=8 | keyMode=1 | ROM seed 0x3FBC..=32x00"
+    )
+    print("\nStateless keyless mode suite: 1/1 PASSED (0 failed)")
+
+
 def render_showcase():
     agave = json.loads((BUILD / "agave_frames.json").read_text())
     scale = 3
@@ -301,4 +412,6 @@ if __name__ == "__main__":
         render_showcase()
     else:
         emit_roms(force="--emit" in sys.argv)
+        build_multi_rom()
         run_ref_suite()
+        run_keyless_multi_test()

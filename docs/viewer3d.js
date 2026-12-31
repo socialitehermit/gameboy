@@ -91,7 +91,7 @@ function tuneNodeMaterials(node, params) {
   return result;
 }
 
-function localBoundingBoxCenter(node) {
+function localBoundingBox(node) {
   node.updateWorldMatrix(true, true);
   const inverseWorld = new THREE.Matrix4().copy(node.matrixWorld).invert();
   const relative = new THREE.Matrix4();
@@ -104,6 +104,11 @@ function localBoundingBoxCenter(node) {
     relative.multiplyMatrices(inverseWorld, child.matrixWorld);
     box.union(local.clone().applyMatrix4(relative));
   });
+  return box;
+}
+
+function localBoundingBoxCenter(node) {
+  const box = localBoundingBox(node);
   return box.isEmpty() ? new THREE.Vector3() : box.getCenter(new THREE.Vector3());
 }
 
@@ -761,7 +766,27 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
     window.addEventListener('pointerup', onPointerRelease, true);
     window.addEventListener('pointercancel', onPointerRelease, true);
 
-    // Soft cursor tracking (max +/-45 deg via tanh so it stiffens toward the edges)
+    // Soft cursor tracking (max +/-45 deg via tanh); locks straight forward when hovered over the handheld
+    const handheldLocalBox = localBoundingBox(nodes[NODE.shell]);
+    const shellInvWorld = new THREE.Matrix4();
+    const localRay = new THREE.Ray();
+    const hoverNdc = new THREE.Vector2();
+    const hoverRaycaster = new THREE.Raycaster();
+
+    function isHoveringHandheld(clientX, clientY) {
+      if (handheldLocalBox.isEmpty()) return false;
+      const rect = domEl.getBoundingClientRect();
+      if (!rect.width || !rect.height) return false;
+      if (clientX < rect.left || clientX > rect.right || clientY < rect.top || clientY > rect.bottom) return false;
+      hoverNdc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+      hoverNdc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+      hoverRaycaster.setFromCamera(hoverNdc, camera);
+      tiltGroup.updateMatrixWorld(true);
+      shellInvWorld.copy(nodes[NODE.shell].matrixWorld).invert();
+      localRay.copy(hoverRaycaster.ray).applyMatrix4(shellInvWorld);
+      return localRay.intersectsBox(handheldLocalBox);
+    }
+
     const canHover = window.matchMedia && window.matchMedia('(hover: hover)').matches;
     onControlsStart = () => { orbitDragging = true; };
     onControlsEnd = () => { orbitDragging = false; };
@@ -770,6 +795,11 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
 
     onGlobalPointerMove = (e) => {
       if (!canHover || e.pointerType === 'touch' || orbitDragging) return;
+      if (isHoveringHandheld(e.clientX, e.clientY)) {
+        targetYaw = 0;
+        targetPitch = 0;
+        return;
+      }
       const rect = domEl.getBoundingClientRect();
       const cx = rect.left + rect.width * 0.5;
       const cy = rect.top + rect.height * 0.5;

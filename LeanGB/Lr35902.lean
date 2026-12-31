@@ -402,13 +402,14 @@ def patchBytes (rom : ByteArray) (addr : Nat) : List UInt8 → ByteArray
     let r' := if addr < rom.size then rom.set! addr b else rom
     patchBytes r' (addr + 1) bs
 
+def patchByteArrayAux (rom : ByteArray) (addr : Nat) (src : ByteArray) : Nat → Nat → ByteArray
+  | _, 0 => rom
+  | i, rem + 1 =>
+    let r' := if addr + i < rom.size then rom.set! (addr + i) (src.get! i) else rom
+    patchByteArrayAux r' addr src (i + 1) rem
+
 def patchByteArray (rom : ByteArray) (addr : Nat) (src : ByteArray) : ByteArray :=
-  Id.run do
-    let mut out := rom
-    for i in [0:src.size] do
-      if addr + i < out.size then
-        out := out.set! (addr + i) (src.get! i)
-    return out
+  patchByteArrayAux rom addr src 0 src.size
 
 def finalizeHeader (rom : ByteArray) : ByteArray :=
   let hchk := calcHeaderChecksum rom
