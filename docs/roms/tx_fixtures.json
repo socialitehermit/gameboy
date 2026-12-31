@@ -1,0 +1,237 @@
+{
+  "recipientHex8": "1124374a5d708396",
+  "blockhashHex8": "a5acb3bac1c8cfd6",
+  "pqAddress": "BAwFLLhTTUFeGyrAGQmE9BFvyT3yRrabvfLXA8hZk3Kh",
+  "cases": [
+    {
+      "name": "v2_pq",
+      "hexFile": "tx_v2_pq.hex",
+      "romFile": "signer_v2_pq.gb",
+      "msgLen": 164,
+      "seedHex": "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
+      "walletHex": "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+      "walletName": "pqPayer",
+      "verTag": 3,
+      "progKind": 1,
+      "cfgMask": 12,
+      "cfgLen": 8,
+      "lamports": "1500000000",
+      "action": "approve",
+      "script": [
+        {
+          "joy": 0,
+          "expectStatus": 1
+        },
+        {
+          "joy": 16,
+          "expectStatus": 161,
+          "signEd25519": true
+        }
+      ]
+    },
+    {
+      "name": "v1",
+      "hexFile": "tx_v1.hex",
+      "romFile": "signer_v1.gb",
+      "msgLen": 160,
+      "seedHex": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+      "walletHex": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+      "walletName": "legacyPayer",
+      "verTag": 2,
+      "progKind": 1,
+      "cfgMask": 4,
+      "cfgLen": 4,
+      "lamports": "250000000",
+      "action": "reject",
+      "script": [
+        {
+          "joy": 0,
+          "expectStatus": 1
+        },
+        {
+          "joy": 32,
+          "expectStatus": 176
+        }
+      ]
+    },
+    {
+      "name": "legacy_multi_danger",
+      "hexFile": "tx_legacy_multi_danger.hex",
+      "romFile": "signer_legacy_multi_danger.gb",
+      "msgLen": 236,
+      "seedHex": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+      "walletHex": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+      "walletName": "legacyPayer",
+      "verTag": 0,
+      "progKind": 13,
+      "cfgMask": 0,
+      "cfgLen": 0,
+      "lamports": "500000000",
+      "action": "multi_approve",
+      "script": [
+        {
+          "joy": 0,
+          "expectStatus": 1,
+          "expectPage": 0,
+          "expectMaxViewed": 0,
+          "expectDanger": 1
+        },
+        {
+          "joy": 16,
+          "expectStatus": 1,
+          "expectPage": 0,
+          "expectMaxViewed": 0,
+          "expectDanger": 1
+        },
+        {
+          "joy": 1,
+          "expectStatus": 1,
+          "expectPage": 1,
+          "expectMaxViewed": 1,
+          "expectDanger": 1,
+          "expectAmount": "500000000",
+          "expectTo": true
+        },
+        {
+          "joy": 0,
+          "expectStatus": 1,
+          "expectPage": 1,
+          "expectMaxViewed": 1,
+          "expectDanger": 1
+        },
+        {
+          "joy": 1,
+          "expectStatus": 1,
+          "expectPage": 2,
+          "expectMaxViewed": 2,
+          "expectDanger": 1,
+          "expectAmount": "500000000",
+          "expectTo": true
+        },
+        {
+          "joy": 16,
+          "expectStatus": 161,
+          "expectPage": 2,
+          "expectMaxViewed": 2,
+          "expectDanger": 1,
+          "signEd25519": true
+        }
+      ]
+    },
+    {
+      "name": "v0_alt",
+      "hexFile": "tx_v0_alt.hex",
+      "romFile": "signer_v0_alt.gb",
+      "msgLen": 236,
+      "seedHex": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+      "walletHex": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+      "walletName": "legacyPayer",
+      "verTag": 1,
+      "progKind": 16,
+      "cfgMask": 0,
+      "cfgLen": 0,
+      "lamports": "500000000",
+      "action": "multi_approve",
+      "script": [
+        {
+          "joy": 0,
+          "expectStatus": 1,
+          "expectPage": 0,
+          "expectMaxViewed": 0
+        },
+        {
+          "joy": 1,
+          "expectStatus": 1,
+          "expectPage": 1,
+          "expectMaxViewed": 1,
+          "expectAmount": "500000000",
+          "expectAltBadge": 1
+        },
+        {
+          "joy": 16,
+          "expectStatus": 161,
+          "expectPage": 1,
+          "expectMaxViewed": 1,
+          "signEd25519": true
+        }
+      ]
+    },
+    {
+      "name": "attack_badmask",
+      "hexFile": "tx_attack_badmask.hex",
+      "romFile": "signer_attack_badmask.gb",
+      "msgLen": 164,
+      "seedHex": "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
+      "walletHex": "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+      "walletName": "pqPayer",
+      "verTag": 3,
+      "progKind": 255,
+      "cfgMask": 1,
+      "cfgLen": 0,
+      "lamports": "0",
+      "action": "blocked",
+      "script": [
+        {
+          "joy": 0,
+          "expectStatus": 238
+        },
+        {
+          "joy": 16,
+          "expectStatus": 238
+        }
+      ]
+    },
+    {
+      "name": "attack_trailing",
+      "hexFile": "tx_attack_trailing.hex",
+      "romFile": "signer_attack_trailing.gb",
+      "msgLen": 165,
+      "seedHex": "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
+      "walletHex": "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+      "walletName": "pqPayer",
+      "verTag": 3,
+      "progKind": 255,
+      "cfgMask": 12,
+      "cfgLen": 8,
+      "lamports": "0",
+      "action": "blocked",
+      "script": [
+        {
+          "joy": 0,
+          "expectStatus": 238
+        },
+        {
+          "joy": 16,
+          "expectStatus": 238
+        }
+      ]
+    },
+    {
+      "name": "attack_notsigner",
+      "hexFile": "tx_attack_notsigner.hex",
+      "romFile": "signer_attack_notsigner.gb",
+      "msgLen": 164,
+      "seedHex": "c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7",
+      "walletHex": "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025",
+      "walletName": "rfc8032Pubkey",
+      "verTag": 3,
+      "progKind": 1,
+      "cfgMask": 12,
+      "cfgLen": 8,
+      "lamports": "1500000000",
+      "action": "not_signer",
+      "script": [
+        {
+          "joy": 0,
+          "expectStatus": 238,
+          "expectWalletIsSigner": 0
+        },
+        {
+          "joy": 16,
+          "expectStatus": 238,
+          "expectWalletIsSigner": 0
+        }
+      ]
+    }
+  ]
+}

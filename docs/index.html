@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>lean-gb-signer · 32 KB Lean 4 Solana Hardware Signer</title>
+  <meta name="description" content="A 32 KB MBC0 Game Boy and ModRetro Chromatic Solana hardware wallet emitted from Lean 4 with 19 pure-kernel proofs, real 8-bit Ed25519 signing, and live on-chain Agave execution." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand-wrap">
+      <h1 class="brand">lean-gb-signer</h1>
+      <span class="brand-sub">32 KB Lean 4.37.1 Solana signer for DMG-01, ModRetro Chromatic, and Agave 4.5.0</span>
+    </div>
+    <nav class="top-links" aria-label="Project links">
+      <a href="https://github.com/socialitehermit/gameboy" target="_blank" rel="noopener">GitHub</a>
+      <a href="https://github.com/socialitehermit/gameboy/blob/main/LeanGB/Proofs.lean" target="_blank" rel="noopener">Proofs</a>
+      <a href="https://github.com/socialitehermit/gameboy/blob/main/README.md" target="_blank" rel="noopener">Readme</a>
+    </nav>
+  </header>
+
+  <main class="workbench">
+    <section class="handheld-col" aria-label="Interactive Game Boy DMG-01">
+      <div class="dmg-shell">
+        <div class="dmg-grooves">
+          <span>DMG-01 · 32 KB MBC0</span>
+          <span>8-BIT LR35902</span>
+        </div>
+
+        <div class="dmg-bezel">
+          <div class="bezel-header">
+            <div class="bezel-stripes"><span></span><span></span></div>
+            <span class="bezel-label">DOT MATRIX WITH STEREO SOUND</span>
+            <div class="bezel-stripes" style="max-width:44px"><span></span><span></span></div>
+          </div>
+          <div class="bezel-screen-row">
+            <div class="battery-col">
+              <span id="powerLed" class="led" aria-hidden="true"></span>
+              <span class="battery-text">BAT</span>
+            </div>
+            <div class="lcd-well">
+              <canvas id="lcd" width="160" height="144" aria-label="160 by 144 Game Boy LCD display"></canvas>
+            </div>
+          </div>
+        </div>
+
+        <div class="dmg-wordmark">
+          <span class="wm-n">LEAN 4</span>
+          <span class="wm-gb">GAME BOY</span>
+        </div>
+
+        <div class="controls-row">
+          <div class="dpad" role="group" aria-label="D-pad">
+            <button type="button" class="dpad-btn dpad-up" data-btn="up" aria-label="Up">▲</button>
+            <button type="button" class="dpad-btn dpad-down" data-btn="down" aria-label="Down">▼</button>
+            <button type="button" class="dpad-btn dpad-left" data-btn="left" aria-label="Left">◀</button>
+            <button type="button" class="dpad-btn dpad-right" data-btn="right" aria-label="Right">▶</button>
+            <div class="dpad-center" aria-hidden="true"></div>
+          </div>
+
+          <div class="ab-well" role="group" aria-label="Action buttons">
+            <div class="ab-item">
+              <button type="button" class="ab-btn" data-btn="b" aria-label="B button"></button>
+              <span class="ab-lbl">B</span>
+            </div>
+            <div class="ab-item">
+              <button type="button" class="ab-btn" data-btn="a" aria-label="A button"></button>
+              <span class="ab-lbl">A</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="meta-btns">
+          <div class="pill-wrap">
+            <button type="button" class="pill-btn" data-btn="select" aria-label="Select"></button>
+            <span class="pill-lbl">SELECT</span>
+          </div>
+          <div class="pill-wrap">
+            <button type="button" class="pill-btn" data-btn="start" aria-label="Start"></button>
+            <span class="pill-lbl">START</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="handheld-actions">
+        <button type="button" id="downloadRomBtn" class="btn btn-primary">Download 32 KB .gb</button>
+        <button type="button" id="resetBtn" class="btn">Reset</button>
+      </div>
+
+      <div class="key-hint">
+        Keys: <kbd>←</kbd> <kbd>→</kbd> page / move · <kbd>Enter</kbd> or <kbd>Z</kbd> sign (A) · <kbd>Esc</kbd> or <kbd>X</kbd> reject (B)
+      </div>
+    </section>
+
+    <section class="panel-col">
+      <div class="intro">
+        <h2>Clear-sign Solana transactions on a 32 KB Game Boy cartridge.</h2>
+        <p>
+          Every ROM below is emitted directly by Lean 4 with 19 pure-kernel proofs and computes a real RFC 8032 Ed25519 signature inside the 8-bit CPU. Flash the exact same 32 KB file onto a ModRetro Chromatic or run it on-chain inside our 20.5 KB Solana emulator.
+        </p>
+      </div>
+
+      <div class="tabs" role="tablist">
+        <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="signer">Sign &amp; play</button>
+        <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="proofs">19 Lean proofs</button>
+        <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="agave">Live on Agave 4.5.0</button>
+      </div>
+
+      <!-- TAB 1: SIGNER & GAME -->
+      <div id="tab-signer" class="tab-pane active" role="tabpanel">
+        <div id="cartGrid" class="cart-grid" role="group" aria-label="Select cartridge"></div>
+
+        <div class="spec-box">
+          <div class="telemetry-row">
+            <div class="metric">
+              <span class="metric-k">Status</span>
+              <span id="mStatus" class="metric-v">READY</span>
+            </div>
+            <div class="metric">
+              <span class="metric-k">Page</span>
+              <span id="mPage" class="metric-v">1 / 1</span>
+            </div>
+            <div class="metric">
+              <span class="metric-k">LR35902 insns</span>
+              <span id="mInsns" class="metric-v">0</span>
+            </div>
+            <div class="metric">
+              <span class="metric-k">Cartridge</span>
+              <span id="mCartSize" class="metric-v">32,768 B</span>
+            </div>
+          </div>
+
+          <div id="signProgress" class="progress-track" aria-label="Ed25519 signing progress">
+            <div id="signProgressFill" class="progress-fill"></div>
+          </div>
+
+          <div id="sigBlock" class="sig-block">
+            <div class="sig-head">
+              <strong>Ed25519 signature (WRAM 0xC100..0xC13F)</strong>
+              <span id="verifyBadge" class="verify-badge">Press A on final page to sign</span>
+            </div>
+            <pre id="sigHex" class="mono-box">Waiting for approval…</pre>
+          </div>
+        </div>
+
+        <details class="patcher">
+          <summary>Load a custom Solana transaction or seed into a 32 KB .gb cartridge</summary>
+          <div class="patch-form">
+            <p class="note">
+              Everything stays in your browser. Patching writes your seed (0x3FBC), pubkey (0x3FDC), and serialized Solana message (0x4000) into the Lean-compiled 32 KB ROM and updates Nintendo header checksums so you can sign live or download for a ModRetro Chromatic. Never paste a seed holding real funds into a web page.
+            </p>
+            <label>
+              32-byte Ed25519 seed hex (64 hex chars; defaults to RFC 8032 test vector 1)
+              <input id="inSeed" type="text" spellcheck="false" value="9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60" />
+            </label>
+            <label>
+              32-byte wallet public key hex (leave blank to auto-derive from seed via WebCrypto)
+              <input id="inPub" type="text" spellcheck="false" placeholder="auto-derived from seed" />
+            </label>
+            <label>
+              Serialized Solana transaction message hex (Legacy, V0, V1 0x81, or V2 PQ 0x82; max 4,096 B)
+              <textarea id="inTx" rows="3" spellcheck="false" placeholder="Paste hex bytes of a Solana message…"></textarea>
+            </label>
+            <div class="patch-actions">
+              <button type="button" id="loadCustomBtn" class="btn btn-primary" style="flex:0 0 auto">Patch &amp; boot cartridge</button>
+              <button type="button" id="fillCurrentBtn" class="btn">Copy current cartridge tx</button>
+              <span id="patchMsg" class="patch-msg"></span>
+            </div>
+          </div>
+        </details>
+      </div>
+
+      <!-- TAB 2: 19 LEAN PROOFS -->
+      <div id="tab-proofs" class="tab-pane" role="tabpanel">
+        <p class="note">
+          All 19 theorems compile in Lean 4.37.1 with zero <code>sorry</code>, zero custom axioms, zero <code>native_decide</code>, and zero <code>bv_decide</code>. Every theorem depends strictly on a subset of <code>[propext, Classical.choice, Quot.sound]</code>.
+        </p>
+        <div class="spec-table-wrap">
+          <table class="spec-table">
+            <thead>
+              <tr>
+                <th>Theorem</th>
+                <th>Verified guarantee</th>
+                <th>File</th>
+              </tr>
+            </thead>
+            <tbody id="proofsBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- TAB 3: LIVE ON AGAVE 4.5.0 -->
+      <div id="tab-agave" class="tab-pane" role="tabpanel">
+        <p class="note">
+          Verified live on ephemeral Agave 4.5.0 using <code>emulator/build/gameboy.so</code> (20,512 B sBPFv3 ELF supporting 32 KB MBC0 and 64–512 KB MBC1 cartridges plus GBC KEY1). All 7 cartridges matched reference execution with 0/23,040 pixel diffs on every frame, and all 3 approved transactions produced OpenSSL-verified 64-byte Ed25519 signatures computed completely on-chain.
+        </p>
+        <div class="spec-table-wrap">
+          <table class="spec-table">
+            <thead>
+              <tr>
+                <th>Cartridge</th>
+                <th>Frame 0</th>
+                <th>Final result (Agave 4.5.0)</th>
+                <th>Pixel diffs</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>signer_v2_pq.gb</code></td>
+                <td>449,347 CU (10,806 insns)</td>
+                <td>On-chain Ed25519 verified (1,140 txs, 22.6s, 40.0M insns)</td>
+                <td><code>0/23,040</code></td>
+              </tr>
+              <tr>
+                <td><code>signer_legacy_multi_danger.gb</code></td>
+                <td>458,804 CU (11,024 insns)</td>
+                <td>Premature A blocked on PG 1/3, paged to 3/3, on-chain Ed25519 verified (1,161 txs, 28.7s)</td>
+                <td><code>0/23,040</code></td>
+              </tr>
+              <tr>
+                <td><code>signer_v0_alt.gb</code></td>
+                <td>437,023 CU (10,424 insns)</td>
+                <td>ALT#04 flagged, paged to 2/2, on-chain Ed25519 verified (1,161 txs, 28.7s)</td>
+                <td><code>0/23,040</code></td>
+              </tr>
+              <tr>
+                <td><code>signer_v1.gb</code></td>
+                <td>454,112 CU (10,938 insns)</td>
+                <td>Rejected via B button (76,951 CU, <code>st=0xB0</code>)</td>
+                <td><code>0/23,040</code></td>
+              </tr>
+              <tr>
+                <td><code>signer_attack_badmask.gb</code></td>
+                <td>322,848 CU (7,342 insns)</td>
+                <td>Illegal configMask <code>0x01</code> blocked (<code>st=0xEE</code>)</td>
+                <td><code>0/23,040</code></td>
+              </tr>
+              <tr>
+                <td><code>signer_attack_trailing.gb</code></td>
+                <td>366,689 CU (8,531 insns)</td>
+                <td>Trailing byte rejected by exact-end check (<code>st=0xEE</code>)</td>
+                <td><code>0/23,040</code></td>
+              </tr>
+              <tr>
+                <td><code>signer_attack_notsigner.gb</code></td>
+                <td>367,787 CU (8,575 insns)</td>
+                <td>Wallet absent from required signers, locked (<code>st=0xEE</code>)</td>
+                <td><code>0/23,040</code></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <img class="showcase-img" src="roms/lean_gb_signer_showcase.png" alt="Six-panel live Agave 4.5.0 Game Boy clear-signer and Ed25519 signing capture" />
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>
