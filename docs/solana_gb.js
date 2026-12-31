@@ -36,13 +36,34 @@ export const BTN_B = 0x20;
 export const BTN_SELECT = 0x40;
 export const BTN_START = 0x80;
 
-// Classic DMG 4-shade olive LCD palette (pure display LUT for Solana's 2bpp framebuffer)
-const DMG_PALETTE = [
-  [0x9b, 0xbc, 0x0f],
-  [0x8b, 0xac, 0x0f],
-  [0x30, 0x62, 0x30],
-  [0x0f, 0x38, 0x0f],
-];
+// ModRetro Chromatic backlit IPS 4-shade palettes (maps Solana's 2bpp framebuffer directly)
+// Shade 0 = obsidian bg, Shade 1 = subtle hairline chrome, Shade 2 = solid accent pill/banner, Shade 3 = crisp IPS white
+const CHROMATIC_PALETTES = {
+  violet: [
+    [0x11, 0x10, 0x18], // #111018 deep obsidian
+    [0x3e, 0x37, 0x58], // #3e3758 muted slate-violet hairline
+    [0x86, 0x62, 0xc0], // #8662c0 ModRetro lavender-violet banner/pill
+    [0xf4, 0xf2, 0xfa], // #f4f2fa crisp backlit IPS white
+  ],
+  danger: [
+    [0x15, 0x0f, 0x13], // #150f13 dark crimson-obsidian
+    [0x4c, 0x2c, 0x38], // #4c2c38 muted rose hairline
+    [0xc9, 0x33, 0x47], // #c93347 vivid alert crimson banner/pill
+    [0xfa, 0xf2, 0xf4], // #faf2f4 crisp alert white
+  ],
+  signed: [
+    [0x0e, 0x15, 0x13], // #0e1513 dark emerald-obsidian
+    [0x28, 0x4a, 0x3d], // #284a3d muted emerald hairline
+    [0x1f, 0x9d, 0x6b], // #1f9d6b verified emerald banner/pill
+    [0xf1, 0xfa, 0xf6], // #f1faf6 crisp white
+  ],
+  game: [
+    [0x10, 0x0f, 0x19], // #100f19 deep space
+    [0x4b, 0x3d, 0x7a], // #4b3d7a nebula violet
+    [0x9a, 0x78, 0xdf], // #9a78df bright ModRetro lavender
+    [0xf5, 0xf3, 0xff], // #f5f3ff crisp phosphor white
+  ],
+};
 
 // ---------------------------------------------------------------------------
 // Base58 / Base64 / Binary helpers
@@ -170,16 +191,37 @@ export function parseStateAccount(buf) {
   };
 }
 
-export function renderFbToRgba(fb, rgbaOut) {
-  let p = 0;
-  for (let i = 0; i < FB_SIZE; i++) {
-    const byte = fb[i];
-    for (let shift = 6; shift >= 0; shift -= 2) {
-      const c = DMG_PALETTE[(byte >> shift) & 3];
-      rgbaOut[p++] = c[0];
-      rgbaOut[p++] = c[1];
-      rgbaOut[p++] = c[2];
-      rgbaOut[p++] = 255;
+/**
+ * Render Solana's 160x144 2bpp framebuffer onto a 3x (480x432) ModRetro Chromatic IPS canvas
+ * with an authentic subtle IPS pixel grid (display-only, zero local emulation).
+ */
+export function renderFbToRgba(fb, rgbaOut, { theme = 'violet', scale = 3 } = {}) {
+  const pal = CHROMATIC_PALETTES[theme] || CHROMATIC_PALETTES.violet;
+  const W = 160;
+  const outW = W * scale;
+  for (let y = 0; y < 144; y++) {
+    const rowOff = y * 40;
+    for (let bx = 0; bx < 40; bx++) {
+      const byte = fb[rowOff + bx];
+      const baseX = bx * 4;
+      for (let bit = 0; bit < 4; bit++) {
+        const shade = (byte >> (6 - bit * 2)) & 3;
+        const c = pal[shade];
+        const px = (baseX + bit) * scale;
+        const py = y * scale;
+        for (let dy = 0; dy < scale; dy++) {
+          const dimY = scale >= 3 && dy === scale - 1 ? 0.88 : 1.0;
+          const rowStart = ((py + dy) * outW + px) * 4;
+          for (let dx = 0; dx < scale; dx++) {
+            const dim = scale >= 3 && dx === scale - 1 ? dimY * 0.90 : dimY;
+            const o = rowStart + dx * 4;
+            rgbaOut[o] = (c[0] * dim) | 0;
+            rgbaOut[o + 1] = (c[1] * dim) | 0;
+            rgbaOut[o + 2] = (c[2] * dim) | 0;
+            rgbaOut[o + 3] = 255;
+          }
+        }
+      }
     }
   }
 }

@@ -263,7 +263,7 @@ def fontTiles : List (List UInt8) := [
   mkGlyph ["........","........","#####...","....##..","....##..","....##..","....##..","....##.."],
   mkGlyph ["..##....","..##....","..##....","..##....","..##....","...#####","........","........"],
   mkGlyph ["....##..","....##..","....##..","....##..","....##..","#####...","........","........"],
-  mkGlyph ["........","........","########","........","........","........","........","........"],
+  mkGlyph ["........","........","........","........","########","........","........","........"],
   mkGlyph ["...##...","...##...","...##...","...##...","...##...","...##...","...##...","...##..."],
   mkGlyph ["..##....","..##....","..######","..##....","..##....","..##....","..##....","..##...."],
   mkGlyph ["....##..","....##..","######..","....##..","....##..","....##..","....##..","....##.."],
@@ -300,8 +300,14 @@ def charToTile (c : Char) : UInt8 :=
 def encodeStr (s : String) : List UInt8 :=
   (s.toList.map charToTile) ++ [0xFF]
 
+def encodeInvStr (s : String) : List UInt8 :=
+  (s.toList.map (fun c => charToTile c + 64)) ++ [0xFF]
+
 def encodeRawRow (l : UInt8) (inner : String) (r : UInt8) : List UInt8 :=
   [l] ++ (inner.toList.map charToTile) ++ [r]
+
+def encodeInvRow (inner : String) : List UInt8 :=
+  inner.toList.map (fun c => charToTile c + 64)
 
 def tilemapAddr (row col : Nat) : Nat :=
   0x9800 + row * 32 + col
@@ -350,12 +356,13 @@ private def emitMainHeader (b0 : Builder) : Builder :=
     |>.emit [0x3E, 0x30, 0xE0, 0x00]          -- JOYP deselect
     |>.emit [0x10, 0x00]                      -- STOP -> 8.38 MHz double-speed!
     |>.lbl "boot_cgb_pal"
-    -- Set GBC BG Palette 0 (auto-increment 0x80 -> crisp DMG olive-green on ModRetro Chromatic)
+    -- Set GBC BG Palette 0 (auto-increment 0x80 -> ModRetro Chromatic obsidian + lavender + white)
+    -- Color 0: #101018 (0x0C42), Color 1: #3B3452 (0x28C7), Color 2: #8763C1 (0x6191), Color 3: #F4F2FA (0x7FDE)
     |>.emit [0x3E, 0x80, 0xE0, 0x68]
-    |>.emit [0x3E, 0xF3, 0xE0, 0x69, 0x3E, 0x06, 0xE0, 0x69]
-    |>.emit [0x3E, 0xB1, 0xE0, 0x69, 0x3E, 0x06, 0xE0, 0x69]
-    |>.emit [0x3E, 0x86, 0xE0, 0x69, 0x3E, 0x19, 0xE0, 0x69]
-    |>.emit [0x3E, 0xE1, 0xE0, 0x69, 0x3E, 0x04, 0xE0, 0x69]
+    |>.emit [0x3E, 0x42, 0xE0, 0x69, 0x3E, 0x0C, 0xE0, 0x69]
+    |>.emit [0x3E, 0xC7, 0xE0, 0x69, 0x3E, 0x28, 0xE0, 0x69]
+    |>.emit [0x3E, 0x91, 0xE0, 0x69, 0x3E, 0x61, 0xE0, 0x69]
+    |>.emit [0x3E, 0xDE, 0xE0, 0x69, 0x3E, 0x7F, 0xE0, 0x69]
     |>.lbl "boot_dmg"
     |>.emit [0x3E, 0xE4, 0xE0, 0x47]          -- DMG BGP = 0xE4
     |>.emit [0xAF, 0xE0, 0x42, 0xE0, 0x43]    -- SCY = 0, SCX = 0
@@ -1165,38 +1172,50 @@ private def emitAltsAndHelpers (b0 : Builder) : Builder :=
     |>.lbl "cmp_miss"
     |>.emit [0x37, 0xC9]
 
-/-- Draw DMG bitmap font, static frame chrome, dynamic page content, and joypad HALT loop. -/
+/-- Draw Chromatic 4-shade bitmap font, borderless hardware-wallet chrome, dynamic page content, and joypad HALT loop. -/
 private def emitDrawAndLoop (b0 : Builder) : Builder :=
   b0
     |>.lbl "draw_screen"
-    -- Load 56 x 8B 1bpp font tiles into 0x8000 (expanded to 2bpp = 896 B)
+    -- Pass 1: Load 56 x 8B glyphs into VRAM 0x8000 (shade 3 crisp white on shade 0 obsidian: lo=A, hi=A)
     |>.ldHL_lbl "font_data"
     |>.emit (0x11 :: u16le 0x8000)
     |>.emit (0x01 :: u16le (fontTiles.length * 8))
     |>.lbl "font_loop"
     |>.emit [0x2A, 0x12, 0x13, 0x12, 0x13, 0x0B, 0x78, 0xB1]
     |>.jrNZ "font_loop"
-    -- Static border chrome
-    |>.emit (0x21 :: u16le (tilemapAddr 0 0))  |>.ldDE_lbl "tpl_top"   |>.callLbl "draw_20_de"
-    |>.emit (0x21 :: u16le (tilemapAddr 1 0))  |>.ldDE_lbl "tpl_title" |>.callLbl "draw_20_de"
-    |>.emit (0x21 :: u16le (tilemapAddr 2 0))  |>.ldDE_lbl "tpl_div"   |>.callLbl "draw_20_de"
-    -- Clear interior rows 3..16 (14 rows)
-    |>.emit [0x0E, 14]
-    |>.emit (0x21 :: u16le (tilemapAddr 3 0))
+    -- Pass 1b: Re-tint chrome rule tiles 46..53 (8 tiles = 64 B) to shade 1 (lo=A, hi=0) for subtle hairlines
+    |>.ldHL_lbl "font_data"
+    |>.emit (0x01 :: u16le (46 * 8))
+    |>.emit [0x09]
+    |>.emit (0x11 :: u16le (0x8000 + 46 * 16))
+    |>.emit [0x06, 64]
+    |>.lbl "rule_loop"
+    |>.emit [0x2A, 0x12, 0x13, 0xAF, 0x12, 0x13, 0x05]
+    |>.jrNZ "rule_loop"
+    -- Pass 2: Load inverted accent pill font at tiles 64..119 (VRAM 0x8400): lo=A, hi=0xFF -> white text on solid accent!
+    |>.ldHL_lbl "font_data"
+    |>.emit (0x11 :: u16le 0x8400)
+    |>.emit (0x01 :: u16le (fontTiles.length * 8))
+    |>.lbl "inv_font_loop"
+    |>.emit [0x2A, 0x12, 0x13, 0x3E, 0xFF, 0x12, 0x13, 0x0B, 0x78, 0xB1]
+    |>.jrNZ "inv_font_loop"
+    -- Clear entire 20x18 tilemap rows 0..17 to shade 0 (tile 0)
+    |>.emit [0x0E, 18]
+    |>.emit (0x21 :: u16le (tilemapAddr 0 0))
     |>.lbl "clr_rows"
-    |>.emit [0x3E, tileV, 0x22, 0x06, 18, 0xAF]
+    |>.emit [0x06, 20, 0xAF]
     |>.lbl "clr_cols"
     |>.emit [0x22, 0x05]
     |>.jrNZ "clr_cols"
-    |>.emit [0x3E, tileV, 0x22, 0x11, 12, 0, 0x19, 0x0D]
+    |>.emit [0x11, 12, 0, 0x19, 0x0D]
     |>.jrNZ "clr_rows"
-    -- Horizontal dividers + bottom border
-    |>.emit (0x21 :: u16le (tilemapAddr 5 0))  |>.ldDE_lbl "tpl_div"   |>.callLbl "draw_20_de"
+    -- Row 0: full-bleed solid accent header banner ("  CHROMATIC SIGNER  ")
+    |>.emit (0x21 :: u16le (tilemapAddr 0 0))  |>.ldDE_lbl "tpl_title" |>.callLbl "draw_20_de"
+    -- Subtle 1px hairline dividers on Row 4 and Row 13
+    |>.emit (0x21 :: u16le (tilemapAddr 4 0))  |>.ldDE_lbl "tpl_div"   |>.callLbl "draw_20_de"
     |>.emit (0x21 :: u16le (tilemapAddr 13 0)) |>.ldDE_lbl "tpl_div"   |>.callLbl "draw_20_de"
-    |>.emit (0x21 :: u16le (tilemapAddr 15 0)) |>.ldDE_lbl "tpl_div"   |>.callLbl "draw_20_de"
-    |>.emit (0x21 :: u16le (tilemapAddr 17 0)) |>.ldDE_lbl "tpl_bot"   |>.callLbl "draw_20_de"
-    -- Row 3 col 1: version string (<= 11 chars)
-    |>.emit (0x21 :: u16le (tilemapAddr 3 1))
+    -- Row 2 col 1: version string (<= 11 chars)
+    |>.emit (0x21 :: u16le (tilemapAddr 2 1))
     |>.emit (0xFA :: u16le wramVer)
     |>.emit [0xFE, 0] |>.jrNZ "dv_1" |>.ldDE_lbl "str_ver_leg" |>.jr "dv_go"
     |>.lbl "dv_1"
@@ -1209,8 +1228,8 @@ private def emitDrawAndLoop (b0 : Builder) : Builder :=
     |>.ldDE_lbl "str_ver_inv"
     |>.lbl "dv_go"
     |>.callLbl "draw_str_de"
-    -- Row 4 col 1: SIG:OK / NO-SIG
-    |>.emit (0x21 :: u16le (tilemapAddr 4 1))
+    -- Row 3 col 1: SIG:OK / NO-SIG
+    |>.emit (0x21 :: u16le (tilemapAddr 3 1))
     |>.emit (0xFA :: u16le wramWalletIsSigner)
     |>.emit [0xB7] |>.jrZ "ds_no"
     |>.ldDE_lbl "str_sig_ok" |>.jr "ds_go"
@@ -1218,8 +1237,8 @@ private def emitDrawAndLoop (b0 : Builder) : Builder :=
     |>.ldDE_lbl "str_no_sig"
     |>.lbl "ds_go"
     |>.callLbl "draw_str_de"
-    -- Row 4 col 10: BLOCKED if status==0xEE, else sticky !DANGER! / !WARN! / SAFE
-    |>.emit (0x21 :: u16le (tilemapAddr 4 10))
+    -- Row 3 col 9: solid inverted badge (10 chars -> cols 9..18, symmetric 1-tile margin)
+    |>.emit (0x21 :: u16le (tilemapAddr 3 9))
     |>.emit (0xFA :: u16le wramStatus)
     |>.emit [0xFE, 0xEE] |>.jrNZ "db_d"
     |>.ldDE_lbl "str_blocked" |>.jr "db_go"
@@ -1340,8 +1359,8 @@ private def emitDrawPage (b0 : Builder) : Builder :=
     |>.emit (0xFA :: u16le wramStatus)
     |>.emit [0xFE, 0xEE]
     |>.jpZ "draw_error_page"
-    -- Row 3 col 13: PG:k/N (1-indexed digits)
-    |>.emit (0x21 :: u16le (tilemapAddr 3 13))
+    -- Row 2 col 13: PG:k/N (1-indexed digits)
+    |>.emit (0x21 :: u16le (tilemapAddr 2 13))
     |>.ldDE_lbl "str_pg_lbl"
     |>.callLbl "draw_str_de"
     |>.emit (0xFA :: u16le wramCurPage)
@@ -1669,22 +1688,22 @@ private def emitStaticData (b0 : Builder) : Builder :=
     |>.lbl "memo_v1_id"        |>.emit memoV1ProgramId
     |>.lbl "pow10_tbl"         |>.emit pow10Lamports
     |>.lbl "font_data"         |>.emit (fontTiles.foldl (fun acc g => acc ++ g) [])
-    |>.lbl "tpl_top"           |>.emit ([tileTL] ++ List.replicate 18 tileH ++ [tileTR])
-    |>.lbl "tpl_title"         |>.emit (encodeRawRow tileV "  LEAN-GB SIGNER  " tileV)
-    |>.lbl "tpl_div"           |>.emit ([tileTeeL] ++ List.replicate 18 tileH ++ [tileTeeR])
-    |>.lbl "tpl_bot"           |>.emit ([tileBL] ++ List.replicate 18 tileH ++ [tileBR])
-    |>.lbl "str_ver_leg"       |>.emit (encodeStr "VER: LEGACY")
-    |>.lbl "str_ver_v0"        |>.emit (encodeStr "VER: V0 ALT")
-    |>.lbl "str_ver_v1"        |>.emit (encodeStr "VER: V1 CFG")
-    |>.lbl "str_ver_v2"        |>.emit (encodeStr "VER: V2 PQ")
-    |>.lbl "str_ver_inv"       |>.emit (encodeStr "VER: INVALID")
-    |>.lbl "str_pg_lbl"        |>.emit (encodeStr "PG:")
+    |>.lbl "tpl_top"           |>.emit (List.replicate 20 tileH)
+    |>.lbl "tpl_title"         |>.emit (encodeInvRow "  CHROMATIC SIGNER  ")
+    |>.lbl "tpl_div"           |>.emit ([0] ++ List.replicate 18 tileH ++ [0])
+    |>.lbl "tpl_bot"           |>.emit (List.replicate 20 tileH)
+    |>.lbl "str_ver_leg"       |>.emit (encodeStr "LEGACY TX")
+    |>.lbl "str_ver_v0"        |>.emit (encodeStr "V0 ALT TX")
+    |>.lbl "str_ver_v1"        |>.emit (encodeStr "V1 CFG TX")
+    |>.lbl "str_ver_v2"        |>.emit (encodeStr "V2 PQ TX")
+    |>.lbl "str_ver_inv"       |>.emit (encodeStr "INVALID TX")
+    |>.lbl "str_pg_lbl"        |>.emit (encodeStr "PG ")
     |>.lbl "str_sig_ok"        |>.emit (encodeStr "SIG:OK")
     |>.lbl "str_no_sig"        |>.emit (encodeStr "NO-SIG")
-    |>.lbl "str_danger"        |>.emit (encodeStr "!DANGER!")
-    |>.lbl "str_warn"          |>.emit (encodeStr "!WARN!")
-    |>.lbl "str_safe"          |>.emit (encodeStr "SAFE")
-    |>.lbl "str_blocked"       |>.emit (encodeStr "BLOCKED!")
+    |>.lbl "str_danger"        |>.emit (encodeInvStr " !DANGER! ")
+    |>.lbl "str_warn"          |>.emit (encodeInvStr "  !WARN!  ")
+    |>.lbl "str_safe"          |>.emit (encodeInvStr "   SAFE   ")
+    |>.lbl "str_blocked"       |>.emit (encodeInvStr " BLOCKED! ")
     |>.lbl "str_amt_lbl"       |>.emit (encodeStr "AMT:")
     |>.lbl "str_sol_unit"      |>.emit (encodeStr " SOL")
     |>.lbl "str_tok_unit"      |>.emit (encodeStr " TOK")
@@ -1692,46 +1711,46 @@ private def emitStaticData (b0 : Builder) : Builder :=
     |>.lbl "str_memo_lbl"      |>.emit (encodeStr "MEMO:")
     |>.lbl "str_to_lbl"        |>.emit (encodeStr "TO:")
     |>.lbl "str_to_alt"        |>.emit (encodeStr "TO: ALT#")
-    |>.lbl "str_alt_unres"     |>.emit (encodeStr "  (UNRESOLVED ALT)")
-    |>.lbl "str_bh_lbl"        |>.emit (encodeStr "BH:")
-    |>.lbl "str_ix_danger"     |>.emit (encodeStr "RISK: !DANGER!")
-    |>.lbl "str_ix_warn"       |>.emit (encodeStr "RISK: !WARN!")
+    |>.lbl "str_alt_unres"     |>.emit (encodeStr " (UNRESOLVED ALT)")
+    |>.lbl "str_bh_lbl"        |>.emit (encodeStr "BLOCKHASH:")
+    |>.lbl "str_ix_danger"     |>.emit (encodeInvStr " RISK: !DANGER! ")
+    |>.lbl "str_ix_warn"       |>.emit (encodeInvStr "  RISK: !WARN!  ")
     |>.lbl "str_ix_ok"         |>.emit (encodeStr "RISK: OK")
-    |>.lbl "str_bar_next"      |>.emit (encodeStr "[>] NEXT   [B] REJ")
-    |>.lbl "str_bar_sign"      |>.emit (encodeStr "[A] SIGN   [B] REJ")
-    |>.lbl "str_bar_err"       |>.emit (encodeStr "SIGNING BLOCKED!")
+    |>.lbl "str_bar_next"      |>.emit (encodeInvRow " > NEXT " ++ [0, 0] ++ encodeStr "[B] REJ")
+    |>.lbl "str_bar_sign"      |>.emit (encodeInvRow " A SIGN " ++ [0, 0] ++ encodeStr "[B] REJ")
+    |>.lbl "str_bar_err"       |>.emit (encodeInvStr " SIGNING BLOCKED! ")
     |>.lbl "str_err_invalid"   |>.emit (encodeStr "ERR: INVALID TX!")
     |>.lbl "str_err_signer"    |>.emit (encodeStr "ERR: NOT A SIGNER")
     |>.lbl "str_sign_locked"   |>.emit (encodeStr "APPROVAL LOCKED")
-    |>.lbl "str_st_signed"     |>.emit (encodeStr "SIGNED! ED25519")
-    |>.lbl "str_st_signing"    |>.emit (encodeStr "SIGNING ED25519...")
+    |>.lbl "str_st_signed"     |>.emit (encodeInvStr " SIGNED! ED25519  ")
+    |>.lbl "str_st_signing"    |>.emit (encodeInvStr " SIGNING ED25519  ")
     |>.lbl "str_sig_pfx"       |>.emit (encodeStr "S:")
     |>.lbl "str_foot_wait"     |>.emit (encodeStr "COMPUTING ON CPU")
-    |>.lbl "str_st_rejected"   |>.emit (encodeStr "STATUS: REJECTED!")
+    |>.lbl "str_st_rejected"   |>.emit (encodeInvStr "  TX REJECTED!    ")
     |>.lbl "str_foot_ready"    |>.emit (encodeStr "ALL PAGES VIEWED")
     |>.lbl "str_foot_lock"     |>.emit (encodeStr "VIEW ALL TO SIGN")
     |>.lbl "str_foot_done"     |>.emit (encodeStr "LEAN4 VERIFIED")
     |>.lbl "str_foot_err"      |>.emit (encodeStr "KERNEL GATE: DENY")
     -- Instruction labels (<= 18 chars each)
-    |>.lbl "str_ix_sys_crt"    |>.emit (encodeStr "IX: SYS CREATE")
-    |>.lbl "str_ix_sys_asg"    |>.emit (encodeStr "IX: SYS ASSIGN!")
-    |>.lbl "str_ix_sys_xfr"    |>.emit (encodeStr "IX: SYS TRANSFER")
-    |>.lbl "str_ix_sys_alc"    |>.emit (encodeStr "IX: SYS ALLOCATE")
-    |>.lbl "str_ix_spl_xfr"    |>.emit (encodeStr "IX: SPL TRANSFER")
-    |>.lbl "str_ix_spl_app"    |>.emit (encodeStr "IX: SPL APPROVE!")
-    |>.lbl "str_ix_spl_aut"    |>.emit (encodeStr "IX: SPL SET AUTH!")
-    |>.lbl "str_ix_spl_brn"    |>.emit (encodeStr "IX: SPL BURN")
-    |>.lbl "str_ix_spl_cls"    |>.emit (encodeStr "IX: SPL CLOSE!")
-    |>.lbl "str_ix_spl_xck"    |>.emit (encodeStr "IX: SPL XFER CHK")
-    |>.lbl "str_ix_spl_ack"    |>.emit (encodeStr "IX: SPL APP CHK!")
-    |>.lbl "str_ix_spl_bck"    |>.emit (encodeStr "IX: SPL BURN CHK")
-    |>.lbl "str_ix_cb_heap"    |>.emit (encodeStr "IX: CB HEAP FRAME")
-    |>.lbl "str_ix_cb_lim"     |>.emit (encodeStr "IX: CB CU LIMIT")
-    |>.lbl "str_ix_cb_prc"     |>.emit (encodeStr "IX: CB CU PRICE")
-    |>.lbl "str_ix_cb_acc"     |>.emit (encodeStr "IX: CB ACCT LIMIT")
-    |>.lbl "str_ix_memo2"      |>.emit (encodeStr "IX: MEMO V2")
-    |>.lbl "str_ix_memo1"      |>.emit (encodeStr "IX: MEMO V1")
-    |>.lbl "str_ix_unk"        |>.emit (encodeStr "IX: UNKNOWN PROG!")
+    |>.lbl "str_ix_sys_crt"    |>.emit (encodeStr "SYS CREATE ACCT")
+    |>.lbl "str_ix_sys_asg"    |>.emit (encodeStr "SYS ASSIGN!")
+    |>.lbl "str_ix_sys_xfr"    |>.emit (encodeStr "SYS TRANSFER")
+    |>.lbl "str_ix_sys_alc"    |>.emit (encodeStr "SYS ALLOCATE")
+    |>.lbl "str_ix_spl_xfr"    |>.emit (encodeStr "SPL TRANSFER")
+    |>.lbl "str_ix_spl_app"    |>.emit (encodeStr "SPL APPROVE!")
+    |>.lbl "str_ix_spl_aut"    |>.emit (encodeStr "SPL SET AUTH!")
+    |>.lbl "str_ix_spl_brn"    |>.emit (encodeStr "SPL BURN")
+    |>.lbl "str_ix_spl_cls"    |>.emit (encodeStr "SPL CLOSE ACCT!")
+    |>.lbl "str_ix_spl_xck"    |>.emit (encodeStr "SPL XFER CHECKED")
+    |>.lbl "str_ix_spl_ack"    |>.emit (encodeStr "SPL APPROVE CHK!")
+    |>.lbl "str_ix_spl_bck"    |>.emit (encodeStr "SPL BURN CHECKED")
+    |>.lbl "str_ix_cb_heap"    |>.emit (encodeStr "CB HEAP FRAME")
+    |>.lbl "str_ix_cb_lim"     |>.emit (encodeStr "CB CU LIMIT")
+    |>.lbl "str_ix_cb_prc"     |>.emit (encodeStr "CB CU PRICE")
+    |>.lbl "str_ix_cb_acc"     |>.emit (encodeStr "CB ACCT LIMIT")
+    |>.lbl "str_ix_memo2"      |>.emit (encodeStr "MEMO V2")
+    |>.lbl "str_ix_memo1"      |>.emit (encodeStr "MEMO V1")
+    |>.lbl "str_ix_unk"        |>.emit (encodeStr "UNKNOWN PROG!")
 
 def buildMainProgram : List UInt8 :=
   let b : Builder := { base := addrMain }

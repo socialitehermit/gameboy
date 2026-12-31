@@ -268,12 +268,27 @@ async function main() {
     console.log(`  templateStateAcct: ${templateStateAddr}`);
   }
 
-  // Upload all 8 immutable ROM accounts
+  // Load existing deployment.json if present so unchanged ROMs (like Space Invaders) can be reused
+  const outPath = path.join(DOCS_DIR, 'deployment.json');
+  let prevDep = null;
+  if (process.env.REUSE_UNCHANGED === '1' && fs.existsSync(outPath)) {
+    try { prevDep = JSON.parse(fs.readFileSync(outPath, 'utf8')); } catch { prevDep = null; }
+  }
+
+  // Upload immutable ROM accounts (reusing unchanged SHA-256 ROMs when REUSE_UNCHANGED=1)
   const romsOut = {};
   for (const entry of ROM_MANIFEST) {
     const fullPath = path.join(ROMS_DIR, entry.file);
     const bytes = new Uint8Array(fs.readFileSync(fullPath));
     const sha256 = crypto.createHash('sha256').update(bytes).digest('hex');
+
+    const prev = prevDep?.roms?.[entry.id];
+    if (prev && prev.sha256 === sha256 && prev.pubkey) {
+      console.log(`Reusing unchanged ${entry.id} (${prev.pubkey}, sha256 match)`);
+      romsOut[entry.id] = prev;
+      continue;
+    }
+
     const romSigner = await generateKeyPairSigner();
     const romRent = await rpc.getMinimumBalanceForRentExemption(BigInt(bytes.length)).send();
 
@@ -355,7 +370,6 @@ async function main() {
     roms: romsOut,
   };
 
-  const outPath = path.join(DOCS_DIR, 'deployment.json');
   fs.writeFileSync(outPath, JSON.stringify(deployment, null, 2) + '\n');
   const endBal = (await rpc.getBalance(payer.address, { commitment: 'confirmed' }).send()).value;
   console.log(`\nWrote ${outPath}`);

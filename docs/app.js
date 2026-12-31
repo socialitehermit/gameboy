@@ -53,8 +53,7 @@ const BTN_MAP = {
 // DOM elements
 const canvas = document.getElementById('lcd');
 const ctx = canvas.getContext('2d');
-const imgData = ctx.createImageData(160, 144);
-const powerLed = document.getElementById('powerLed');
+const imgData = ctx.createImageData(480, 432);
 const mStatus = document.getElementById('mStatus');
 const mPage = document.getElementById('mPage');
 const mCu = document.getElementById('mCu');
@@ -70,7 +69,6 @@ const handheldCol = document.getElementById('handheldCol');
 const stage3d = document.getElementById('stage3d');
 const viewer3dMount = document.getElementById('viewer3dMount');
 const dmgShell = document.getElementById('dmgShell');
-const colorwaySwatches = document.getElementById('colorwaySwatches');
 const resetViewBtn = document.getElementById('resetViewBtn');
 const mode2dBtn = document.getElementById('mode2dBtn');
 const mode3dBtn = document.getElementById('mode3dBtn');
@@ -122,7 +120,6 @@ let connectedWalletPubkey = null;
 let viewer = null;
 let viewerLoading = false;
 let viewerMode = '3d';
-let activeColorway = null;
 let signingActive = false;
 
 function shortPk(pk) {
@@ -158,7 +155,6 @@ function setChainDot(state) {
 
 function setSigningVisual(on) {
   signingActive = on;
-  powerLed.classList.toggle('signing', on);
   if (viewer) viewer.setSigning(on);
 }
 
@@ -220,7 +216,15 @@ async function fetchOnChainRom(romPubkey) {
 
 function renderSolanaState(state, { cu = null, slot = null } = {}) {
   lastState = state;
-  renderFbToRgba(state.fb, imgData.data);
+  const w = state.wram;
+  const st = w[0];
+  const hasDanger = w[0x4b];
+  let theme = 'violet';
+  if (activeCart.mode === 'game') theme = 'game';
+  else if (st === 0xa1) theme = 'signed';
+  else if (st === 0xee || hasDanger) theme = 'danger';
+
+  renderFbToRgba(state.fb, imgData.data, { theme, scale: 3 });
   ctx.putImageData(imgData, 0, 0);
   if (viewer) viewer.updateScreen();
 
@@ -236,11 +240,8 @@ function renderSolanaState(state, { cu = null, slot = null } = {}) {
   }
 
   sigBlock.style.display = 'flex';
-  const w = state.wram;
-  const st = w[0];
   const numIx = w[4];
   const curPage = w[0x49];
-  const hasDanger = w[0x4b];
 
   mPage.textContent = numIx > 0 ? `${curPage + 1} / ${numIx}` : '—';
 
@@ -971,37 +972,8 @@ document.getElementById('uploadCustomBtn').addEventListener('click', async () =>
 });
 
 // ---------------------------------------------------------------------------
-// 3D ModRetro Chromatic Viewer
+// 3D ModRetro Chromatic Viewer (Cloud White + Violet)
 // ---------------------------------------------------------------------------
-function buildColorwaySwatches(colorways) {
-  colorwaySwatches.innerHTML = '';
-  for (const cw of colorways) {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'swatch';
-    btn.dataset.colorway = cw.id;
-    btn.style.background = cw.hex;
-    btn.title = cw.name;
-    btn.setAttribute('aria-label', `Chromatic finish: ${cw.name}`);
-    btn.setAttribute('aria-pressed', 'false');
-    btn.addEventListener('click', () => {
-      if (!viewer) return;
-      viewer.setColorway(cw.id);
-      activeColorway = cw.id;
-      updateSwatchState();
-    });
-    colorwaySwatches.appendChild(btn);
-  }
-}
-
-function updateSwatchState() {
-  colorwaySwatches.querySelectorAll('.swatch').forEach((el) => {
-    const on = el.dataset.colorway === activeColorway;
-    el.classList.toggle('active', on);
-    el.setAttribute('aria-pressed', String(on));
-  });
-}
-
 function applyViewerMode(mode) {
   viewerMode = mode;
   const is3d = mode === '3d';
@@ -1033,10 +1005,6 @@ async function initViewer3D() {
     });
     viewer = instance;
     viewerLoading = false;
-    activeColorway = mod.COLORWAYS[0].id;
-    viewer.setColorway(activeColorway);
-    buildColorwaySwatches(mod.COLORWAYS);
-    updateSwatchState();
     if (signingActive) viewer.setSigning(true);
     stage3d.classList.add('ready');
     mode3dBtn.disabled = false;
@@ -1049,7 +1017,7 @@ async function initViewer3D() {
     mode3dBtn.disabled = true;
     mode3dBtn.title = '3D viewer unavailable in this browser session';
     applyViewerMode('2d');
-    console.warn('[modretro] 3D viewer unavailable, using 2D DMG-01:', err && err.message ? err.message : err);
+    console.warn('[modretro] 3D viewer unavailable, using 2D Chromatic:', err && err.message ? err.message : err);
   }
 }
 

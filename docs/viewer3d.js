@@ -3,18 +3,10 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 
-export const COLORWAYS = [
-  { id: 'cloud', name: 'Cloud (DMG)', hex: '#D4D2C9' },
-  { id: 'midnight', name: 'Midnight', hex: '#22252A' },
-  { id: 'volt', name: 'Volt', hex: '#E4BF24' },
-  { id: 'inferno', name: 'Inferno', hex: '#C4372B' },
-  { id: 'wave', name: 'Wave', hex: '#2A8B8C' },
-  { id: 'bubblegum', name: 'Bubblegum', hex: '#D46A94' },
-];
-
-const CLOUD_ID = 'cloud';
-const PBT_DARK = '#22252B';
-const PBT_MAROON = '#8E2044';
+// Single official ModRetro Chromatic "Cloud" colorway (satin white magnesium + lavender-violet A/B + charcoal controls)
+const SHELL_WHITE = '#F5F6F9';
+const BTN_VIOLET = '#8662C0';
+const BTN_CHARCOAL = '#34373D';
 
 const NODE = {
   shell: 'CaseShell',
@@ -37,11 +29,11 @@ const NODE_TO_BUTTON = {
 };
 const BUTTON_NAMES = new Set(['up', 'down', 'left', 'right', 'a', 'b', 'start', 'select']);
 
-const HERO_CAMERA = new THREE.Vector3(0.18, 0.05, 3.38);
-const HERO_TARGET = new THREE.Vector3(0, -0.06, 0);
-const CAMERA_FOV = 40;
-const MIN_DISTANCE = 2.0;
-const MAX_DISTANCE = 4.5;
+const HERO_CAMERA = new THREE.Vector3(0.14, 0.04, 3.36);
+const HERO_TARGET = new THREE.Vector3(0, -0.05, 0);
+const CAMERA_FOV = 39;
+const MIN_DISTANCE = 1.95;
+const MAX_DISTANCE = 4.6;
 const MIN_POLAR = 0.25;
 const MAX_POLAR = Math.PI - 0.35;
 const BUTTON_TRAVEL = 0.022;
@@ -52,23 +44,21 @@ const AXIS_X = new THREE.Vector3(1, 0, 0);
 const AXIS_Y = new THREE.Vector3(0, 1, 0);
 const AXIS_NEG_Z = new THREE.Vector3(0, 0, -1);
 
-const PBT_PRESS_TINT = 0.7;
-const DPAD_PRESS_TINT = 0.82;
-
-function registerBaseColors(map, materials, color) {
-  for (const mat of materials) map.set(mat, new THREE.Color(color));
-}
+const PRESS_TINT = 0.78;
+const DPAD_PRESS_TINT = 0.84;
 
 function modelUrl() {
   return new URL('./assets/modretro.glb', import.meta.url).href;
+}
+
+function registerBaseColors(map, materials, color) {
+  for (const mat of materials) map.set(mat, new THREE.Color(color));
 }
 
 function standardParams(color, roughness, metalness, envMapIntensity) {
   return { color, roughness, metalness, envMapIntensity };
 }
 
-// Re-tune every mesh under a named node. Source PBR materials are updated in place so any
-// normal/AO maps from the GLB survive; non-standard materials are replaced.
 function tuneNodeMaterials(node, params) {
   const result = [];
   node.traverse((obj) => {
@@ -84,23 +74,12 @@ function tuneNodeMaterials(node, params) {
         mat.needsUpdate = true;
         return mat;
       }
-      const next = new THREE.MeshStandardMaterial({
+      return new THREE.MeshStandardMaterial({
         color: params.color,
         roughness: params.roughness,
         metalness: params.metalness,
         envMapIntensity: params.envMapIntensity ?? 1,
       });
-      if (mat) {
-        if (mat.map) next.map = mat.map;
-        if (mat.normalMap) next.normalMap = mat.normalMap;
-        if (mat.normalScale) next.normalScale.copy(mat.normalScale);
-        if (mat.side !== undefined) next.side = mat.side;
-        if (mat.transparent) {
-          next.transparent = mat.transparent;
-          next.opacity = mat.opacity;
-        }
-      }
-      return next;
     });
     obj.material = wasArray ? tuned : tuned[0];
     result.push(...tuned);
@@ -108,7 +87,6 @@ function tuneNodeMaterials(node, params) {
   return result;
 }
 
-// Bounding-box center expressed in the node's own local space.
 function localBoundingBoxCenter(node) {
   node.updateWorldMatrix(true, true);
   const inverseWorld = new THREE.Matrix4().copy(node.matrixWorld).invert();
@@ -125,6 +103,242 @@ function localBoundingBoxCenter(node) {
   return box.isEmpty() ? new THREE.Vector3() : box.getCenter(new THREE.Vector3());
 }
 
+/** Build a smooth rounded-corner ModRetro sapphire glass lens with MODRETRO wordmark & glass sheen. */
+function buildSapphireLensMesh() {
+  // Fills the full outer recessed sapphire-lens ledge cleanly above the internal CAD screen tabs
+  const x0 = -0.456;
+  const x1 = 0.456;
+  const y0 = 0.006;
+  const y1 = 0.892;
+  const rTL = 0.030;
+  const rTR = 0.030;
+  const rBL = 0.030;
+  const rBR = 0.108; // signature ModRetro bottom-right curve matching the faceplate swoop
+
+  const shape = new THREE.Shape();
+  shape.moveTo(x0 + rBL, y0);
+  shape.lineTo(x1 - rBR, y0);
+  shape.quadraticCurveTo(x1, y0, x1, y0 + rBR);
+  shape.lineTo(x1, y1 - rTR);
+  shape.quadraticCurveTo(x1, y1, x1 - rTR, y1);
+  shape.lineTo(x0 + rTL, y1);
+  shape.quadraticCurveTo(x0, y1, x0, y1 - rTL);
+  shape.lineTo(x0, y0 + rBL);
+  shape.quadraticCurveTo(x0, y0, x0 + rBL, y0);
+
+  const geo = new THREE.ShapeGeometry(shape, 28);
+  const pos = geo.attributes.position;
+  const uvs = new Float32Array(pos.count * 2);
+  for (let i = 0; i < pos.count; i++) {
+    uvs[i * 2] = (pos.getX(i) - x0) / (x1 - x0);
+    uvs[i * 2 + 1] = (pos.getY(i) - y0) / (y1 - y0);
+  }
+  geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+
+  const c = document.createElement('canvas');
+  c.width = 1024;
+  c.height = 1024;
+  const g = c.getContext('2d');
+
+  // Deep jet-black sapphire glass base
+  g.fillStyle = '#0F1015';
+  g.fillRect(0, 0, 1024, 1024);
+
+  // Subtle diagonal sapphire crystal reflection sheen matching ModRetro product shots
+  const sheen = g.createLinearGradient(140, 0, 920, 880);
+  sheen.addColorStop(0.0, 'rgba(255,255,255,0.025)');
+  sheen.addColorStop(0.46, 'rgba(255,255,255,0.065)');
+  sheen.addColorStop(0.47, 'rgba(255,255,255,0.0)');
+  sheen.addColorStop(1.0, 'rgba(255,255,255,0.01)');
+  g.fillStyle = sheen;
+  g.fillRect(0, 0, 1024, 1024);
+
+  // Crisp "MODRETRO" wordmark centered in the upper sapphire glass border
+  g.save();
+  g.fillStyle = 'rgba(238, 240, 248, 0.9)';
+  g.font = '700 28px "Space Grotesk", sans-serif';
+  g.textAlign = 'center';
+  g.textBaseline = 'middle';
+  const word = 'MODRETRO';
+  const spacing = 5.0;
+  let totalW = 0;
+  for (const ch of word) totalW += g.measureText(ch).width + spacing;
+  totalW -= spacing;
+  let cx = 512 - totalW / 2;
+  for (const ch of word) {
+    const w = g.measureText(ch).width;
+    g.fillText(ch, cx + w / 2, 56);
+    cx += w + spacing;
+  }
+  g.restore();
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 8;
+  tex.needsUpdate = true;
+
+  const mat = new THREE.MeshStandardMaterial({
+    map: tex,
+    roughness: 0.14,
+    metalness: 0.08,
+    envMapIntensity: 1.15,
+  });
+
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.name = 'ModRetroSapphireLens';
+  mesh.position.z = 0.2130;
+  return mesh;
+}
+
+/** Build the authentic white+lavender ModRetro Chromatic faceplate graphics decal. */
+function buildFaceplateDecalMesh() {
+  // Exact flat front face of CaseShell from modretro_meta.json:
+  // X in [-0.57895, +0.57895] (w=1.1579), Y in [-1.0, +1.0] (h=2.0), front Z = 0.21565
+  const W = 1.1579;
+  const H = 2.0;
+  const pxW = 1158;
+  const pxH = 2000;
+
+  const c = document.createElement('canvas');
+  c.width = pxW;
+  c.height = pxH;
+  const g = c.getContext('2d');
+  g.clearRect(0, 0, pxW, pxH);
+
+  // Helper: convert normalized model (x, y) to canvas pixels
+  const mx = (x) => (x + W / 2) * (pxW / W);
+  const my = (y) => (H / 2 - y) * (pxH / H);
+
+  // Clip strictly inside the flat front face (inset inside the curved outer shell bevels)
+  g.save();
+  const pad = 34;
+  const rCorner = 52;
+  const rBottomRight = 115;
+  g.beginPath();
+  g.moveTo(pad + rCorner, pad);
+  g.lineTo(pxW - pad - rCorner, pad);
+  g.quadraticCurveTo(pxW - pad, pad, pxW - pad, pad + rCorner);
+  g.lineTo(pxW - pad, pxH - pad - rBottomRight);
+  g.quadraticCurveTo(pxW - pad, pxH - pad, pxW - pad - rBottomRight, pxH - pad);
+  g.lineTo(pad + rCorner, pxH - pad);
+  g.quadraticCurveTo(pad, pxH - pad, pad, pxH - pad - rCorner);
+  g.lineTo(pad, pad + rCorner);
+  g.quadraticCurveTo(pad, pad, pad + rCorner, pad);
+  g.closePath();
+  g.clip();
+
+  // 1. "CHROMATIC" wordmark + 11 lavender stepped squares + right swoop (aligned to outer sapphire lens width)
+  const barY = my(-0.062);
+  const leftX = mx(-0.452);
+  g.fillStyle = '#A9A3BE';
+  g.font = '700 35px "Space Grotesk", sans-serif';
+  g.textAlign = 'left';
+  g.textBaseline = 'middle';
+  const title = 'CHROMATIC';
+  let tx = leftX;
+  for (const ch of title) {
+    g.fillText(ch, tx, barY);
+    tx += g.measureText(ch).width + 2.8;
+  }
+  g.font = '600 13px "Space Grotesk", sans-serif';
+  g.fillText('®', tx + 2, barY - 10);
+
+  g.fillStyle = '#9270CC';
+  const sqStart = tx + 26;
+  const sqEnd = mx(0.386);
+  const count = 11;
+  const step = (sqEnd - sqStart) / count;
+  const sqH = 26;
+  const sqY = barY - sqH / 2;
+  for (let i = 0; i < count; i++) {
+    const x = sqStart + i * step;
+    const w = Math.max(10, step * (i === 0 ? 0.38 : 0.62));
+    g.fillRect(x, sqY, w, sqH);
+  }
+  const wedgeX0 = sqEnd + 6;
+  const wedgeX1 = mx(0.454);
+  g.beginPath();
+  g.moveTo(wedgeX0, sqY + sqH);
+  g.lineTo(wedgeX1, sqY + sqH);
+  g.lineTo(wedgeX1, sqY - 56);
+  g.quadraticCurveTo(wedgeX1 - 28, sqY - 6, wedgeX0, sqY);
+  g.closePath();
+  g.fill();
+
+  // 2. Subtle lavender "B" and "A" legends below ButtonB (0.198, -0.394) and ButtonA (0.403, -0.298)
+  g.fillStyle = '#9E88C4';
+  g.font = '700 24px "Space Grotesk", sans-serif';
+  g.textAlign = 'center';
+  g.textBaseline = 'middle';
+  g.save();
+  g.translate(mx(0.242), my(-0.514));
+  g.rotate(-0.42);
+  g.fillText('B', 0, 0);
+  g.restore();
+
+  g.save();
+  g.translate(mx(0.448), my(-0.419));
+  g.rotate(-0.42);
+  g.fillText('A', 0, 0);
+  g.restore();
+
+  // 3. Subtle tilted "SELECT" and "START" legends under the pill buttons
+  g.fillStyle = '#A49FB8';
+  g.font = '700 18px "Space Grotesk", sans-serif';
+  g.save();
+  g.translate(mx(-0.095), my(-0.772));
+  g.rotate(-0.44);
+  g.fillText('SELECT', 0, 0);
+  g.restore();
+
+  g.save();
+  g.translate(mx(0.130), my(-0.772));
+  g.rotate(-0.44);
+  g.fillText('START', 0, 0);
+  g.restore();
+
+  // 4. Bottom-left signature two diagonal lavender/lilac racing stripes
+  g.fillStyle = '#9270CC';
+  g.beginPath();
+  g.moveTo(mx(-0.56), my(-0.67));
+  g.lineTo(mx(-0.56), my(-0.755));
+  g.lineTo(mx(-0.34), my(-0.975));
+  g.lineTo(mx(-0.255), my(-0.975));
+  g.closePath();
+  g.fill();
+
+  g.fillStyle = '#C4B5E3';
+  g.beginPath();
+  g.moveTo(mx(-0.56), my(-0.825));
+  g.lineTo(mx(-0.56), my(-0.975));
+  g.lineTo(mx(-0.41), my(-0.975));
+  g.closePath();
+  g.fill();
+
+  g.restore();
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 8;
+  tex.needsUpdate = true;
+
+  const geo = new THREE.PlaneGeometry(W, H);
+  const mat = new THREE.MeshStandardMaterial({
+    map: tex,
+    transparent: true,
+    depthWrite: false,
+    roughness: 0.42,
+    metalness: 0.04,
+    polygonOffset: true,
+    polygonOffsetFactor: -1,
+  });
+
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.name = 'ModRetroFaceplateDecal';
+  mesh.position.set(0, 0, 0.2165);
+  return mesh;
+}
+
 function disposeObjectTree(root) {
   const geometries = new Set();
   const materials = new Set();
@@ -133,9 +347,7 @@ function disposeObjectTree(root) {
     if (obj.geometry) geometries.add(obj.geometry);
     if (!obj.material) return;
     const list = Array.isArray(obj.material) ? obj.material : [obj.material];
-    for (const mat of list) {
-      if (mat) materials.add(mat);
-    }
+    for (const mat of list) if (mat) materials.add(mat);
   });
   for (const mat of materials) {
     for (const key of Object.keys(mat)) {
@@ -164,7 +376,6 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
   let modelRoot = null;
   let resizeObserver = null;
   let activePointer = null;
-  let currentColorway = COLORWAYS[0].id;
   let signing = false;
   let scene = null;
   let camera = null;
@@ -174,7 +385,6 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
   let canvasTexture = null;
   let signingLight = null;
   let nodes = {};
-  let caseMats = [];
   let aMats = [];
   let bMats = [];
   let dpadMats = [];
@@ -223,11 +433,7 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
     if (pmrem) pmrem.dispose();
     if (renderer) {
       renderer.dispose();
-      try {
-        renderer.forceContextLoss();
-      } catch {
-        // context already gone
-      }
+      try { renderer.forceContextLoss(); } catch { /* already gone */ }
     }
     if (domEl.parentNode) domEl.parentNode.removeChild(domEl);
   }
@@ -237,7 +443,7 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
     renderer.setClearColor(0x000000, 0);
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.0;
+    renderer.toneMappingExposure = 1.08;
 
     scene = new THREE.Scene();
     camera = new THREE.PerspectiveCamera(CAMERA_FOV, 420 / 540, 0.1, 40);
@@ -248,31 +454,35 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
     const room = new RoomEnvironment();
     envTarget = pmrem.fromScene(room, 0.04);
     scene.environment = envTarget.texture;
-    scene.environmentIntensity = 0.55;
+    scene.environmentIntensity = 0.62;
     if (typeof room.dispose === 'function') room.dispose();
     pmrem.dispose();
     pmrem = null;
 
-    const keyLight = new THREE.DirectionalLight(0xfff6ea, 1.1);
-    keyLight.position.set(2.2, 2.8, 3.4);
+    // Bright, crisp neutral-white studio lighting matching ModRetro product photography
+    const hemi = new THREE.HemisphereLight(0xffffff, 0xe4e5ec, 0.8);
+    scene.add(hemi);
+
+    const keyLight = new THREE.DirectionalLight(0xffffff, 1.05);
+    keyLight.position.set(2.0, 2.8, 3.6);
     scene.add(keyLight);
 
-    const fillLight = new THREE.DirectionalLight(0xdce7ff, 0.3);
-    fillLight.position.set(-2.8, 0.6, 2.4);
+    const fillLight = new THREE.DirectionalLight(0xeef1ff, 0.45);
+    fillLight.position.set(-2.8, 0.8, 2.6);
     scene.add(fillLight);
 
-    const rimLight = new THREE.DirectionalLight(0xffffff, 0.9);
-    rimLight.position.set(-1.4, 2.4, -2.8);
+    const rimLight = new THREE.DirectionalLight(0xffffff, 0.75);
+    rimLight.position.set(-1.2, 2.4, -2.8);
     scene.add(rimLight);
 
-    signingLight = new THREE.PointLight(0xffb347, 0, 3.6, 2);
-    signingLight.position.set(0.55, 0.85, 0.55);
+    signingLight = new THREE.PointLight(0x9b7ae0, 0, 3.6, 2);
+    signingLight.position.set(0.0, 0.42, 0.75);
     scene.add(signingLight);
 
     canvasTexture = new THREE.CanvasTexture(lcdCanvas);
     canvasTexture.flipY = true;
     canvasTexture.magFilter = THREE.NearestFilter;
-    canvasTexture.minFilter = THREE.NearestFilter;
+    canvasTexture.minFilter = THREE.LinearFilter;
     canvasTexture.generateMipmaps = false;
     canvasTexture.colorSpace = THREE.SRGBColorSpace;
     canvasTexture.needsUpdate = true;
@@ -304,11 +514,9 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
       if (obj.name && requiredSet.has(obj.name) && !nodes[obj.name]) nodes[obj.name] = obj;
     });
     const missing = REQUIRED_NODES.filter((name) => !nodes[name]);
-    if (missing.length) {
-      throw new Error(`modretro.glb is missing required nodes: ${missing.join(', ')}`);
-    }
+    if (missing.length) throw new Error(`modretro.glb missing nodes: ${missing.join(', ')}`);
 
-    // Isolate materials shared across different semantic nodes before re-tuning them.
+    // Clone shared materials before tuning
     const semanticNodes = [
       NODE.shell, NODE.glass, NODE.dpad, NODE.a, NODE.b, NODE.start, NODE.select, NODE.lcd,
     ].map((name) => [name, nodes[name]]);
@@ -330,45 +538,45 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
         const detach = (mat) => {
           if (!mat) return mat;
           const shared = owners.get(mat);
-          if (shared && shared.size > 1) {
-            const copy = mat.clone();
-            owners.set(copy, new Set([...shared]));
-            return copy;
-          }
-          return mat;
+          return shared && shared.size > 1 ? mat.clone() : mat;
         };
         obj.material = Array.isArray(obj.material) ? obj.material.map(detach) : detach(obj.material);
       });
     }
 
-    const cloud = COLORWAYS[0];
-    caseMats = tuneNodeMaterials(nodes[NODE.shell], standardParams(cloud.hex, 0.42, 0.38, 1.0));
-    tuneNodeMaterials(nodes[NODE.glass], standardParams('#14161A', 0.18, 0.1, 1.0));
-    dpadMats = tuneNodeMaterials(nodes[NODE.dpad], standardParams(PBT_DARK, 0.58, 0.08, 0.8));
-    startMats = tuneNodeMaterials(nodes[NODE.start], standardParams(PBT_DARK, 0.58, 0.08, 0.8));
-    selectMats = tuneNodeMaterials(nodes[NODE.select], standardParams(PBT_DARK, 0.58, 0.08, 0.8));
-    aMats = tuneNodeMaterials(nodes[NODE.a], standardParams(PBT_MAROON, 0.58, 0.08, 0.8));
-    bMats = tuneNodeMaterials(nodes[NODE.b], standardParams(PBT_MAROON, 0.58, 0.08, 0.8));
+    // Apply single official ModRetro Chromatic Cloud (White + Violet) colorway
+    tuneNodeMaterials(nodes[NODE.shell], standardParams(SHELL_WHITE, 0.34, 0.05, 0.95));
+    dpadMats = tuneNodeMaterials(nodes[NODE.dpad], standardParams(BTN_CHARCOAL, 0.54, 0.06, 0.85));
+    startMats = tuneNodeMaterials(nodes[NODE.start], standardParams(BTN_CHARCOAL, 0.54, 0.06, 0.85));
+    selectMats = tuneNodeMaterials(nodes[NODE.select], standardParams(BTN_CHARCOAL, 0.54, 0.06, 0.85));
+    aMats = tuneNodeMaterials(nodes[NODE.a], standardParams(BTN_VIOLET, 0.38, 0.05, 0.9));
+    bMats = tuneNodeMaterials(nodes[NODE.b], standardParams(BTN_VIOLET, 0.38, 0.05, 0.9));
 
-    registerBaseColors(baseColors, caseMats, cloud.hex);
-    registerBaseColors(baseColors, dpadMats, PBT_DARK);
-    registerBaseColors(baseColors, startMats, PBT_DARK);
-    registerBaseColors(baseColors, selectMats, PBT_DARK);
-    registerBaseColors(baseColors, aMats, PBT_MAROON);
-    registerBaseColors(baseColors, bMats, PBT_MAROON);
+    registerBaseColors(baseColors, dpadMats, BTN_CHARCOAL);
+    registerBaseColors(baseColors, startMats, BTN_CHARCOAL);
+    registerBaseColors(baseColors, selectMats, BTN_CHARCOAL);
+    registerBaseColors(baseColors, aMats, BTN_VIOLET);
+    registerBaseColors(baseColors, bMats, BTN_VIOLET);
 
-    // ScreenLCD is unlit and untonemapped so the 4-shade LCD stays pixel-exact.
+    // Replace raw square ScreenGlass with smooth rounded-corner sapphire lens + MODRETRO logo
+    nodes[NODE.glass].visible = false;
+    modelRoot.add(buildSapphireLensMesh());
+
+    // Add crisp front faceplate decal (CHROMATIC + lavender bars + A/B/SELECT/START + corner stripes)
+    modelRoot.add(buildFaceplateDecalMesh());
+
+    // Unlit, untonemapped IPS LCD texture seated cleanly inside the sapphire lens
     const lcdMaterial = new THREE.MeshBasicMaterial({ map: canvasTexture, toneMapped: false });
     nodes[NODE.lcd].traverse((obj) => {
       if (!obj.isMesh) return;
       const old = Array.isArray(obj.material) ? obj.material : [obj.material];
-      for (const mat of old) {
-        if (mat) mat.dispose();
-      }
+      for (const mat of old) if (mat) mat.dispose();
       obj.material = lcdMaterial;
     });
+    nodes[NODE.lcd].position.z += 0.0190;
+    nodes[NODE.lcd].position.y += 0.008;
 
-    // Press rigs: remember rest pose and the parent-local direction that moves a button into the shell.
+    // Button press rigs
     modelRoot.updateMatrixWorld(true);
     for (const name of [NODE.a, NODE.b, NODE.start, NODE.select, NODE.dpad]) {
       const node = nodes[name];
@@ -419,7 +627,6 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
         const deltaWorld = new THREE.Quaternion()
           .setFromAxisAngle(AXIS_X, rx)
           .multiply(new THREE.Quaternion().setFromAxisAngle(AXIS_Y, ry));
-        // Express the world-axis tilt in the parent's frame: L' = (P^-1 * D * P) * L
         const deltaLocal = deltaWorld
           .premultiply(dpadRig.parentQuatInv)
           .multiply(dpadRig.parentQuat);
@@ -427,11 +634,10 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
         dpadRig.node.position.copy(dpadRig.basePos);
         if (any) dpadRig.node.position.addScaledVector(dpadRig.pressDir, DPAD_TRAVEL);
       }
-      // A shallow front-on tilt/offset is subtle at the hero angle, so pressed keys also darken briefly.
-      tintMaterials(aMats, pressed.has('a'), PBT_PRESS_TINT);
-      tintMaterials(bMats, pressed.has('b'), PBT_PRESS_TINT);
-      tintMaterials(startMats, pressed.has('start'), PBT_PRESS_TINT);
-      tintMaterials(selectMats, pressed.has('select'), PBT_PRESS_TINT);
+      tintMaterials(aMats, pressed.has('a'), PRESS_TINT);
+      tintMaterials(bMats, pressed.has('b'), PRESS_TINT);
+      tintMaterials(startMats, pressed.has('start'), PRESS_TINT);
+      tintMaterials(selectMats, pressed.has('select'), PRESS_TINT);
       tintMaterials(dpadMats, pressed.has('up') || pressed.has('down') || pressed.has('left') || pressed.has('right'), DPAD_PRESS_TINT);
       modelRoot.updateMatrixWorld(true);
     }
@@ -480,11 +686,7 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
       controls.enabled = false;
       e.stopImmediatePropagation();
       e.preventDefault();
-      try {
-        domEl.setPointerCapture(e.pointerId);
-      } catch {
-        // capture unsupported; window listeners still catch the release
-      }
+      try { domEl.setPointerCapture(e.pointerId); } catch { /* ignore */ }
       domEl.style.cursor = 'pointer';
       pressVisual(name, true);
       if (typeof cb.onButtonDown === 'function') cb.onButtonDown(name);
@@ -496,22 +698,13 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
       const { pointerId, name } = activePointer;
       activePointer = null;
       controls.enabled = true;
-      try {
-        if (domEl.hasPointerCapture(pointerId)) domEl.releasePointerCapture(pointerId);
-      } catch {
-        // already released
-      }
+      try { if (domEl.hasPointerCapture(pointerId)) domEl.releasePointerCapture(pointerId); } catch { /* ignore */ }
       pressVisual(name, false);
       if (typeof cb.onButtonUp === 'function') cb.onButtonUp(name);
     }
 
-    onPointerRelease = (e) => {
-      releaseActive(e);
-    };
-
-    onLostPointerCapture = (e) => {
-      releaseActive(e);
-    };
+    onPointerRelease = (e) => releaseActive(e);
+    onLostPointerCapture = (e) => releaseActive(e);
 
     onPointerMove = (e) => {
       if (activePointer || e.pointerType === 'touch') return;
@@ -553,19 +746,6 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
       canvasTexture.needsUpdate = true;
     }
 
-    function setColorway(id) {
-      const cw = COLORWAYS.find((c) => c.id === id);
-      if (!cw) return false;
-      currentColorway = cw.id;
-      registerBaseColors(baseColors, caseMats, cw.hex);
-      for (const mat of caseMats) mat.color.set(cw.hex);
-      const abColor = cw.id === CLOUD_ID ? PBT_MAROON : PBT_DARK;
-      registerBaseColors(baseColors, aMats, abColor);
-      registerBaseColors(baseColors, bMats, abColor);
-      refreshPressVisual();
-      return true;
-    }
-
     function resetCamera() {
       if (cleanedUp) return;
       camera.position.copy(HERO_CAMERA);
@@ -582,7 +762,7 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
       if (cleanedUp) return;
       controls.update();
       if (signingLight) {
-        const target = signing ? 0.55 + 0.35 * Math.sin(performance.now() * 0.009) : 0;
+        const target = signing ? 0.65 + 0.35 * Math.sin(performance.now() * 0.009) : 0;
         signingLight.intensity += (target - signingLight.intensity) * 0.25;
       }
       renderer.render(scene, camera);
@@ -590,12 +770,10 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
 
     return {
       updateScreen,
-      setColorway,
       resetCamera,
       setSigning,
       pressVisual,
       destroy: cleanup,
-      getColorway: () => currentColorway,
     };
   } catch (err) {
     cleanup();
