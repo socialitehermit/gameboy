@@ -1,0 +1,9 @@
+.lake/
+node_modules/
+__pycache__/
+*.pyc
+*.log
+test-ledger/
+.tmp-*
+payer.json
+*.keypair.json

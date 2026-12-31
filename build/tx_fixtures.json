@@ -1,0 +1,55 @@
+{
+  "recipientHex8": "1124374a5d708396",
+  "blockhashHex8": "a5acb3bac1c8cfd6",
+  "pqAddress": "BAwFLLhTTUFeGyrAGQmE9BFvyT3yRrabvfLXA8hZk3Kh",
+  "cases": [
+    {
+      "name": "v2_pq",
+      "hexFile": "tx_v2_pq.hex",
+      "romFile": "signer_v2_pq.gb",
+      "msgLen": 164,
+      "verTag": 3,
+      "progKind": 1,
+      "cfgMask": 12,
+      "cfgLen": 8,
+      "lamports": "1500000000",
+      "action": "approve"
+    },
+    {
+      "name": "v1",
+      "hexFile": "tx_v1.hex",
+      "romFile": "signer_v1.gb",
+      "msgLen": 160,
+      "verTag": 2,
+      "progKind": 1,
+      "cfgMask": 4,
+      "cfgLen": 4,
+      "lamports": "250000000",
+      "action": "reject"
+    },
+    {
+      "name": "legacy",
+      "hexFile": "tx_legacy.hex",
+      "romFile": "signer_legacy.gb",
+      "msgLen": 150,
+      "verTag": 0,
+      "progKind": 1,
+      "cfgMask": 0,
+      "cfgLen": 0,
+      "lamports": "2000000000",
+      "action": "approve"
+    },
+    {
+      "name": "attack_badmask",
+      "hexFile": "tx_attack_badmask.hex",
+      "romFile": "signer_attack_badmask.gb",
+      "msgLen": 164,
+      "verTag": 3,
+      "progKind": 255,
+      "cfgMask": 1,
+      "cfgLen": 0,
+      "lamports": "0",
+      "action": "blocked"
+    }
+  ]
+}

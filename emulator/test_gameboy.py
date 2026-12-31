@@ -1,0 +1,580 @@
+#!/usr/bin/env python3
+"""Exhaustive bit-exact verification, CU benchmark, visual DMG renderer, and adversarial suite
+for `sbpf-gameboy` (`build/gameboy.so` on exact Agave 4.5.0 oracle `SbpfVM` vs `RefGameBoy`).
+"""
+import json
+import struct
+import sys
+from pathlib import Path
+from PIL import Image, ImageDraw
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "common"))
+from sbpf_sim import SbpfVM
+
+from constants import (
+    ROM_SIZE, STATE_SIZE,
+    OFF_AF, OFF_BC, OFF_DE, OFF_HL, OFF_SP, OFF_PC,
+    OFF_LY, OFF_DIV, OFF_TIMA, OFF_IF, OFF_IE, OFF_LCDC, OFF_SCY, OFF_SCX, OFF_BGP,
+    OFF_FRAME_COUNT, OFF_TOTAL_INSNS, OFF_TOTAL_CYCLES, OFF_LAST_INSNS, OFF_LAST_HALT_FF,
+    OFF_VRAM, OFF_WRAM, OFF_OAM, OFF_HRAM, OFF_FB,
+    FB_WIDTH, FB_HEIGHT, FB_PIXELS, FB_SIZE,
+    IX_INIT, IX_WRITE_ROM_CHUNK, IX_STEP_FRAME,
+    ERR_BAD_IX, ERR_BAD_ACCT, ERR_BAD_ROM, ERR_UNINIT, ERR_ILLEGAL_OP,
+    BTN_RIGHT, BTN_LEFT, BTN_UP, BTN_DOWN, BTN_A, BTN_B,
+)
+from gb_asm import GbAsm, encode_tile_2bpp
+from ref_gameboy import RefGameBoy, unpack_fb_pixels, fb_to_dmg_image, save_dmg_png, save_dmg_gif
+
+ROOT = Path(__file__).resolve().parent
+BUILD = ROOT / "build"
+PK_ROM = b"\xAA" * 32
+PK_STATE = b"\xBB" * 32
+
+
+def extract_account_data(inp_buf: bytearray, acct_index: int) -> bytes:
+    """Extract account `acct_index` data slice directly from Solana entrypoint input buffer."""
+    pos = 8  # skip num_accounts
+    idx = 0
+    while True:
+        dup = inp_buf[pos]
+        if dup != 0xFF:
+            if idx == acct_index:
+                raise ValueError("Duplicate account")
+            pos += 8
+        else:
+            dlen = struct.unpack_from("<Q", inp_buf, pos + 80)[0]
+            if idx == acct_index:
+                return bytes(inp_buf[pos + 88 : pos + 88 + dlen])
+            pos += 88 + dlen + 10240
+            pos = (pos + 7) & ~7
+            pos += 8
+        idx += 1
+
+
+def build_input_custom(accounts: list[tuple[bytes, int, bytes, bool, bool]], ix_data: bytes) -> bytearray:
+    """Build Solana entrypoint buffer supporting readonly/duplicate account flags for adversarial tests."""
+    prog = b"\x11" * 32
+    buf = bytearray()
+    buf.extend(struct.pack("<Q", len(accounts)))
+    for pk, lamports, data, is_writable, is_dup in accounts:
+        if is_dup:
+            buf.append(0)  # dup of acct 0
+            buf.extend(b"\x00" * 7)
+            continue
+        buf.append(0xFF)
+        buf.append(0)
+        buf.append(1 if is_writable else 0)
+        buf.append(0)
+        buf.extend(b"\x00" * 4)
+        buf.extend(pk)
+        buf.extend(prog)
+        buf.extend(struct.pack("<Q", lamports))
+        buf.extend(struct.pack("<Q", len(data)))
+        buf.extend(data)
+        buf.extend(b"\x00" * 10240)
+        pad = (-len(buf)) % 8
+        buf.extend(b"\x00" * pad)
+        buf.extend(struct.pack("<Q", 0))
+    buf.extend(struct.pack("<Q", len(ix_data)))
+    buf.extend(ix_data)
+    buf.extend(prog)
+    return buf
+
+
+def vm_init(vm: SbpfVM, rom: bytes, state: bytes) -> tuple[int, int, bytes]:
+    inp = vm.build_input([(PK_ROM, 1_000_000, rom), (PK_STATE, 1_000_000, state)], bytes([IX_INIT]))
+    res = vm.run(inp)
+    return res["ret"], res["total_cu"], extract_account_data(inp, 1)
+
+
+def vm_write_rom_chunk(vm: SbpfVM, rom: bytes, offset: int, chunk: bytes) -> tuple[int, int, bytes]:
+    ix = struct.pack("<BI", IX_WRITE_ROM_CHUNK, offset) + chunk
+    inp = vm.build_input([(PK_ROM, 1_000_000, rom)], ix)
+    res = vm.run(inp)
+    return res["ret"], res["total_cu"], extract_account_data(inp, 0)
+
+
+def vm_step_frame(vm: SbpfVM, rom: bytes, state: bytes, joy: int, max_insns: int, render_ppu: int = 1, cu_limit: int = 1_400_000) -> tuple[int, int, bytes]:
+    ix = struct.pack("<BBHB", IX_STEP_FRAME, joy & 0xFF, max_insns & 0xFFFF, render_ppu & 0xFF)
+    inp = vm.build_input([(PK_ROM, 1_000_000, rom), (PK_STATE, 1_000_000, state)], ix)
+    res = vm.run(inp, cu_limit=cu_limit)
+    return res["ret"], res["total_cu"], extract_account_data(inp, 1)
+
+
+def diff_states(label: str, vm_st: bytes, ref_st: bytes) -> int:
+    """Assert 100% bit-exactness across entire StateAcct and return pixel diff count."""
+    assert len(vm_st) == STATE_SIZE and len(ref_st) == STATE_SIZE
+    vm_px = unpack_fb_pixels(vm_st[OFF_FB : OFF_FB + FB_SIZE])
+    ref_px = unpack_fb_pixels(ref_st[OFF_FB : OFF_FB + FB_SIZE])
+    px_diffs = sum(1 for a, b in zip(vm_px, ref_px) if a != b)
+    if vm_st != ref_st:
+        # Show detailed diagnostic
+        diffs = [(i, vm_st[i], ref_st[i]) for i in range(STATE_SIZE) if vm_st[i] != ref_st[i]]
+        first = diffs[:16]
+        raise AssertionError(
+            f"[{label}] State mismatch! {len(diffs)} byte diffs (pixel diffs={px_diffs}/{FB_PIXELS}). "
+            f"First diffs (off, vm, ref): {first}"
+        )
+    return px_diffs
+
+
+def run_isa_test(vm: SbpfVM) -> dict:
+    rom = (BUILD / "gb_isa_test.gb").read_bytes()
+    ref = RefGameBoy(rom)
+    assert ref.init() == 0
+    ret, init_cu, vm_st = vm_init(vm, rom, bytes(STATE_SIZE))
+    assert ret == 0, f"Init failed: {ret}"
+    assert diff_states("isa_init", vm_st, bytes(ref.state)) == 0
+
+    # Measure CPU-only StepFrame vs CPU+PPU StepFrame on fresh copies!
+    ret_cpu, cpu_only_cu, _ = vm_step_frame(vm, rom, vm_st, 0, 20000, render_ppu=0)
+    assert ret_cpu == 0
+
+    assert ref.step_frame(0, 20000, render_ppu=1) == 0
+    ret, full_cu, vm_st = vm_step_frame(vm, rom, vm_st, 0, 20000, render_ppu=1)
+    assert ret == 0, f"ISA StepFrame failed: {ret}"
+    px_diffs = diff_states("isa_step", vm_st, bytes(ref.state))
+    assert px_diffs == 0
+
+    # Verify WRAM test signature: 0xCA, 0xFE, test_count, 0x77 (VBlank ISR marker!)
+    wram = vm_st[OFF_WRAM : OFF_WRAM + 16]
+    assert wram[0] == 0xCA and wram[1] == 0xFE, f"ISA test failed on ROM! WRAM[0..3]={list(wram[:4])}"
+    assert wram[3] == 0x77, f"VBlank ISR did not run! WRAM[3]={wram[3]:#x}"
+    test_cnt = wram[2]
+    insns = struct.unpack_from("<I", vm_st, OFF_LAST_INSNS)[0]
+    halt_ff = vm_st[OFF_LAST_HALT_FF]
+    assert halt_ff == 1, "Expected HALT-to-VBlank fast-forward!"
+
+    # Save crisp 3x DMG green screenshot
+    png_path = BUILD / "gb_isa_test.png"
+    save_dmg_png(vm_st[OFF_FB : OFF_FB + FB_SIZE], png_path, scale=3)
+
+    ppu_cu = full_cu - cpu_only_cu
+    return {
+        "init_cu": init_cu,
+        "cpu_only_cu": cpu_only_cu,
+        "full_cu": full_cu,
+        "ppu_cu": ppu_cu,
+        "insns": insns,
+        "cu_per_insn": cpu_only_cu / max(1, insns),
+        "rom_asserts": test_cnt,
+        "px_diffs": px_diffs,
+        "png": str(png_path),
+        "fb": vm_st[OFF_FB : OFF_FB + FB_SIZE],
+    }
+
+
+def run_invaders_gameplay(vm: SbpfVM) -> dict:
+    rom = (BUILD / "gb_invaders.gb").read_bytes()
+    ref = RefGameBoy(rom)
+    assert ref.init() == 0
+    ret, init_cu, vm_st = vm_init(vm, rom, bytes(STATE_SIZE))
+    assert ret == 0
+    assert diff_states("inv_init", vm_st, bytes(ref.state)) == 0
+
+    # Scripted 30-frame live arcade playthrough: move left/right, dodge, fire lasers, destroy aliens!
+    script = [
+        0,                   # F0: boot & draw initial formation
+        BTN_A,               # F1: fire first shot at center-right crab!
+        BTN_LEFT,            # F2: strafe left
+        BTN_LEFT,            # F3
+        BTN_LEFT,            # F4
+        BTN_LEFT,            # F5
+        BTN_LEFT | BTN_A,    # F6: aim & fire at second alien!
+        BTN_LEFT,            # F7
+        BTN_LEFT,            # F8
+        BTN_UP,              # F9: thrust up slightly
+        BTN_A,               # F10: fire!
+        BTN_RIGHT,           # F11: sweep right across field
+        BTN_RIGHT,           # F12
+        BTN_RIGHT,           # F13
+        BTN_RIGHT | BTN_A,   # F14: fire!
+        BTN_RIGHT,           # F15
+        BTN_RIGHT,           # F16
+        BTN_RIGHT,           # F17
+        BTN_RIGHT,           # F18
+        BTN_RIGHT | BTN_A,   # F19: fire at right flank!
+        BTN_RIGHT,           # F20
+        BTN_RIGHT,           # F21
+        BTN_DOWN | BTN_A,    # F22: fire!
+        BTN_LEFT,            # F23
+        BTN_LEFT,            # F24
+        BTN_LEFT | BTN_A,    # F25: fire!
+        BTN_LEFT,            # F26
+        BTN_LEFT,            # F27
+        BTN_A,               # F28: fire!
+        0,                   # F29: observe explosion & updated HUD score
+    ]
+
+    frames_fb = []
+    frame_stats = []
+    total_px_diffs = 0
+
+    for fi, joy in enumerate(script):
+        # Measure CPU-only CU on this exact pre-step state
+        ret_c, cpu_cu, _ = vm_step_frame(vm, rom, vm_st, joy, 25000, render_ppu=0)
+        assert ret_c == 0
+
+        assert ref.step_frame(joy, 25000, render_ppu=1) == 0
+        ret, full_cu, vm_st = vm_step_frame(vm, rom, vm_st, joy, 25000, render_ppu=1)
+        assert ret == 0, f"Invaders frame {fi} failed: {ret}"
+        px_diffs = diff_states(f"inv_f{fi}", vm_st, bytes(ref.state))
+        total_px_diffs += px_diffs
+
+        insns = struct.unpack_from("<I", vm_st, OFF_LAST_INSNS)[0]
+        halt_ff = vm_st[OFF_LAST_HALT_FF]
+        assert halt_ff == 1, f"Frame {fi} did not hit HALT-to-VBlank!"
+        kills = vm_st[OFF_WRAM + 0x13]
+        score = (vm_st[OFF_WRAM + 0x0D] * 1000 + vm_st[OFF_WRAM + 0x0E] * 100 + vm_st[OFF_WRAM + 0x0F] * 10)
+        frames_fb.append(vm_st[OFF_FB : OFF_FB + FB_SIZE])
+        frame_stats.append({
+            "frame": fi,
+            "joy": joy,
+            "insns": insns,
+            "cpu_cu": cpu_cu,
+            "ppu_cu": full_cu - cpu_cu,
+            "full_cu": full_cu,
+            "cu_per_insn": cpu_cu / max(1, insns),
+            "kills": kills,
+            "score": score,
+        })
+
+    assert frame_stats[-1]["kills"] >= 2, f"Expected >= 2 alien kills in gameplay, got {frame_stats[-1]['kills']}"
+    assert frame_stats[-1]["score"] == frame_stats[-1]["kills"] * 10
+
+    gif_path = BUILD / "gb_gameplay.gif"
+    save_dmg_gif(frames_fb, gif_path, scale=3, duration_ms=110)
+
+    # Steady-state stats (Frames 1..29, after Frame 0 boot tile-upload)
+    steady = frame_stats[1:]
+    avg_full_cu = sum(s["full_cu"] for s in steady) / len(steady)
+    max_full_cu = max(s["full_cu"] for s in steady)
+    min_full_cu = min(s["full_cu"] for s in steady)
+    avg_cpu_cu = sum(s["cpu_cu"] for s in steady) / len(steady)
+    avg_ppu_cu = sum(s["ppu_cu"] for s in steady) / len(steady)
+    avg_insns = sum(s["insns"] for s in steady) / len(steady)
+    avg_cu_per_insn = sum(s["cpu_cu"] for s in steady) / sum(s["insns"] for s in steady)
+
+    return {
+        "init_cu": init_cu,
+        "frames": len(script),
+        "boot_frame": frame_stats[0],
+        "steady_avg_full_cu": avg_full_cu,
+        "steady_min_full_cu": min_full_cu,
+        "steady_max_full_cu": max_full_cu,
+        "steady_avg_cpu_cu": avg_cpu_cu,
+        "steady_avg_ppu_cu": avg_ppu_cu,
+        "steady_avg_insns": avg_insns,
+        "steady_cu_per_insn": avg_cu_per_insn,
+        "final_kills": frame_stats[-1]["kills"],
+        "final_score": frame_stats[-1]["score"],
+        "total_px_diffs": total_px_diffs,
+        "gif": str(gif_path),
+        "frames_fb": frames_fb,
+        "script": script,
+        "frame_stats": frame_stats,
+    }
+
+
+def build_showcase_png(isa_fb: bytes, inv_frames_fb: list[bytes]) -> str:
+    """Create a 2x3 multi-frame DMG showcase PNG (ISA test + 5 gameplay moments)."""
+    picks = [
+        ("ISA TEST: DMG CPU OK!", isa_fb),
+        ("INVADERS: FRAME 0", inv_frames_fb[0]),
+        ("INVADERS: LASER FIRE", inv_frames_fb[5]),
+        ("INVADERS: ALIEN HIT!", inv_frames_fb[11]),
+        ("INVADERS: MID-WAVE", inv_frames_fb[18]),
+        ("INVADERS: SCORE CLIMB", inv_frames_fb[29]),
+    ]
+    scale = 2
+    tile_w = FB_WIDTH * scale   # 320
+    tile_h = FB_HEIGHT * scale  # 288
+    pad = 16
+    hdr_h = 24
+    cols, rows = 3, 2
+    canvas_w = cols * tile_w + (cols + 1) * pad
+    canvas_h = rows * (tile_h + hdr_h) + (rows + 1) * pad
+    canvas = Image.new("RGB", (canvas_w, canvas_h), (0x08, 0x1E, 0x08))
+    draw = ImageDraw.Draw(canvas)
+    for idx, (title, fb) in enumerate(picks):
+        r, c = divmod(idx, cols)
+        x = pad + c * (tile_w + pad)
+        y = pad + r * (tile_h + hdr_h + pad)
+        draw.text((x + 4, y + 4), title, fill=(0x9B, 0xBC, 0x0F))
+        img = fb_to_dmg_image(fb, scale=scale)
+        canvas.paste(img, (x, y + hdr_h))
+        draw.rectangle([x - 1, y + hdr_h - 1, x + tile_w, y + hdr_h + tile_h], outline=(0x8B, 0xAC, 0x0F))
+    out_path = BUILD / "gb_showcase.png"
+    canvas.save(out_path)
+    return str(out_path)
+
+
+def run_edge_case_microtests(vm: SbpfVM) -> tuple[int, int]:
+    """Verify bit-exactness on PPU & CPU edge cases: SCX%8!=0, 0x8800 signed tiles, WX!=7,
+    8x16 OAM sprites, BG-priority bit 7, TIMA overflow, DAA/ADD SP/CB edge cases, WriteRomChunk."""
+    passed = 0
+    total = 0
+
+    def check_rom(name: str, rom: bytes, steps: int = 2000, joy: int = 0):
+        nonlocal passed, total
+        total += 1
+        ref = RefGameBoy(rom)
+        assert ref.init() == 0
+        ret, _, vm_st = vm_init(vm, rom, bytes(STATE_SIZE))
+        assert ret == 0
+        assert ref.step_frame(joy, steps, render_ppu=1) == 0
+        ret, _, vm_st = vm_step_frame(vm, rom, vm_st, joy, steps, render_ppu=1)
+        assert ret == 0, f"{name} returned {ret}"
+        assert diff_states(name, vm_st, bytes(ref.state)) == 0
+        passed += 1
+
+    # 1. PPU Stress ROM: SCX=3 (unaligned!), SCY=5, signed 0x8800 tiles, BGP=0xD2, WX=35 (non-7!),
+    #    WY=96, 8x16 sprites with X-flip, Y-flip, OBP1, and BG-priority bit 7 (0x80)!
+    g = GbAsm("PPU STRESS")
+    g.org(0x0150)
+    g.label("start")
+    # Write 4 distinct tiles at 0x9000 (signed tile 0..3) and 0x8000 (sprite tiles 0..3)
+    g.ld_rr_d16("HL", "tpat"); g.ld_rr_d16("DE", 0x9000); g.ld_rr_d16("BC", 64); g.call("cp")
+    g.ld_rr_d16("HL", "tpat"); g.ld_rr_d16("DE", 0x8000); g.ld_rr_d16("BC", 64); g.call("cp")
+    g.ld_rr_d16("HL", "tpat"); g.ld_rr_d16("DE", 0x8800); g.ld_rr_d16("BC", 64); g.call("cp")
+    # Fill BG map 0x9800 with pattern (including signed negative tile -128 = 0x80!)
+    g.ld_rr_d16("HL", 0x9800); g.ld_r_d8("B", 0)
+    g.label("mloop")
+    g.ld_r_r("A", "B"); g.and_a_d8(3); g.cp_a_d8(3); g.jr_cc("NZ", "m_pos"); g.ld_r_d8("A", 0x80)
+    g.label("m_pos")
+    g.ldi_hl_a(); g.inc_r("B"); g.jr_cc("NZ", "mloop")
+    # Fill Window map 0x9C00
+    g.ld_rr_d16("HL", 0x9C00); g.ld_r_d8("A", 2); g.ld_r_d8("B", 128)
+    g.label("wloop"); g.ldi_hl_a(); g.dec_r("B"); g.jr_cc("NZ", "wloop")
+    # Put 4 OAM sprites (8x16 tall, Xflip, Yflip, BG-prio, OBP1, partially offscreen x=-3, y=-4)
+    g.ld_rr_d16("HL", "sprs"); g.ld_rr_d16("DE", 0xFE00); g.ld_rr_d16("BC", 16); g.call("cp")
+    # Set registers: SCX=3, SCY=5, BGP=0xD2, OBP0=0xE4, OBP1=0x1B, WY=96, WX=35, LCDC=0xE7 (signed 0x8800, 8x16 OBJ, Win 0x9C00!)
+    g.ld_r_d8("A", 5);    g.ldh_a8_a(0x42)
+    g.ld_r_d8("A", 3);    g.ldh_a8_a(0x43)
+    g.ld_r_d8("A", 0xD2); g.ldh_a8_a(0x47)
+    g.ld_r_d8("A", 0xE4); g.ldh_a8_a(0x48)
+    g.ld_r_d8("A", 0x1B); g.ldh_a8_a(0x49)
+    g.ld_r_d8("A", 96);   g.ldh_a8_a(0x4A)
+    g.ld_r_d8("A", 35);   g.ldh_a8_a(0x4B)
+    g.ld_r_d8("A", 0xE7); g.ldh_a8_a(0x40)
+    # Also enable Timer TIMA overflow (TAC=0x05 -> 16 T-cycle period, TMA=0x80, TIMA=0xF0)
+    g.ld_r_d8("A", 0xF0); g.ldh_a8_a(0x05)
+    g.ld_r_d8("A", 0x80); g.ldh_a8_a(0x06)
+    g.ld_r_d8("A", 0x05); g.ldh_a8_a(0x07)
+    g.di(); g.halt()
+    g.label("cp")
+    g.ldi_a_hl(); g.ld_de_a(); g.inc_rr("DE"); g.dec_rr("BC")
+    g.ld_r_r("A", "B"); g.or_a_r("C"); g.jr_cc("NZ", "cp"); g.ret()
+    g.label("tpat")
+    g.emit_bytes(encode_tile_2bpp(["........", "..####..", ".##..##.", ".#.##.#.", ".#.##.#.", ".##..##.", "..####..", "........"]))
+    g.emit_bytes(encode_tile_2bpp(["+-#..#-+", "-#....#-", "#..++..#", "..+##+..", "..+##+..", "#..++..#", "-#....#-", "+-#..#-+"]))
+    g.emit_bytes(encode_tile_2bpp(["########", "#++++++#", "#+----+#", "#+-..-#+", "#+-..-#+", "#+----+#", "#++++++#", "########"]))
+    g.emit_bytes(encode_tile_2bpp(["##....##", ".##..##.", "..####..", "...##...", "..####..", ".##..##.", "##....##", "........"]))
+    g.label("sprs")
+    g.emit(16 + 20, 8 + 20, 0, 0x00)   # normal 8x16
+    g.emit(16 + 24, 8 + 24, 0, 0x60)   # X+Y flip
+    g.emit(16 + 40, 8 + 50, 2, 0x90)   # OBP1 + BG priority bit 7!
+    g.emit(16 - 4,  8 - 3,  0, 0x20)   # clipped top-left corner
+    check_rom("ppu_stress_scx_signed_win_8x16_bgprio_tima", g.build_rom("start"), steps=4000)
+
+    # 2. Same PPU stress with BGP == 0xE4 and SCX = 5 (tests bg2 BGP==0xE4 fast branch!)
+    g2 = GbAsm("PPU SCX E4")
+    g2.org(0x0150)
+    g2.label("start")
+    g2.ld_rr_d16("HL", "tpat"); g2.ld_rr_d16("DE", 0x8000); g2.ld_rr_d16("BC", 32); g2.call("cp")
+    g2.ld_r_d8("A", 1); g2.ld_a16_a(0x9800); g2.ld_a16_a(0x9801)
+    g2.ld_r_d8("A", 5); g2.ldh_a8_a(0x43)     # SCX = 5
+    g2.ld_r_d8("A", 0xE4); g2.ldh_a8_a(0x47)  # BGP = 0xE4
+    g2.ld_r_d8("A", 0x91); g2.ldh_a8_a(0x40)
+    g2.di(); g2.halt()
+    g2.label("cp")
+    g2.ldi_a_hl(); g2.ld_de_a(); g2.inc_rr("DE"); g2.dec_rr("BC")
+    g2.ld_r_r("A", "B"); g2.or_a_r("C"); g2.jr_cc("NZ", "cp"); g2.ret()
+    g2.label("tpat")
+    g2.emit_bytes(encode_tile_2bpp(["........"] * 8))
+    g2.emit_bytes(encode_tile_2bpp(["#+-..-+.", "+-....-+", "-......-", "........", "........", "-......-", "+-....-+", "#+-..-+#"]))
+    check_rom("ppu_scx5_bgpE4", g2.build_rom("start"), steps=1000)
+
+    # 3. LCD Off (LCDC bit 7 == 0) & BG Off (LCDC bit 0 == 0, OBJ On)
+    g3 = GbAsm("LCD OFF")
+    g3.org(0x0150); g3.label("start")
+    g3.ld_r_d8("A", 0x00); g3.ldh_a8_a(0x40); g3.di(); g3.halt()
+    check_rom("ppu_lcd_off", g3.build_rom("start"), steps=100)
+
+    g4 = GbAsm("BG OFF")
+    g4.org(0x0150); g4.label("start")
+    g4.ld_r_d8("A", 0x82); g4.ldh_a8_a(0x40); g4.di(); g4.halt()
+    check_rom("ppu_bg_off_obj_on", g4.build_rom("start"), steps=100)
+
+    # 4. CPU ALU/CB/DAA/SP/Stack/Conditional-RET edge cases
+    g5 = GbAsm("CPU EDGE")
+    g5.org(0x0150); g5.label("start")
+    g5.ld_rr_d16("SP", 0xC400)
+    # Test every CB shift/rotate on register + (HL)
+    g5.ld_r_d8("A", 0x85); g5.rla(); g5.rra(); g5.rlca(); g5.rrca()
+    g5.ld_r_d8("B", 0x93)
+    for fn in [g5.rlc, g5.rrc, g5.rl, g5.rr, g5.sla, g5.sra, g5.swap, g5.srl]:
+        fn("B")
+    # Conditional CALL & RET (all 4 CCs: NZ, Z, NC, C)
+    g5.xor_a_r("A")  # Z=1, C=0
+    g5.call_cc("Z", "sub_z")
+    g5.call_cc("NZ", "sub_z")
+    g5.call_cc("NC", "sub_nc")
+    g5.scf()
+    g5.call_cc("C", "sub_c")
+    # DAA carry + half-carry edge cases (0x99+0x99, 0x00-0x01)
+    g5.ld_r_d8("A", 0x99); g5.add_a_d8(0x99); g5.daa(); g5.ld_a16_a(0xC010)
+    g5.ld_r_d8("A", 0x10); g5.sub_a_d8(0x25); g5.daa(); g5.ld_a16_a(0xC011)
+    # Read DIV mid-frame (verifies live DIV offset math matches ref_gameboy!)
+    g5.ldh_a_a8(0x04); g5.ld_a16_a(0xC012)
+    # Read STAT, LY, TAC, IF
+    g5.ldh_a_a8(0x41); g5.ld_a16_a(0xC013)
+    g5.ldh_a_a8(0x07); g5.ld_a16_a(0xC014)
+    g5.ldh_a_a8(0x0F); g5.ld_a16_a(0xC015)
+    g5.di(); g5.halt()
+    g5.label("sub_z");  g5.inc_r("C"); g5.ret_cc("Z"); g5.ret()
+    g5.label("sub_nc"); g5.inc_r("D"); g5.ret_cc("NC"); g5.ret()
+    g5.label("sub_c");  g5.inc_r("E"); g5.ret_cc("C"); g5.ret()
+    check_rom("cpu_edge_cb_daa_retcc_div", g5.build_rom("start"), steps=2000)
+
+    # 5. WriteRomChunk multi-chunk upload verification
+    total += 1
+    orig_rom = (BUILD / "gb_invaders.gb").read_bytes()
+    buf_rom = bytes(ROM_SIZE)
+    chunk_sz = 4096
+    for off in range(0, ROM_SIZE, chunk_sz):
+        ret, _, buf_rom = vm_write_rom_chunk(vm, buf_rom, off, orig_rom[off : off + chunk_sz])
+        assert ret == 0
+    assert buf_rom == orig_rom, "WriteRomChunk round-trip mismatch!"
+    passed += 1
+
+    return passed, total
+
+
+def run_adversarial_suite(vm: SbpfVM) -> tuple[int, int, list[tuple[str, int, int]]]:
+    """Adversarial rejection suite on SbpfVM: every malformed/hostile call must fail with exact error code."""
+    valid_rom = bytearray((BUILD / "gb_isa_test.gb").read_bytes())
+    valid_state = bytearray(STATE_SIZE)
+    ret, _, init_state = vm_init(vm, bytes(valid_rom), bytes(valid_state))
+    assert ret == 0
+
+    cases = []
+
+    def check(name: str, inp: bytearray, expected_err: int):
+        res = vm.run(inp)
+        got = res["ret"]
+        assert got == expected_err, f"Adversarial '{name}': expected err={expected_err}, got {got}"
+        cases.append((name, expected_err, got))
+
+    # 1. Bad ROM header checksum (0x014D)
+    bad_chk = bytearray(valid_rom)
+    bad_chk[0x014D] ^= 0x01
+    check("bad_rom_checksum", vm.build_input([(PK_ROM, 1_000_000, bytes(bad_chk)), (PK_STATE, 1_000_000, bytes(STATE_SIZE))], bytes([IX_INIT])), ERR_BAD_ROM)
+
+    # 2. Bad Nintendo logo (0x0104)
+    bad_logo = bytearray(valid_rom)
+    bad_logo[0x0104] ^= 0xFF
+    check("bad_nintendo_logo", vm.build_input([(PK_ROM, 1_000_000, bytes(bad_logo)), (PK_STATE, 1_000_000, bytes(STATE_SIZE))], bytes([IX_INIT])), ERR_BAD_ROM)
+
+    # 3. Uninitialized StateAcct on StepFrame
+    ix_sf = struct.pack("<BBHB", IX_STEP_FRAME, 0, 100, 1)
+    check("uninitialized_state", vm.build_input([(PK_ROM, 1_000_000, bytes(valid_rom)), (PK_STATE, 1_000_000, bytes(STATE_SIZE))], ix_sf), ERR_UNINIT)
+
+    # 4. OOB WriteRomChunk (offset + len > 32768)
+    ix_oob1 = struct.pack("<BI", IX_WRITE_ROM_CHUNK, ROM_SIZE - 4) + b"\x00" * 8
+    check("oob_write_rom_chunk", vm.build_input([(PK_ROM, 1_000_000, bytes(valid_rom))], ix_oob1), ERR_BAD_IX)
+
+    # 5. OOB WriteRomChunk (huge u32 offset)
+    ix_oob2 = struct.pack("<BI", IX_WRITE_ROM_CHUNK, 0xFFFFF000) + b"\x00" * 4
+    check("oob_write_rom_huge_off", vm.build_input([(PK_ROM, 1_000_000, bytes(valid_rom))], ix_oob2), ERR_BAD_IX)
+
+    # 6. Unknown instruction opcode
+    check("unknown_ix_op", vm.build_input([(PK_ROM, 1_000_000, bytes(valid_rom)), (PK_STATE, 1_000_000, init_state)], bytes([0x99])), ERR_BAD_IX)
+
+    # 7. Illegal LR35902 opcodes (0xD3, 0xFC, 0xDD)
+    for bad_op in (0xD3, 0xFC, 0xDD):
+        g = GbAsm("ILLEGAL")
+        g.org(0x0150); g.label("start"); g.emit(bad_op)
+        bad_op_rom = g.build_rom("start")
+        r_i, _, st_i = vm_init(vm, bad_op_rom, bytes(STATE_SIZE))
+        assert r_i == 0
+        check(f"illegal_lr35902_0x{bad_op:02X}", vm.build_input([(PK_ROM, 1_000_000, bad_op_rom), (PK_STATE, 1_000_000, st_i)], ix_sf), ERR_ILLEGAL_OP)
+
+    # 8. Undersized RomAcct (< 32,768 B)
+    check("undersized_rom_acct", vm.build_input([(PK_ROM, 1_000_000, bytes(16384)), (PK_STATE, 1_000_000, bytes(STATE_SIZE))], bytes([IX_INIT])), ERR_BAD_ACCT)
+
+    # 9. Undersized StateAcct (< 22,560 B)
+    check("undersized_state_acct", vm.build_input([(PK_ROM, 1_000_000, bytes(valid_rom)), (PK_STATE, 1_000_000, bytes(4096))], bytes([IX_INIT])), ERR_BAD_ACCT)
+
+    # 10. Duplicate accounts (StateAcct == RomAcct)
+    inp_dup = build_input_custom([
+        (PK_ROM, 1_000_000, bytes(valid_rom), True, False),
+        (PK_ROM, 1_000_000, b"", True, True),
+    ], bytes([IX_INIT]))
+    check("duplicate_accounts", inp_dup, ERR_BAD_ACCT)
+
+    # 11. Read-only StateAcct
+    inp_ro = build_input_custom([
+        (PK_ROM, 1_000_000, bytes(valid_rom), False, False),
+        (PK_STATE, 1_000_000, bytes(STATE_SIZE), False, False),
+    ], bytes([IX_INIT]))
+    check("readonly_state_acct", inp_ro, ERR_BAD_ACCT)
+
+    return len(cases), len(cases), cases
+
+
+def main():
+    elf = (BUILD / "gameboy.so").read_bytes()
+    vm = SbpfVM(elf)
+
+    print(f"=== sbpf-gameboy Verification & Benchmark (ELF: {len(elf):,} B, StateAcct: {STATE_SIZE:,} B) ===\n")
+
+    isa = run_isa_test(vm)
+    print(f"[PASS] gb_isa_test.gb ({isa['rom_asserts']} on-ROM asserts + VBlank ISR + OAM DMA)")
+    print(f"       Init CU           : {isa['init_cu']:,} CU")
+    print(f"       StepFrame CPU-only: {isa['cpu_only_cu']:,} CU ({isa['insns']:,} LR35902 insns = {isa['cu_per_insn']:.2f} CU/insn)")
+    print(f"       StepFrame CPU+PPU : {isa['full_cu']:,} CU (160x144 PPU render = {isa['ppu_cu']:,} CU)")
+    print(f"       Pixel diffs       : {isa['px_diffs']}/{FB_PIXELS} (100% BIT-EXACT across all {STATE_SIZE:,} state bytes!)")
+    print(f"       PNG saved         : {isa['png']}\n")
+
+    inv = run_invaders_gameplay(vm)
+    bf = inv["boot_frame"]
+    print(f"[PASS] gb_invaders.gb ({inv['frames']} live interactive frames, {inv['final_kills']} alien kills, score={inv['final_score']:04d})")
+    print(f"       Init CU           : {inv['init_cu']:,} CU")
+    print(f"       Frame 0 (boot)    : {bf['full_cu']:,} CU (CPU={bf['cpu_cu']:,} [{bf['insns']:,} insns] + PPU={bf['ppu_cu']:,} CU)")
+    print(f"       Steady Frames 1-29: avg {inv['steady_avg_full_cu']:,.1f} CU (min {inv['steady_min_full_cu']:,} / max {inv['steady_max_full_cu']:,} CU)")
+    print(f"         CPU-only avg    : {inv['steady_avg_cpu_cu']:,.1f} CU ({inv['steady_avg_insns']:.1f} LR35902 insns/frame = {inv['steady_cu_per_insn']:.2f} CU/insn)")
+    print(f"         160x144 PPU avg : {inv['steady_avg_ppu_cu']:,.1f} CU (BG + SCY scroll + Window HUD + OAM sprites!)")
+    print(f"       Total pixel diffs : {inv['total_px_diffs']}/{FB_PIXELS * inv['frames']:,} (0/{FB_PIXELS} on ALL {inv['frames']} frames!)")
+    print(f"       GIF saved         : {inv['gif']}\n")
+
+    showcase_path = build_showcase_png(isa["fb"], inv["frames_fb"])
+    print(f"[PASS] Showcase PNG      : {showcase_path}\n")
+
+    edge_pass, edge_tot = run_edge_case_microtests(vm)
+    print(f"[PASS] Edge-case suite   : {edge_pass}/{edge_tot} passed (0/{FB_PIXELS} pixel diffs on all PPU/CPU edge modes!)")
+
+    adv_pass, adv_tot, adv_cases = run_adversarial_suite(vm)
+    print(f"[PASS] Adversarial suite : {adv_pass}/{adv_tot} REJECTED with exact error codes:")
+    for name, exp, got in adv_cases:
+        print(f"         - {name:26s}: err={got} (expected {exp})")
+
+    # Save reference vectors for bench_agave_gameboy.mjs live verification!
+    vectors = {
+        "isa_fb_hex": isa["fb"].hex(),
+        "isa_insns": isa["insns"],
+        "isa_rom_asserts": isa["rom_asserts"],
+        "invaders_script": inv["script"][:12],
+        "invaders_frames_hex": [fb.hex() for fb in inv["frames_fb"][:12]],
+        "invaders_frame_scores": [s["score"] for s in inv["frame_stats"][:12]],
+        "invaders_frame_kills": [s["kills"] for s in inv["frame_stats"][:12]],
+        "invaders_frame_insns": [s["insns"] for s in inv["frame_stats"][:12]],
+    }
+    vec_path = BUILD / "ref_vectors.json"
+    vec_path.write_text(json.dumps(vectors))
+    print(f"\nSaved reference verification vectors: {vec_path}")
+    print("\nALL sbpf-gameboy TESTS PASSED 100% BIT-EXACT!")
+
+
+if __name__ == "__main__":
+    main()

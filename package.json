@@ -1,0 +1,10 @@
+{
+  "name": "lean-gb-signer",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Lean 4 formally verified Solana Legacy/V0/V1/V2-PQ clear-signer Game Boy ROM + 19.4 KB on-chain sBPFv3 Game Boy emulator",
+  "license": "Apache-2.0",
+  "dependencies": {
+    "@solana/kit": "^8.6.0"
+  }
+}
