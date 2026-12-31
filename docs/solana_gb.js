@@ -11,21 +11,19 @@ export const SYSTEM_PROGRAM_ID = '11111111111111111111111111111111';
 export const COMPUTE_BUDGET_ID = 'ComputeBudget111111111111111111111111111111';
 
 export const STATE_SIZE = 22560;
-export const ROM_SIZE = 32768;
 
-export const OFF_FRAME_COUNT = 48;
-export const OFF_TOTAL_INSNS = 56;
-export const OFF_LAST_INSNS = 72;
-export const OFF_INITIALIZED = 77;
-export const OFF_WRAM = 8320;
-export const OFF_SIG = OFF_WRAM + 0x100; // 0xC100..0xC13F (64 B Ed25519 signature)
-export const OFF_FB = 16800;
-export const FB_SIZE = 5760;
+const OFF_FRAME_COUNT = 48;
+const OFF_TOTAL_INSNS = 56;
+const OFF_LAST_INSNS = 72;
+const OFF_INITIALIZED = 77;
+const OFF_WRAM = 8320;
+const OFF_SIG = OFF_WRAM + 0x100;
+const OFF_FB = 16800;
+const FB_SIZE = 5760;
 
-export const IX_INIT = 0;
-export const IX_WRITE_ROM_CHUNK = 1;
-export const IX_STEP_FRAME = 2;
-export const IX_CLOSE_ACCT = 3;
+const IX_INIT = 0;
+const IX_STEP_FRAME = 2;
+const IX_CLOSE_ACCT = 3;
 
 export const BTN_RIGHT = 0x01;
 export const BTN_LEFT = 0x02;
@@ -72,7 +70,7 @@ const B58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz
 const B58_MAP = new Int16Array(128).fill(-1);
 for (let i = 0; i < B58_ALPHABET.length; i++) B58_MAP[B58_ALPHABET.charCodeAt(i)] = i;
 
-export function b58encode(bytes) {
+function b58encode(bytes) {
   if (!bytes.length) return '';
   const digits = [0];
   for (let i = 0; i < bytes.length; i++) {
@@ -93,7 +91,7 @@ export function b58encode(bytes) {
   return out;
 }
 
-export function b58decode(str) {
+function b58decode(str) {
   if (!str) return new Uint8Array(0);
   const bytes = [];
   for (let i = 0; i < str.length; i++) {
@@ -118,7 +116,7 @@ export function b58decode(str) {
   return out;
 }
 
-export function toBase64(bytes) {
+function toBase64(bytes) {
   let bin = '';
   const chunk = 0x8000;
   for (let i = 0; i < bytes.length; i += chunk) {
@@ -127,7 +125,7 @@ export function toBase64(bytes) {
   return btoa(bin);
 }
 
-export function fromBase64(b64) {
+function fromBase64(b64) {
   const bin = atob(b64);
   const out = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
@@ -227,36 +225,6 @@ export function renderFbToRgba(fb, rgbaOut, { theme = 'violet', scale = 3 } = {}
 }
 
 // ---------------------------------------------------------------------------
-// Cartridge ROM patcher (only writes tx/seed/pubkey + Nintendo header checksum)
-// ---------------------------------------------------------------------------
-export function patchSignerRom(templateRom, { txBytes, walletPubkey, walletSeed }) {
-  const rom = new Uint8Array(templateRom);
-  if (rom.length !== ROM_SIZE) throw new Error('Expected 32,768 B ROM');
-  if (txBytes.length === 0 || txBytes.length > 4096) throw new Error('Transaction must be 1..4096 bytes');
-  if (walletPubkey.length !== 32) throw new Error('Wallet pubkey must be 32 bytes');
-  if (walletSeed && walletSeed.length !== 32) throw new Error('Wallet seed must be 32 bytes');
-
-  if (walletSeed) rom.set(walletSeed, 0x3fbc);
-  rom.set(walletPubkey, 0x3fdc);
-  rom[0x3ffe] = txBytes.length & 0xff;
-  rom[0x3fff] = (txBytes.length >> 8) & 0xff;
-  rom.fill(0, 0x4000, 0x5000);
-  rom.set(txBytes, 0x4000);
-
-  let chk = 0;
-  for (let a = 0x0134; a < 0x014d; a++) chk = (chk - rom[a] - 1) & 0xff;
-  rom[0x014d] = chk;
-
-  let g = 0;
-  for (let i = 0; i < rom.length; i++) {
-    if (i !== 0x014e && i !== 0x014f) g = (g + rom[i]) & 0xffff;
-  }
-  rom[0x014e] = (g >> 8) & 0xff;
-  rom[0x014f] = g & 0xff;
-  return rom;
-}
-
-// ---------------------------------------------------------------------------
 // Solana Instruction Builders
 // ---------------------------------------------------------------------------
 export function setComputeUnitLimitIx(units) {
@@ -297,14 +265,6 @@ export function initIx(programId, romPubkey, statePubkey) {
       { pubkey: statePubkey, isSigner: false, isWritable: true },
     ],
     data: new Uint8Array([IX_INIT]),
-  };
-}
-
-export function writeRomChunkIx(programId, romPubkey, offset, chunkBytes) {
-  return {
-    programId,
-    keys: [{ pubkey: romPubkey, isSigner: true, isWritable: true }],
-    data: concat(new Uint8Array([IX_WRITE_ROM_CHUNK]), u32le(offset), chunkBytes),
   };
 }
 
@@ -451,7 +411,7 @@ export async function signLegacyTx(feePayerKp, extraSignerKps, recentBlockhashB5
   };
 }
 
-export function buildUnsignedSimTxB64(feePayerPubkey, instructions) {
+function buildUnsignedSimTxB64(feePayerPubkey, instructions) {
   const dummyBh = '11111111111111111111111111111111';
   const { messageBytes, signerPubkeys } = compileLegacyMessage(feePayerPubkey, dummyBh, instructions);
   const sigParts = [encodeShortVec(signerPubkeys.length)];
@@ -500,10 +460,6 @@ export class SolanaRpc {
     throw lastErr;
   }
 
-  async getSlot() {
-    return this.call('getSlot', [{ commitment: 'confirmed' }]);
-  }
-
   async getBalance(pubkey) {
     const r = await this.call('getBalance', [pubkey, { commitment: 'confirmed' }]);
     return r.value;
@@ -549,7 +505,6 @@ export class SolanaRpc {
     const acct = val.accounts && val.accounts[0];
     if (!acct || !acct.data) throw new Error('Solana RPC did not return post-simulation StateAcct');
     return {
-      slot: res.context?.slot ?? 0,
       unitsConsumed: Number(val.unitsConsumed || 0),
       logs: val.logs || [],
       state: parseStateAccount(fromBase64(acct.data[0])),

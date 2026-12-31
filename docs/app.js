@@ -2,8 +2,8 @@ import {
   SolanaRpc,
   STATE_SIZE,
   BTN_RIGHT, BTN_LEFT, BTN_UP, BTN_DOWN, BTN_A, BTN_B, BTN_SELECT, BTN_START,
-  initIx, stepFrameIx, createAccountIx, writeRomChunkIx, closeAcctIx, transferSolIx,
-  parseStateAccount, renderFbToRgba, patchSignerRom,
+  initIx, stepFrameIx, createAccountIx, closeAcctIx, transferSolIx,
+  parseStateAccount, renderFbToRgba,
   generateKeypair, importKeypairFromJwk, signLegacyTx, detectBrowserWallet,
   setComputeUnitLimitIx,
 } from './solana_gb.js';
@@ -13,15 +13,19 @@ const STORAGE_KP_KEY = 'leangb_solana_session_jwk_v1';
 const STORAGE_STATE_KEY = 'leangb_solana_state_jwk_v1';
 
 const CARTRIDGES = [
-  { id: 'v2_pq', title: 'V2 PQ (SIMD-0759)', desc: '1.5 SOL transfer · 1 page · ready to sign', tag: 'V2 PQ', tagCls: 'tag-ok', mode: 'signer' },
-  { id: 'legacy_multi_danger', title: 'Legacy 3-ix (!DANGER!)', desc: 'ComputeBudget + SPL Approve + Transfer', tag: 'DANGER', tagCls: 'tag-danger', mode: 'signer' },
-  { id: 'v0_alt', title: 'V0 + Lookup Table', desc: '2 instructions · unresolved ALT#04', tag: 'V0 ALT', tagCls: '', mode: 'signer' },
-  { id: 'v1', title: 'V1 (0x81) Transfer', desc: '0.25 SOL · test B reject or A sign', tag: 'V1', tagCls: '', mode: 'signer' },
-  { id: 'attack_notsigner', title: 'Attack: not a signer', desc: 'Wallet absent from signers · A locked', tag: 'DENY', tagCls: 'tag-danger', mode: 'signer' },
-  { id: 'attack_trailing', title: 'Attack: trailing byte', desc: '1 extra byte appended · rejected', tag: 'DENY', tagCls: 'tag-danger', mode: 'signer' },
-  { id: 'attack_badmask', title: 'Attack: illegal mask', desc: 'Invalid V2 configMask=0x01 · rejected', tag: 'DENY', tagCls: 'tag-danger', mode: 'signer' },
-  { id: 'invaders', title: 'Space Invaders', desc: 'Bonus 32 KB DMG game on the same CPU', tag: 'GAME', tagCls: 'tag-game', mode: 'game' },
+  { id: 'v2_pq', title: 'V2 PQ (SIMD-0759)', desc: '1.5 SOL transfer · 1 page · ready to sign', tag: null, tagCls: '', mode: 'signer' },
+  { id: 'legacy_multi_danger', title: 'Legacy, 3 instructions', desc: 'ComputeBudget + SPL Approve + Transfer', tag: 'DANGER', tagCls: 'tag-danger', mode: 'signer' },
+  { id: 'v0_alt', title: 'V0 + Lookup Table', desc: '2 instructions · unresolved ALT#04', tag: null, tagCls: '', mode: 'signer' },
+  { id: 'v1', title: 'V1 (0x81) Transfer', desc: '0.25 SOL · test B reject or A sign', tag: null, tagCls: '', mode: 'signer' },
+  { id: 'invaders', title: 'Space Invaders', desc: 'Bonus game on the same on-chain emulator', tag: 'GAME', tagCls: 'tag-game', mode: 'game' },
 ];
+
+const ATTACKS = [
+  { id: 'attack_notsigner', label: 'Not a signer', desc: 'Wallet absent from signers · A locked', tag: 'DENY' },
+  { id: 'attack_trailing', label: 'Trailing byte', desc: '1 extra byte appended · rejected', tag: 'DENY' },
+  { id: 'attack_badmask', label: 'Illegal mask', desc: 'Invalid V2 configMask=0x01 · rejected', tag: 'DENY' },
+];
+const ATTACK_IDS = new Set(ATTACKS.map((a) => a.id));
 
 const PROOFS = [
   ['rom_size_32768', 'Emitted cartridge from buildSignerRomWithSeed is always 32,768 bytes', 'LeanGB/Proofs.lean'],
@@ -55,47 +59,41 @@ const canvas = document.getElementById('lcd');
 const ctx = canvas.getContext('2d');
 const imgData = ctx.createImageData(480, 432);
 const mStatus = document.getElementById('mStatus');
+const mPageLabel = document.getElementById('mPageLabel');
 const mPage = document.getElementById('mPage');
 const mCu = document.getElementById('mCu');
-const mSlot = document.getElementById('mSlot');
 const receiptText = document.getElementById('receiptText');
 const receiptLink = document.getElementById('receiptLink');
 const sigBlock = document.getElementById('sigBlock');
 const sigHexEl = document.getElementById('sigHex');
+const sigHeadLabel = document.getElementById('sigHeadLabel');
 const verifyBadge = document.getElementById('verifyBadge');
 const signProgress = document.getElementById('signProgress');
 const signProgressFill = document.getElementById('signProgressFill');
 const handheldCol = document.getElementById('handheldCol');
 const stage3d = document.getElementById('stage3d');
+const lcdFallback = document.getElementById('lcdFallback');
 const viewer3dMount = document.getElementById('viewer3dMount');
-const dmgShell = document.getElementById('dmgShell');
 const resetViewBtn = document.getElementById('resetViewBtn');
-const mode2dBtn = document.getElementById('mode2dBtn');
-const mode3dBtn = document.getElementById('mode3dBtn');
+const buttonBar = document.getElementById('buttonBar');
+const barABtn = document.getElementById('barABtn');
+const barBBtn = document.getElementById('barBBtn');
+const barALabel = document.getElementById('barALabel');
+const barBLabel = document.getElementById('barBLabel');
 
 const chainDot = document.getElementById('chainDot');
 const chainLabel = document.getElementById('chainLabel');
 const execModePill = document.getElementById('execModePill');
 const startSessionBtn = document.getElementById('startSessionBtn');
 const closeSessionBtn = document.getElementById('closeSessionBtn');
-const rpcSettingsToggle = document.getElementById('rpcSettingsToggle');
 const sessionDrawer = document.getElementById('sessionDrawer');
-const rpcDrawer = document.getElementById('rpcDrawer');
-const rpcUrlInput = document.getElementById('rpcUrlInput');
-const applyRpcBtn = document.getElementById('applyRpcBtn');
+const sessionCluster = document.getElementById('sessionCluster');
 const explorerProgramLink = document.getElementById('explorerProgramLink');
-const metaProgram = document.getElementById('metaProgram');
-const metaProgramLink = document.getElementById('metaProgramLink');
-const metaRom = document.getElementById('metaRom');
-const metaRomLink = document.getElementById('metaRomLink');
-const metaStateWrap = document.getElementById('metaStateWrap');
-const metaState = document.getElementById('metaState');
-const metaStateLink = document.getElementById('metaStateLink');
 const sessionPubkeyEl = document.getElementById('sessionPubkey');
 const sessionBalanceEl = document.getElementById('sessionBalance');
 const fundWalletBtn = document.getElementById('fundWalletBtn');
-const airdropBtn = document.getElementById('airdropBtn');
-const faucetLink = document.getElementById('faucetLink');
+let airdropBtn = document.getElementById('airdropBtn');
+let faucetLink = document.getElementById('faucetLink');
 const refreshBalBtn = document.getElementById('refreshBalBtn');
 const sessionMsg = document.getElementById('sessionMsg');
 
@@ -104,7 +102,7 @@ let deployment = null;
 let rpc = null;
 let activeCart = CARTRIDGES[0];
 let activeRomPubkey = null;
-let customRomCache = new Map(); // pubkey -> Uint8Array
+let romCache = new Map(); // pubkey -> Uint8Array
 let simInputHistory = []; // button press history for stateless simulateTransaction
 let lastState = null;
 let busy = false;
@@ -119,11 +117,10 @@ let connectedWalletPubkey = null;
 // 3D Viewer state
 let viewer = null;
 let viewerLoading = false;
-let viewerMode = '3d';
 let signingActive = false;
 
 function shortPk(pk) {
-  if (!pk || pk.length < 12) return pk || '—';
+  if (!pk || pk.length < 12) return pk || '-';
   return `${pk.slice(0, 6)}…${pk.slice(-4)}`;
 }
 
@@ -139,14 +136,6 @@ function toHex(bytes) {
   let s = '';
   for (let i = 0; i < bytes.length; i++) s += bytes[i].toString(16).padStart(2, '0');
   return s;
-}
-
-function fromHex(str) {
-  const clean = str.replace(/[^0-9a-fA-F]/g, '');
-  if (clean.length % 2 !== 0) throw new Error('Hex length must be even');
-  const out = new Uint8Array(clean.length / 2);
-  for (let i = 0; i < out.length; i++) out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
-  return out;
 }
 
 function setChainDot(state) {
@@ -187,34 +176,36 @@ async function verifyEd25519WebCrypto(pubBytes, msgBytes, sigBytes) {
   }
 }
 
-async function derivePubkeyWebCrypto(seedBytes) {
-  const pkcs8Prefix = new Uint8Array([
-    0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06,
-    0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
-  ]);
-  const pkcs8 = new Uint8Array(pkcs8Prefix.length + 32);
-  pkcs8.set(pkcs8Prefix, 0);
-  pkcs8.set(seedBytes, pkcs8Prefix.length);
-  const priv = await crypto.subtle.importKey('pkcs8', pkcs8, { name: 'Ed25519' }, true, ['sign']);
-  const jwk = await crypto.subtle.exportKey('jwk', priv);
-  let b64 = jwk.x.replace(/-/g, '+').replace(/_/g, '/');
-  while (b64.length % 4 !== 0) b64 += '=';
-  const bin = atob(b64);
-  const pub = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) pub[i] = bin.charCodeAt(i);
-  if (pub.length !== 32) throw new Error('Could not derive 32-byte pubkey');
-  return pub;
-}
-
 async function fetchOnChainRom(romPubkey) {
-  if (customRomCache.has(romPubkey)) return customRomCache.get(romPubkey);
+  if (romCache.has(romPubkey)) return romCache.get(romPubkey);
   const bytes = await rpc.getAccountBytes(romPubkey);
   if (!bytes || bytes.length < 32768) throw new Error(`On-chain RomAcct ${romPubkey} not found`);
-  customRomCache.set(romPubkey, bytes);
+  romCache.set(romPubkey, bytes);
   return bytes;
 }
 
-function renderSolanaState(state, { cu = null, slot = null } = {}) {
+function applyCartridgeModeUI(cart) {
+  const isGame = cart.mode === 'game';
+  buttonBar.classList.toggle('game-mode', isGame);
+  barALabel.textContent = isGame ? 'A' : 'Sign';
+  barBLabel.textContent = isGame ? 'B' : 'Reject';
+  barABtn.setAttribute('aria-label', isGame ? 'A' : 'A, sign');
+  barBBtn.setAttribute('aria-label', isGame ? 'B' : 'B, reject');
+  mPageLabel.textContent = isGame ? 'Frame' : 'Page';
+}
+
+function syncCartSelection() {
+  document.querySelectorAll('.cart-btn[data-id]').forEach((el) => {
+    el.classList.toggle('active', el.dataset.id === activeCart.id);
+  });
+  const attackTile = document.querySelector('.cart-attacks');
+  if (attackTile) attackTile.classList.toggle('active', ATTACK_IDS.has(activeCart.id));
+  document.querySelectorAll('.cart-chip').forEach((el) => {
+    el.classList.toggle('active', el.dataset.id === activeCart.id);
+  });
+}
+
+function renderSolanaState(state, { cu = null } = {}) {
   lastState = state;
   const w = state.wram;
   const st = w[0];
@@ -228,54 +219,58 @@ function renderSolanaState(state, { cu = null, slot = null } = {}) {
   ctx.putImageData(imgData, 0, 0);
   if (viewer) viewer.updateScreen();
 
-  if (cu !== null) mCu.textContent = `${cu.toLocaleString()} CU`;
-  if (slot !== null && slot > 0) mSlot.textContent = slot.toLocaleString();
+  if (cu !== null) mCu.textContent = cu.toLocaleString();
 
   if (activeCart.mode === 'game') {
-    mStatus.textContent = liveSessionActive ? 'LIVE ON-CHAIN' : 'RPC SIM';
+    mStatus.textContent = liveSessionActive ? 'LIVE' : 'SIMULATED';
     mStatus.className = 'metric-v ok';
-    mPage.textContent = `Frame ${state.frameCount}`;
-    sigBlock.style.display = 'none';
+    mPage.textContent = String(state.frameCount);
+    sigBlock.hidden = true;
     return;
   }
 
-  sigBlock.style.display = 'flex';
   const numIx = w[4];
   const curPage = w[0x49];
 
-  mPage.textContent = numIx > 0 ? `${curPage + 1} / ${numIx}` : '—';
+  mPage.textContent = numIx > 0 ? `${curPage + 1} / ${numIx}` : '-';
 
   if (st === 0x01) {
     mStatus.textContent = hasDanger ? 'READY (!DANGER!)' : 'READY';
     mStatus.className = hasDanger ? 'metric-v danger' : 'metric-v';
-    sigHexEl.textContent = 'Waiting for approval…';
-    verifyBadge.textContent = 'Press A on final page to sign';
-    verifyBadge.className = 'verify-badge';
+    sigBlock.hidden = true;
   } else if (st === 0x51) {
-    mStatus.textContent = 'SIGNING (0x51)';
+    mStatus.textContent = 'SIGNING';
     mStatus.className = 'metric-v warn';
+    sigBlock.hidden = false;
+    sigHeadLabel.textContent = 'Ed25519 signature';
     if (!liveSessionActive) {
       sigHexEl.textContent =
-        '8-bit Ed25519 signing started inside Solana VM (status 0x51).\n' +
-        'Full RFC 8032 signing runs ~40M LR35902 insns (~1,120 chained Solana txs).\n' +
-        'Click "Start On-Chain Session" above to execute all ~1,120 live txs on Solana Devnet.';
+        '8-bit Ed25519 signing started inside the Solana VM.\n' +
+        'Full RFC 8032 signing runs ~40M Game Boy instructions (~1,120 chained Solana txs).\n' +
+        'Click "Start On-Chain Session" above to execute all ~1,120 live txs.';
       verifyBadge.textContent = 'Needs On-Chain Session for 1,120 txs';
       verifyBadge.className = 'verify-badge';
     }
   } else if (st === 0xa1) {
-    mStatus.textContent = 'SIGNED (0xA1)';
+    mStatus.textContent = 'SIGNED';
     mStatus.className = 'metric-v ok';
+    sigBlock.hidden = false;
+    sigHeadLabel.textContent = 'Ed25519 signature';
     verifyAndShowSignature(state.sig);
   } else if (st === 0xb0) {
-    mStatus.textContent = 'REJECTED (0xB0)';
+    mStatus.textContent = 'REJECTED';
     mStatus.className = 'metric-v warn';
-    sigHexEl.textContent = 'Transaction rejected by user on Solana (status 0xB0).';
+    sigBlock.hidden = false;
+    sigHeadLabel.textContent = 'Result';
+    sigHexEl.textContent = 'You rejected this transaction.';
     verifyBadge.textContent = 'Rejected';
     verifyBadge.className = 'verify-badge';
   } else {
-    mStatus.textContent = 'BLOCKED (0xEE)';
+    mStatus.textContent = 'BLOCKED';
     mStatus.className = 'metric-v danger';
-    sigHexEl.textContent = 'Invalid or unauthorized transaction rejected by Lean-verified parser (status 0xEE).';
+    sigBlock.hidden = false;
+    sigHeadLabel.textContent = 'Result';
+    sigHexEl.textContent = 'The cartridge refused this transaction. Signing stays locked.';
     verifyBadge.textContent = 'Blocked on-chain';
     verifyBadge.className = 'verify-badge invalid';
   }
@@ -297,11 +292,11 @@ async function verifyAndShowSignature(sigBytes) {
       verifyBadge.textContent = 'WebCrypto Ed25519: INVALID';
       verifyBadge.className = 'verify-badge invalid';
     } else {
-      verifyBadge.textContent = 'Signed on-chain (WRAM 0xC100..0xC13F)';
+      verifyBadge.textContent = 'Signed on-chain';
       verifyBadge.className = 'verify-badge valid';
     }
   } catch {
-    verifyBadge.textContent = 'Signed on-chain (WRAM 0xC100..0xC13F)';
+    verifyBadge.textContent = 'Signed on-chain';
     verifyBadge.className = 'verify-badge valid';
   }
 }
@@ -343,9 +338,9 @@ async function runSolanaSimulation(history) {
   setReceipt(`Executing ${ixs.length} ix on Solana ${deployment.cluster}…`);
   const res = await rpc.simulateState(SIM_FEE_PAYER, stateAcct, ixs, 1_400_000);
   setChainDot('live');
-  renderSolanaState(res.state, { cu: res.unitsConsumed, slot: res.slot });
+  renderSolanaState(res.state, { cu: res.unitsConsumed });
   setReceipt(
-    `Solana simulateTransaction · ${res.state.totalInsns.toLocaleString()} LR35902 insns`,
+    `Simulated on Solana · ${res.state.totalInsns.toLocaleString()} Game Boy instructions`,
     null,
     rom,
   );
@@ -377,7 +372,9 @@ async function ensureSessionKeypairs() {
     }
   }
   sessionPubkeyEl.textContent = sessionKp.pubkey;
-  faucetLink.href = `https://faucet.solana.com/?walletAddress=${sessionKp.pubkey}&cluster=devnet`;
+  if (faucetLink) {
+    faucetLink.href = `https://faucet.solana.com/?walletAddress=${sessionKp.pubkey}&cluster=${deployment.cluster}`;
+  }
 }
 
 async function refreshSessionBalance() {
@@ -416,20 +413,17 @@ async function activateLiveSession() {
     const rent = await rpc.getMinimumBalanceForRentExemption(STATE_SIZE);
     const existing = await rpc.getAccountBytes(stateKp.pubkey);
     if (!existing && bal < rent + 500_000) {
-      sessionMsg.textContent = `Fund ${shortPk(sessionKp.pubkey)} with ≥0.08 Devnet SOL (via Wallet or Faucet), then click "Refresh & Boot On-Chain".`;
+      sessionMsg.textContent = `Fund ${shortPk(sessionKp.pubkey)} with ≥0.08 ${deployment.cluster} SOL, then click "Refresh & Boot On-Chain".`;
       setChainDot('live');
       return;
     }
 
     await ensureOnChainStateAccount();
     liveSessionActive = true;
-    execModePill.textContent = 'LIVE ON-CHAIN TXS';
+    execModePill.textContent = 'LIVE TRANSACTIONS';
     execModePill.className = 'tag tag-game';
     startSessionBtn.hidden = true;
     closeSessionBtn.hidden = false;
-    metaStateWrap.hidden = false;
-    metaState.textContent = shortPk(stateKp.pubkey);
-    metaStateLink.href = explorerAddress(stateKp.pubkey);
     sessionDrawer.hidden = true;
     sessionMsg.textContent = '';
 
@@ -457,11 +451,10 @@ async function bootCurrentCartridgeOnChain() {
     { cuLimit: 1_200_000 },
   );
   const raw = await rpc.getAccountBytes(stateKp.pubkey);
-  const slot = await rpc.getSlot();
   const st = parseStateAccount(raw);
   setChainDot('live');
-  renderSolanaState(st, { cu: deployment.roms[activeCart.id]?.bootCu ?? null, slot });
-  setReceipt(`Confirmed on-chain boot · ${st.totalInsns.toLocaleString()} LR35902 insns`, sig);
+  renderSolanaState(st, { cu: deployment.roms[activeCart.id]?.bootCu ?? null });
+  setReceipt(`Confirmed on-chain boot · ${st.totalInsns.toLocaleString()} Game Boy instructions`, sig);
   await refreshSessionBalance();
 }
 
@@ -479,9 +472,8 @@ async function sendOnChainButton(bit) {
       { cuLimit: 400_000 },
     );
     const st = parseStateAccount(await rpc.getAccountBytes(stateKp.pubkey));
-    const slot = await rpc.getSlot();
     setChainDot('live');
-    renderSolanaState(st, { slot });
+    renderSolanaState(st);
     setReceipt(`On-chain frame #${st.frameCount} confirmed`, sig);
     return;
   }
@@ -494,8 +486,7 @@ async function sendOnChainButton(bit) {
     { cuLimit: 1_400_000 },
   );
   let st = parseStateAccount(await rpc.getAccountBytes(stateKp.pubkey));
-  let slot = await rpc.getSlot();
-  renderSolanaState(st, { slot });
+  renderSolanaState(st);
   setReceipt(`Confirmed StepFrame on Solana`, sig);
 
   if (st.wram[0] === 0x51) {
@@ -511,10 +502,9 @@ async function sendOnChainButton(bit) {
     { cuLimit: 400_000 },
   );
   st = parseStateAccount(await rpc.getAccountBytes(stateKp.pubkey));
-  slot = await rpc.getSlot();
   setChainDot('live');
-  renderSolanaState(st, { slot });
-  setReceipt(`Confirmed on-chain · ${st.totalInsns.toLocaleString()} insns`, relSig);
+  renderSolanaState(st);
+  setReceipt(`Confirmed on-chain · ${st.totalInsns.toLocaleString()} Game Boy instructions`, relSig);
 }
 
 async function runOnChainEd25519Signing(insnsStart) {
@@ -577,10 +567,9 @@ async function runOnChainEd25519Signing(insnsStart) {
         { cuLimit: 400_000 },
       );
       const finalState = parseStateAccount(await rpc.getAccountBytes(stateKp.pubkey));
-      const slot = await rpc.getSlot();
       signProgressFill.style.width = '100%';
       setChainDot('live');
-      renderSolanaState(finalState, { slot });
+      renderSolanaState(finalState);
       setReceipt(`SIGNED ON SOLANA (${sentTxs + 1} txs total)`, finalSig);
     }
   } finally {
@@ -593,18 +582,14 @@ async function runOnChainEd25519Signing(insnsStart) {
 // ---------------------------------------------------------------------------
 // Cartridge Selection & Unified Button Handling (100% Solana)
 // ---------------------------------------------------------------------------
-async function selectCartridge(cart, overrideRomPubkey = null) {
+async function selectCartridge(cart) {
   if (busy) return;
   signingAbort = true;
   activeCart = cart;
-  activeRomPubkey = overrideRomPubkey || deployment.roms[cart.id]?.pubkey;
+  activeRomPubkey = deployment.roms[cart.id]?.pubkey;
   simInputHistory = [];
-
-  document.querySelectorAll('.cart-btn').forEach((el) => {
-    el.classList.toggle('active', el.dataset.id === cart.id);
-  });
-  metaRom.textContent = shortPk(activeRomPubkey);
-  metaRomLink.href = explorerAddress(activeRomPubkey);
+  applyCartridgeModeUI(cart);
+  syncCartSelection();
 
   busy = true;
   try {
@@ -634,7 +619,7 @@ async function handleButtonPress(name) {
       const limit = activeCart.mode === 'game' ? 6 : 7;
       if (simInputHistory.length >= limit) {
         if (activeCart.mode === 'game') {
-          setReceipt('Single-tx 1.4M CU simulate cap reached — click "Start On-Chain Session" for continuous play!', null, activeRomPubkey);
+          setReceipt('Single-tx simulation limit reached. Click "Start On-Chain Session" for continuous play.', null, activeRomPubkey);
           return;
         }
         simInputHistory = [];
@@ -651,18 +636,46 @@ async function handleButtonPress(name) {
 }
 
 // ---------------------------------------------------------------------------
-// UI Wiring: Cartridges, Proofs, Tabs, Session Drawer, RPC Settings, Patcher
+// UI Wiring: Cartridges, Proofs, Session Drawer
 // ---------------------------------------------------------------------------
 const cartGrid = document.getElementById('cartGrid');
-for (const c of CARTRIDGES) {
+
+function makeCartButton(cart) {
   const btn = document.createElement('button');
   btn.type = 'button';
   btn.className = 'cart-btn';
-  btn.dataset.id = c.id;
-  btn.innerHTML = `<span class="cart-title">${c.title}<span class="tag ${c.tagCls}">${c.tag}</span></span><span class="cart-desc">${c.desc}</span>`;
-  btn.addEventListener('click', () => selectCartridge(c));
-  cartGrid.appendChild(btn);
+  btn.dataset.id = cart.id;
+  const tagHtml = cart.tag ? `<span class="tag ${cart.tagCls}">${cart.tag}</span>` : '';
+  btn.innerHTML = `<span class="cart-title">${cart.title}${tagHtml}</span><span class="cart-desc">${cart.desc}</span>`;
+  btn.addEventListener('click', () => selectCartridge(cart));
+  return btn;
 }
+
+for (const c of CARTRIDGES.slice(0, 4)) {
+  cartGrid.appendChild(makeCartButton(c));
+}
+
+const attackTile = document.createElement('div');
+attackTile.className = 'cart-btn cart-attacks';
+attackTile.innerHTML = `<span class="cart-title">Attack cartridges<span class="tag tag-danger">DENY</span></span><span class="cart-desc">Each one should be refused</span>`;
+const chipRow = document.createElement('div');
+chipRow.className = 'cart-chips';
+for (const a of ATTACKS) {
+  const chip = document.createElement('button');
+  chip.type = 'button';
+  chip.className = 'cart-chip';
+  chip.dataset.id = a.id;
+  chip.textContent = a.label;
+  chip.addEventListener('click', (e) => {
+    e.stopPropagation();
+    selectCartridge({ id: a.id, title: a.label, desc: a.desc, tag: a.tag, tagCls: 'tag-danger', mode: 'signer' });
+  });
+  chipRow.appendChild(chip);
+}
+attackTile.appendChild(chipRow);
+cartGrid.appendChild(attackTile);
+
+cartGrid.appendChild(makeCartButton(CARTRIDGES[4]));
 
 const proofsBody = document.getElementById('proofsBody');
 for (const [name, desc, file] of PROOFS) {
@@ -670,20 +683,6 @@ for (const [name, desc, file] of PROOFS) {
   tr.innerHTML = `<td><code>${name}</code></td><td>${desc}</td><td><a href="${REPO}${file}" target="_blank" rel="noopener"><code>${file.replace('LeanGB/', '')}</code></a></td>`;
   proofsBody.appendChild(tr);
 }
-
-document.querySelectorAll('.tab-btn').forEach((btn) => {
-  btn.addEventListener('click', () => {
-    const id = btn.dataset.tab;
-    document.querySelectorAll('.tab-btn').forEach((b) => {
-      const on = b.dataset.tab === id;
-      b.classList.toggle('active', on);
-      b.setAttribute('aria-selected', String(on));
-    });
-    document.querySelectorAll('.tab-pane').forEach((p) => {
-      p.classList.toggle('active', p.id === `tab-${id}`);
-    });
-  });
-});
 
 document.querySelectorAll('[data-btn]').forEach((btn) => {
   const name = btn.dataset.btn;
@@ -712,7 +711,6 @@ const KEY_MAP = {
 };
 
 window.addEventListener('keydown', (e) => {
-  if (e.target.matches('input, textarea')) return;
   const name = KEY_MAP[e.code];
   if (!name || e.repeat) return;
   e.preventDefault();
@@ -726,9 +724,7 @@ window.addEventListener('keyup', (e) => {
   if (viewer) viewer.pressVisual(name, false);
 });
 
-// Session & RPC drawers
 startSessionBtn.addEventListener('click', async () => {
-  rpcDrawer.hidden = true;
   sessionDrawer.hidden = !sessionDrawer.hidden;
   if (!sessionDrawer.hidden) {
     await ensureSessionKeypairs();
@@ -738,25 +734,12 @@ startSessionBtn.addEventListener('click', async () => {
   }
 });
 
-rpcSettingsToggle.addEventListener('click', () => {
-  sessionDrawer.hidden = true;
-  rpcDrawer.hidden = !rpcDrawer.hidden;
-});
-
-applyRpcBtn.addEventListener('click', async () => {
-  const nextUrl = rpcUrlInput.value.trim();
-  if (!nextUrl) return;
-  rpc = new SolanaRpc(nextUrl);
-  rpcDrawer.hidden = true;
-  await selectCartridge(activeCart, activeRomPubkey);
-});
-
 fundWalletBtn.addEventListener('click', async () => {
   try {
     await ensureSessionKeypairs();
     const detected = detectBrowserWallet();
     if (!detected) {
-      sessionMsg.textContent = 'No Solana wallet extension found. Use the Devnet Faucet button to fund the session address above.';
+      sessionMsg.textContent = 'No Solana wallet extension found. Fund the session address above from another wallet.';
       return;
     }
     sessionMsg.textContent = `Connecting to ${detected.name}…`;
@@ -778,7 +761,7 @@ fundWalletBtn.addEventListener('click', async () => {
       const sent = await detected.provider.signAndSendTransaction(txObj);
       sig = sent.signature || sent;
     } else {
-      throw new Error(`${detected.name} does not support raw signAndSendTransaction — copy session address and fund via faucet.`);
+      throw new Error(`${detected.name} does not support raw signAndSendTransaction. Fund the session address from another wallet.`);
     }
     sessionMsg.textContent = `Confirming funding tx ${shortPk(sig)}…`;
     await rpc.confirmSignatures([sig]);
@@ -788,18 +771,20 @@ fundWalletBtn.addEventListener('click', async () => {
   }
 });
 
-airdropBtn.addEventListener('click', async () => {
-  try {
-    await ensureSessionKeypairs();
-    sessionMsg.textContent = 'Requesting 1 SOL Devnet airdrop…';
-    const sig = await rpc.requestAirdrop(sessionKp.pubkey, 1_000_000_000);
-    await rpc.confirmSignatures([sig]);
-    sessionMsg.textContent = 'Airdrop confirmed! Booting on-chain…';
-    await activateLiveSession();
-  } catch (err) {
-    sessionMsg.textContent = `RPC airdrop rate-limited — click "Open Devnet Faucet ↗" for ${shortPk(sessionKp.pubkey)}, then click Refresh.`;
-  }
-});
+if (airdropBtn) {
+  airdropBtn.addEventListener('click', async () => {
+    try {
+      await ensureSessionKeypairs();
+      sessionMsg.textContent = 'Requesting 1 SOL Devnet airdrop…';
+      const sig = await rpc.requestAirdrop(sessionKp.pubkey, 1_000_000_000);
+      await rpc.confirmSignatures([sig]);
+      sessionMsg.textContent = 'Airdrop confirmed! Booting on-chain…';
+      await activateLiveSession();
+    } catch (err) {
+      sessionMsg.textContent = `RPC airdrop rate-limited. Fund ${shortPk(sessionKp.pubkey)} from another wallet, then click Refresh.`;
+    }
+  });
+}
 
 refreshBalBtn.addEventListener('click', () => activateLiveSession());
 
@@ -821,11 +806,10 @@ closeSessionBtn.addEventListener('click', async () => {
     stateKp = await generateKeypair();
     localStorage.setItem(STORAGE_STATE_KEY, JSON.stringify(stateKp.jwk));
 
-    execModePill.textContent = 'RPC SIMULATE (0 SOL)';
+    execModePill.textContent = 'FREE SIMULATION';
     execModePill.className = 'tag tag-ok';
     startSessionBtn.hidden = false;
     closeSessionBtn.hidden = true;
-    metaStateWrap.hidden = true;
     setChainDot('live');
     setReceipt(`Closed StateAcct & reclaimed rent`, sig);
     await refreshSessionBalance();
@@ -837,7 +821,7 @@ closeSessionBtn.addEventListener('click', async () => {
   }
 });
 
-// Download active 32 KB .gb straight from Solana on-chain RomAcct!
+// Download active 32 KB .gb straight from Solana on-chain RomAcct
 document.getElementById('downloadRomBtn').addEventListener('click', async () => {
   if (!activeRomPubkey) return;
   try {
@@ -846,7 +830,7 @@ document.getElementById('downloadRomBtn').addEventListener('click', async () => 
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = deployment.roms[activeCart.id]?.file || 'lean_gb_custom.gb';
+    a.download = deployment.roms[activeCart.id]?.file || 'lean_gb.gb';
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   } catch (err) {
@@ -854,146 +838,9 @@ document.getElementById('downloadRomBtn').addEventListener('click', async () => 
   }
 });
 
-document.getElementById('resetBtn').addEventListener('click', () => {
-  if (activeCart) selectCartridge(activeCart, activeRomPubkey);
-});
-
-// Custom Cartridge Patcher (reads base ROM from Solana, downloads or uploads to Solana)
-const inSeed = document.getElementById('inSeed');
-const inPub = document.getElementById('inPub');
-const inTx = document.getElementById('inTx');
-const patchMsg = document.getElementById('patchMsg');
-
-async function buildPatchedRomFromForm() {
-  const seedBytes = fromHex(inSeed.value.trim());
-  if (seedBytes.length !== 32) throw new Error('Seed must be 32 bytes (64 hex chars)');
-  let pubBytes;
-  if (inPub.value.trim()) {
-    pubBytes = fromHex(inPub.value.trim());
-    if (pubBytes.length !== 32) throw new Error('Pubkey must be 32 bytes (64 hex chars)');
-  } else {
-    pubBytes = await derivePubkeyWebCrypto(seedBytes);
-    inPub.value = toHex(pubBytes);
-  }
-  const txBytes = fromHex(inTx.value.trim());
-  if (txBytes.length < 4 || txBytes.length > 4096) throw new Error('Transaction must be 4..4,096 bytes');
-  const template = await fetchOnChainRom(deployment.roms.v2_pq.pubkey);
-  return patchSignerRom(template, { txBytes, walletPubkey: pubBytes, walletSeed: seedBytes });
-}
-
-document.getElementById('fillCurrentBtn').addEventListener('click', async () => {
-  if (!activeRomPubkey || activeCart.mode !== 'signer') {
-    patchMsg.textContent = 'Select a signer cartridge first.';
-    return;
-  }
-  try {
-    patchMsg.textContent = 'Fetching ROM from Solana…';
-    const bytes = await fetchOnChainRom(activeRomPubkey);
-    const len = bytes[0x3ffe] | (bytes[0x3fff] << 8);
-    inSeed.value = toHex(bytes.subarray(0x3fbc, 0x3fdc));
-    inPub.value = toHex(bytes.subarray(0x3fdc, 0x3ffc));
-    inTx.value = toHex(bytes.subarray(0x4000, 0x4000 + len));
-    patchMsg.textContent = `Loaded ${len} B tx from on-chain RomAcct ${shortPk(activeRomPubkey)}.`;
-  } catch (err) {
-    patchMsg.textContent = err.message || String(err);
-  }
-});
-
-document.getElementById('downloadCustomBtn').addEventListener('click', async () => {
-  try {
-    patchMsg.textContent = 'Patching 32 KB ROM…';
-    const patched = await buildPatchedRomFromForm();
-    const blob = new Blob([patched], { type: 'application/octet-stream' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'lean_gb_custom.gb';
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-    patchMsg.textContent = 'Downloaded patched 32 KB .gb (valid Nintendo checksum).';
-  } catch (err) {
-    patchMsg.textContent = err.message || String(err);
-  }
-});
-
-document.getElementById('uploadCustomBtn').addEventListener('click', async () => {
-  if (!liveSessionActive) {
-    sessionDrawer.hidden = false;
-    patchMsg.textContent = 'Start a funded On-Chain Session above first to upload a custom RomAcct to Solana.';
-    return;
-  }
-  if (busy) return;
-  busy = true;
-  try {
-    patchMsg.textContent = 'Patching 32 KB ROM…';
-    const patched = await buildPatchedRomFromForm();
-    const romKp = await generateKeypair();
-    const rent = await rpc.getMinimumBalanceForRentExemption(patched.length);
-    patchMsg.textContent = `Creating RomAcct ${shortPk(romKp.pubkey)} (${(rent / 1e9).toFixed(4)} SOL)…`;
-    await rpc.sendAndConfirm(
-      sessionKp,
-      [romKp],
-      [createAccountIx(sessionKp.pubkey, romKp.pubkey, rent, patched.length, deployment.programId)],
-      { cuLimit: 100_000 },
-    );
-
-    const chunkSize = 860;
-    const chunks = [];
-    for (let off = 0; off < patched.length; off += chunkSize) {
-      const slice = patched.subarray(off, Math.min(patched.length, off + chunkSize));
-      if (slice.some((b) => b !== 0)) chunks.push([off, slice]);
-    }
-    const paceMs = rpc.url.includes('api.devnet.solana.com') ? 560 : 40;
-    for (let i = 0; i < chunks.length; i += 5) {
-      const batch = chunks.slice(i, i + 5);
-      const bh = await rpc.getLatestBlockhash();
-      const sigs = [];
-      for (const [off, bytes] of batch) {
-        const ixs = [
-          setComputeUnitLimitIx(50_000),
-          writeRomChunkIx(deployment.programId, romKp.pubkey, off, bytes),
-        ];
-        const { b64 } = await signLegacyTx(sessionKp, [romKp], bh, ixs);
-        sigs.push(await rpc.call('sendTransaction', [b64, { encoding: 'base64', skipPreflight: true }]));
-        if (paceMs > 0) await new Promise((r) => setTimeout(r, paceMs));
-      }
-      await rpc.confirmSignatures(sigs);
-      patchMsg.textContent = `Uploading custom ROM to Solana (${Math.min(i + batch.length, chunks.length)}/${chunks.length} chunks)…`;
-    }
-
-    customRomCache.set(romKp.pubkey, patched);
-    patchMsg.textContent = `Uploaded immutable RomAcct ${shortPk(romKp.pubkey)}! Booting on Solana…`;
-    busy = false;
-    await selectCartridge({ id: 'custom', title: 'Custom on-chain ROM', mode: 'signer' }, romKp.pubkey);
-  } catch (err) {
-    patchMsg.textContent = err.message || String(err);
-    busy = false;
-  }
-});
-
 // ---------------------------------------------------------------------------
 // 3D ModRetro Chromatic Viewer (Cloud White + Violet)
 // ---------------------------------------------------------------------------
-function applyViewerMode(mode) {
-  viewerMode = mode;
-  const is3d = mode === '3d';
-  handheldCol.classList.toggle('mode-3d', is3d);
-  handheldCol.classList.toggle('mode-2d', !is3d);
-  stage3d.hidden = !is3d;
-  dmgShell.hidden = is3d;
-  mode2dBtn.classList.toggle('active', !is3d);
-  mode3dBtn.classList.toggle('active', is3d);
-  mode2dBtn.setAttribute('aria-pressed', String(!is3d));
-  mode3dBtn.setAttribute('aria-pressed', String(is3d));
-  if (viewer) viewer.updateScreen();
-}
-
-function setViewerMode(mode) {
-  if (mode === viewerMode) return;
-  if (mode === '3d' && !viewer) return;
-  applyViewerMode(mode);
-}
-
 async function initViewer3D() {
   if (viewer || viewerLoading) return;
   viewerLoading = true;
@@ -1007,22 +854,17 @@ async function initViewer3D() {
     viewerLoading = false;
     if (signingActive) viewer.setSigning(true);
     stage3d.classList.add('ready');
-    mode3dBtn.disabled = false;
-    mode3dBtn.title = 'Use the 3D ModRetro Chromatic viewer';
-    applyViewerMode(viewerMode);
+    stage3d.hidden = false;
+    lcdFallback.hidden = true;
   } catch (err) {
     viewer = null;
     viewerLoading = false;
-    handheldCol.classList.add('no-3d');
-    mode3dBtn.disabled = true;
-    mode3dBtn.title = '3D viewer unavailable in this browser session';
-    applyViewerMode('2d');
-    console.warn('[modretro] 3D viewer unavailable, using 2D Chromatic:', err && err.message ? err.message : err);
+    stage3d.hidden = true;
+    lcdFallback.hidden = false;
+    console.warn('[modretro] 3D viewer unavailable, showing plain screen:', err && err.message ? err.message : err);
   }
 }
 
-mode2dBtn.addEventListener('click', () => setViewerMode('2d'));
-mode3dBtn.addEventListener('click', () => setViewerMode('3d'));
 resetViewBtn.addEventListener('click', () => {
   if (viewer) viewer.resetCamera();
 });
@@ -1038,13 +880,16 @@ async function bootstrap() {
     deployment = await res.json();
 
     rpc = new SolanaRpc(deployment.rpcUrl);
-    rpcUrlInput.value = deployment.rpcUrl;
     const prettyCluster = deployment.cluster === 'mainnet-beta' ? 'Solana Mainnet' : 'Solana Devnet';
     chainLabel.textContent = prettyCluster;
+    sessionCluster.textContent = prettyCluster;
+
+    if (deployment.cluster === 'mainnet-beta') {
+      if (airdropBtn) { airdropBtn.remove(); airdropBtn = null; }
+      if (faucetLink) { faucetLink.remove(); faucetLink = null; }
+    }
 
     explorerProgramLink.href = explorerAddress(deployment.programId);
-    metaProgram.textContent = shortPk(deployment.programId);
-    metaProgramLink.href = explorerAddress(deployment.programId);
 
     await selectCartridge(CARTRIDGES[0]);
   } catch (err) {
