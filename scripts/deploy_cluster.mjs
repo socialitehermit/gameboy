@@ -1,21 +1,24 @@
 #!/usr/bin/env node
 /**
- * Compact 2-ROM deployment for gameboy.so (sBPFv3) on Solana Devnet or Mainnet:
- *   - 1x gameboy.so (21.4 KB sBPFv3 ELF -> ~0.056 SOL on Mainnet)
- *   - 1x template StateAcct (22,560 B -> 0.0584 SOL) for free visitor simulateTransaction
- *   - 1x 4-in-1 Signer RomAcct (32,768 B -> 0.0847 SOL) holding V2 PQ, Legacy 3-ix, V0+ALT, V1
- *   - 1x Compact Space Invaders RomAcct (2,048 B -> 0.0056 SOL)
- *   Total Mainnet rent: ~0.205 SOL!
+ * Compact 2-ROM deployment for gameboy.so (sBPFv3) on Solana Devnet or Mainnet.
+ * Exact rent figures from getMinimumBalanceForRentExemption:
+ *   - 1x gameboy.so programdata (21,445 B = 21,400 B ELF + 45 B header -> 55,550,475 lamports = 0.055550 SOL;
+ *     plus the 36 B program account at 422,300 lamports = 0.000422 SOL if not reused)
+ *   - 1x 4-in-1 Signer RomAcct (32,768 B -> 84,707,200 lamports = 0.084707 SOL)
+ *   - 1x Compact Space Invaders RomAcct (2,048 B -> 5,603,200 lamports = 0.005603 SOL)
+ *   Total Mainnet rent: 0.145860 SOL (0.146282 SOL including the 36 B program account).
  *
  * Optional env:
  *   CLUSTER              devnet (default) or mainnet-beta
  *   RPC_URL              defaults to https://api.devnet.solana.com for devnet
- *   PUBLIC_RPC           RPC URL written into docs/deployment.json (defaults to RPC_URL)
+ *   PUBLIC_RPC           RPC URL written into the deployment JSON (defaults to RPC_URL)
  *   PAYER_PATH           funded deployer keypair JSON (required)
  *   PROGRAM_ID           reuse an already-deployed gameboy.so program ID
- *   TEMPLATE_STATE       reuse an already-created templateStateAcct
- *   SIGNER_ROM_KEYPAIR   optional pre-ground vanity keypair JSON for the 4-in-1 Signer RomAcct
- *   INVADERS_ROM_KEYPAIR optional pre-ground vanity keypair JSON for the 2 KB Space Invaders RomAcct
+ *   DEPLOYMENT_OUT       output JSON path (default docs/deployment.json)
+ *   SIGNER_ROM_KEYPAIR   keypair JSON for the 4-in-1 Signer RomAcct (required on mainnet-beta;
+ *                        auto-generated and saved with mode 600 on devnet if missing)
+ *   INVADERS_ROM_KEYPAIR keypair JSON for the 2 KB Space Invaders RomAcct (required on mainnet-beta;
+ *                        auto-generated and saved with mode 600 on devnet if missing)
  *   VANITY_PROGRAM_JSON  optional CreateAccountWithSeed vanity JSON (e.g. contract_GameBoy_hermit.json)
  *   VANITY_BASE_KEYPAIR  required with VANITY_PROGRAM_JSON (the base_pubkey signer keypair JSON)
  */
@@ -24,7 +27,7 @@ import {
   createTransactionMessage, setTransactionMessageFeePayerSigner,
   setTransactionMessageLifetimeUsingBlockhash, appendTransactionMessageInstructions,
   getBase64EncodedWireTransaction, signTransactionMessageWithSigners,
-  address, getAddressEncoder, getProgramDerivedAddress, AccountRole,
+  address, getAddressEncoder, getAddressDecoder, getProgramDerivedAddress, AccountRole,
 } from '@solana/kit';
 import { execFileSync } from 'child_process';
 import crypto from 'crypto';
@@ -43,6 +46,7 @@ const ROOT = path.resolve(new URL('..', import.meta.url).pathname);
 const SO_PATH = path.join(ROOT, 'emulator', 'build', 'gameboy.so');
 const DOCS_DIR = path.join(ROOT, 'docs');
 const ROMS_DIR = path.join(DOCS_DIR, 'roms');
+const DEPLOYMENT_OUT = process.env.DEPLOYMENT_OUT || path.join(DOCS_DIR, 'deployment.json');
 
 const rpc = createSolanaRpc(RPC_URL);
 const payer = await createKeyPairSignerFromBytes(new Uint8Array(JSON.parse(fs.readFileSync(PAYER_PATH, 'utf8'))));
@@ -80,10 +84,32 @@ function u64le(n) { const b = new Uint8Array(8); new DataView(b.buffer).setBigUi
 function u32le(n) { const b = new Uint8Array(4); new DataView(b.buffer).setUint32(0, n >>> 0, true); return b; }
 function u16le(n) { const b = new Uint8Array(2); new DataView(b.buffer).setUint16(0, n & 0xffff, true); return b; }
 
-async function loadOrGenerateSigner(keypairPathEnv) {
+async function loadOrGenerateSigner(keypairPathEnv, envVarName) {
   if (keypairPathEnv) {
-    const raw = new Uint8Array(JSON.parse(fs.readFileSync(keypairPathEnv, 'utf8')));
-    return createKeyPairSignerFromBytes(raw);
+    if (fs.existsSync(keypairPathEnv)) {
+      const raw = new Uint8Array(JSON.parse(fs.readFileSync(keypairPathEnv, 'utf8')));
+      return createKeyPairSignerFromBytes(raw);
+    }
+    const { privateKey, publicKey } = crypto.generateKeyPairSync('ed25519');
+    const pkcs8 = privateKey.export({ type: 'pkcs8', format: 'der' });
+    const spki = publicKey.export({ type: 'spki', format: 'der' });
+    const seed = new Uint8Array(pkcs8.subarray(pkcs8.length - 32));
+    const pub = new Uint8Array(spki.subarray(spki.length - 32));
+    const bytes = new Uint8Array(64);
+    bytes.set(seed, 0);
+    bytes.set(pub, 32);
+    fs.mkdirSync(path.dirname(keypairPathEnv), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(keypairPathEnv, JSON.stringify(Array.from(bytes)), { mode: 0o600, flag: 'wx' });
+    console.log(`${envVarName} missing -> generated and saved keypair: ${keypairPathEnv}`);
+    const signer = await createKeyPairSignerFromBytes(bytes);
+    const expectedAddr = getAddressDecoder().decode(pub);
+    if (signer.address !== expectedAddr) {
+      throw new Error(`${envVarName} address mismatch for ${keypairPathEnv}: ${signer.address} != ${expectedAddr}`);
+    }
+    return signer;
+  }
+  if (CLUSTER === 'mainnet-beta') {
+    throw new Error(`Refusing to create an unrecoverable rent-bearing keypair on mainnet-beta: set SIGNER_ROM_KEYPAIR and INVADERS_ROM_KEYPAIR to persistent keypair JSON paths (${envVarName || 'keypair'})`);
   }
   return generateKeyPairSigner();
 }
@@ -299,6 +325,12 @@ async function deployVanityProgram(vanityJsonPath, baseKeypairPath, soBytes) {
 }
 
 async function main() {
+  if (CLUSTER === 'mainnet-beta') {
+    const missing = ['SIGNER_ROM_KEYPAIR', 'INVADERS_ROM_KEYPAIR'].filter((k) => !process.env[k]);
+    if (missing.length) {
+      throw new Error(`Refusing mainnet-beta deploy before spending anything: set ${missing.join(' and ')} to persistent keypair JSON paths so ROM rent stays reclaimable`);
+    }
+  }
   const soBytes = fs.statSync(SO_PATH).size;
   const bal = (await rpc.getBalance(payer.address, { commitment: 'confirmed' }).send()).value;
   console.log(`Cluster : ${CLUSTER} (${RPC_URL})`);
@@ -328,24 +360,40 @@ async function main() {
     await sleep(1500);
   }
 
-  // Create or reuse public read-only template StateAcct
+  // Ephemeral state account used only inside simulateTransaction (created + init + stepped);
+  // never sent for real, so no permanent template StateAcct rent is paid.
   const stateRent = await rpc.getMinimumBalanceForRentExemption(BigInt(STATE_SIZE)).send();
-  let templateStateAddr;
-  if (process.env.TEMPLATE_STATE) {
-    templateStateAddr = address(process.env.TEMPLATE_STATE);
-    console.log(`Reusing templateStateAcct: ${templateStateAddr}`);
-  } else {
-    const templateState = await generateKeyPairSigner();
-    console.log(`Creating template StateAcct (${STATE_SIZE} B, ${(Number(stateRent) / 1e9).toFixed(4)} SOL)...`);
-    await sendTx([createAccountIx(payer, templateState, stateRent, STATE_SIZE, progAddr)], { cuLimit: 100_000 });
-    templateStateAddr = templateState.address;
-    console.log(`  templateStateAcct: ${templateStateAddr}`);
+  async function simulateBoot(romAddr, bootJoy, label) {
+    const ephemeralState = await generateKeyPairSigner();
+    const simB64 = await buildSignedLegacyB64([
+      createAccountIx(payer, ephemeralState, stateRent, STATE_SIZE, progAddr),
+      initIx(progAddr, romAddr, ephemeralState.address),
+      stepFrameIx(progAddr, romAddr, ephemeralState.address, bootJoy, 25000, 1),
+    ], 1_200_000);
+    const sim = await rpc.simulateTransaction(simB64, {
+      encoding: 'base64', sigVerify: false, replaceRecentBlockhash: true, commitment: 'confirmed',
+      accounts: { encoding: 'base64', addresses: [ephemeralState.address] },
+    }).send();
+    if (sim.value.err) throw new Error(`${label} sim err: ${safeJson(sim.value.err)}`);
+    const logs = sim.value.logs || [];
+    const re = new RegExp(`^Program ${progAddr} consumed (\\d+) of \\d+ compute units$`);
+    let bootCu = 0;
+    let found = false;
+    for (const line of logs) {
+      const m = re.exec(line);
+      if (m) { bootCu += Number(m[1]); found = true; }
+    }
+    if (!found) throw new Error(`${label} sim missing compute log for ${progAddr}: ${safeJson(logs)}`);
+    return {
+      bootCu,
+      st: Buffer.from(sim.value.accounts[0].data[0], 'base64'),
+    };
   }
 
   // 1. Upload 1x 32 KB 4-in-1 Signer RomAcct (holds V2 PQ, Legacy 3-ix, V0+ALT, V1)
   const multiBytes = new Uint8Array(fs.readFileSync(path.join(ROMS_DIR, 'signer_multi4.gb')));
   const multiSha = crypto.createHash('sha256').update(multiBytes).digest('hex');
-  const signerRomKp = await loadOrGenerateSigner(process.env.SIGNER_ROM_KEYPAIR);
+  const signerRomKp = await loadOrGenerateSigner(process.env.SIGNER_ROM_KEYPAIR, 'SIGNER_ROM_KEYPAIR');
   const signerRent = await rpc.getMinimumBalanceForRentExemption(BigInt(multiBytes.length)).send();
   console.log(`Uploading 4-in-1 Signer ROM (${multiBytes.length} B, ${(Number(signerRent) / 1e9).toFixed(4)} SOL -> ${signerRomKp.address})...`);
   await sendTx([createAccountIx(payer, signerRomKp, signerRent, multiBytes.length, progAddr)], { cuLimit: 100_000 });
@@ -358,22 +406,13 @@ async function main() {
 
   const romsOut = {};
   for (const s of SIGNER_SLOTS) {
-    const simB64 = await buildSignedLegacyB64([
-      initIx(progAddr, signerRomKp.address, templateStateAddr),
-      stepFrameIx(progAddr, signerRomKp.address, templateStateAddr, s.bootJoy, 25000, 1),
-    ], 1_200_000);
-    const sim = await rpc.simulateTransaction(simB64, {
-      encoding: 'base64', sigVerify: false, replaceRecentBlockhash: true, commitment: 'confirmed',
-      accounts: { encoding: 'base64', addresses: [templateStateAddr] },
-    }).send();
-    if (sim.value.err) throw new Error(`slot ${s.id} sim err: ${safeJson(sim.value.err)}`);
-    const st = Buffer.from(sim.value.accounts[0].data[0], 'base64');
+    const { bootCu, st } = await simulateBoot(signerRomKp.address, s.bootJoy, `slot ${s.id}`);
     const wramSt = st[8320];
     const wramVer = st[8321];
     if (wramSt !== s.expStatus || wramVer !== s.expVer) {
       throw new Error(`slot ${s.id} unexpected state: st=0x${wramSt.toString(16)} ver=${wramVer}`);
     }
-    console.log(`  [LIVE OK] slot ${s.slot} ${s.id.padEnd(20)} | ${signerRomKp.address} | sim CU=${Number(sim.value.unitsConsumed).toLocaleString()} | ver=${wramVer} st=0x0${wramSt}`);
+    console.log(`  [LIVE OK] slot ${s.slot} ${s.id.padEnd(20)} | ${signerRomKp.address} | sim CU=${bootCu.toLocaleString()} | ver=${wramVer} st=0x0${wramSt}`);
     romsOut[s.id] = {
       pubkey: String(signerRomKp.address),
       file: 'signer_multi4.gb',
@@ -382,14 +421,14 @@ async function main() {
       bootJoy: s.bootJoy,
       size: multiBytes.length,
       sha256: multiSha,
-      bootCu: Number(sim.value.unitsConsumed),
+      bootCu,
     };
   }
 
   // 2. Upload 1x 2 KB compact Space Invaders RomAcct (only 3 chunk txs, 0.0056 SOL!)
   const invBytes = new Uint8Array(fs.readFileSync(path.join(ROMS_DIR, 'gb_invaders_2kb.gb')));
   const invSha = crypto.createHash('sha256').update(invBytes).digest('hex');
-  const invRomKp = await loadOrGenerateSigner(process.env.INVADERS_ROM_KEYPAIR);
+  const invRomKp = await loadOrGenerateSigner(process.env.INVADERS_ROM_KEYPAIR, 'INVADERS_ROM_KEYPAIR');
   const invRent = await rpc.getMinimumBalanceForRentExemption(BigInt(invBytes.length)).send();
   console.log(`Uploading 2 KB Space Invaders ROM (${invBytes.length} B, ${(Number(invRent) / 1e9).toFixed(4)} SOL -> ${invRomKp.address})...`);
   await sendTx([createAccountIx(payer, invRomKp, invRent, invBytes.length, progAddr)], { cuLimit: 100_000 });
@@ -400,16 +439,8 @@ async function main() {
     throw new Error('Space Invaders 2 KB ROM sha256 mismatch on-chain!');
   }
 
-  const invSimB64 = await buildSignedLegacyB64([
-    initIx(progAddr, invRomKp.address, templateStateAddr),
-    stepFrameIx(progAddr, invRomKp.address, templateStateAddr, 0, 25000, 1),
-  ], 1_200_000);
-  const invSim = await rpc.simulateTransaction(invSimB64, {
-    encoding: 'base64', sigVerify: false, replaceRecentBlockhash: true, commitment: 'confirmed',
-    accounts: { encoding: 'base64', addresses: [templateStateAddr] },
-  }).send();
-  if (invSim.value.err) throw new Error(`invaders 2KB sim err: ${safeJson(invSim.value.err)}`);
-  console.log(`  [LIVE OK] invaders (2 KB)        | ${invRomKp.address} | sim CU=${Number(invSim.value.unitsConsumed).toLocaleString()} | sha256 OK`);
+  const { bootCu: invBootCu } = await simulateBoot(invRomKp.address, 0, 'invaders 2KB');
+  console.log(`  [LIVE OK] invaders (2 KB)        | ${invRomKp.address} | sim CU=${invBootCu.toLocaleString()} | sha256 OK`);
   romsOut.invaders = {
     pubkey: String(invRomKp.address),
     file: 'gb_invaders_2kb.gb',
@@ -417,7 +448,7 @@ async function main() {
     bootJoy: 0,
     size: invBytes.length,
     sha256: invSha,
-    bootCu: Number(invSim.value.unitsConsumed),
+    bootCu: invBootCu,
   };
 
   // Security check: unsigned WriteRomChunk rejected
@@ -437,11 +468,11 @@ async function main() {
     deployedAt: new Date().toISOString(),
     programId: String(progAddr),
     elfBytes: soBytes,
-    templateStateAcct: String(templateStateAddr),
     roms: romsOut,
   };
 
-  const outPath = path.join(DOCS_DIR, 'deployment.json');
+  const outPath = DEPLOYMENT_OUT;
+  fs.mkdirSync(path.dirname(outPath), { recursive: true });
   fs.writeFileSync(outPath, JSON.stringify(deployment, null, 2) + '\n');
   const endBal = (await rpc.getBalance(payer.address, { commitment: 'confirmed' }).send()).value;
   console.log(`\nWrote ${outPath}`);

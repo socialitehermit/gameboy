@@ -1,10 +1,7 @@
 /**
  * Pure zero-dependency Solana JSON-RPC + Legacy Transaction + WebCrypto Ed25519 client
- * for executing emulator/build/gameboy.so LIVE on Solana validators.
- *
- * ZERO local Game Boy CPU or PPU emulation lives in this file:
- * every pixel rendered on the 3D ModRetro Chromatic comes directly from
- * Solana `simulateTransaction` or on-chain `sendTransaction` + `getAccountInfo`.
+ * for executing emulator/build/gameboy.so LIVE on Solana validators (On-Chain mode).
+ * Simulate mode runs the same on-chain ROM bytes locally via gb.js.
  */
 
 export const SYSTEM_PROGRAM_ID = '11111111111111111111111111111111';
@@ -441,14 +438,6 @@ export async function signLegacyTx(feePayerKp, extraSignerKps, recentBlockhashB5
   };
 }
 
-function buildUnsignedSimTxB64(feePayerPubkey, instructions) {
-  const dummyBh = '11111111111111111111111111111111';
-  const { messageBytes, signerPubkeys } = compileLegacyMessage(feePayerPubkey, dummyBh, instructions);
-  const sigParts = [encodeShortVec(signerPubkeys.length)];
-  for (let i = 0; i < signerPubkeys.length; i++) sigParts.push(new Uint8Array(64));
-  return toBase64(concat(...sigParts, messageBytes));
-}
-
 // ---------------------------------------------------------------------------
 // Browser Wallet Discovery (Phantom / Solflare / Backpack)
 // ---------------------------------------------------------------------------
@@ -518,33 +507,6 @@ export class SolanaRpc {
 
   async requestAirdrop(pubkey, lamports) {
     return this.call('requestAirdrop', [pubkey, lamports]);
-  }
-
-  async simulateState(feePayerPubkey, statePubkey, instructions, cuLimit = 1_400_000) {
-    const ixs = cuLimit ? [setComputeUnitLimitIx(cuLimit), ...instructions] : instructions;
-    const b64 = buildUnsignedSimTxB64(feePayerPubkey, ixs);
-    const res = await this.call('simulateTransaction', [
-      b64,
-      {
-        encoding: 'base64',
-        sigVerify: false,
-        replaceRecentBlockhash: true,
-        commitment: 'confirmed',
-        accounts: { encoding: 'base64', addresses: [statePubkey] },
-      },
-    ]);
-    const val = res.value;
-    if (val.err) {
-      const logTail = (val.logs || []).slice(-4).join(' | ');
-      throw new Error(`Solana simulate error: ${JSON.stringify(val.err)}${logTail ? ` (${logTail})` : ''}`);
-    }
-    const acct = val.accounts && val.accounts[0];
-    if (!acct || !acct.data) throw new Error('Solana RPC did not return post-simulation StateAcct');
-    return {
-      unitsConsumed: Number(val.unitsConsumed || 0),
-      logs: val.logs || [],
-      state: parseStateAccount(fromBase64(acct.data[0])),
-    };
   }
 
   async sendAndConfirm(

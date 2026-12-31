@@ -2,11 +2,12 @@ import {
   SolanaRpc,
   STATE_SIZE,
   BTN_RIGHT, BTN_LEFT, BTN_UP, BTN_DOWN, BTN_A, BTN_B, BTN_SELECT, BTN_START,
-  initIx, stepFrameIx, createAccountIx, closeAcctIx,
+  initIx, stepFrameIx, createAccountIx, closeAcctIx, transferSolIx,
   parseStateAccount, renderFbToRgba,
   generateKeypair, importKeypairFromJwk, signLegacyTx, detectBrowserWallet,
   setComputeUnitLimitIx,
-} from './solana_gb.js?v=9';
+} from './solana_gb.js?v=10';
+import { GameBoy } from './gb.js?v=1';
 
 const REPO = 'https://github.com/socialitehermit/gameboy/blob/main/';
 const STORAGE_KP_KEY = 'leangb_solana_session_jwk_v1';
@@ -112,7 +113,7 @@ let activeCart = null;
 let activeRomPubkey = null;
 let romCache = new Map();
 let romInFlight = new Map();
-let simInputHistory = [];
+let localGb = null;
 let lastState = null;
 let busy = false;
 let signingAbort = false;
@@ -125,16 +126,12 @@ let heldGameMask = 0;
 let tapGameMask = 0;
 let gameLoopActive = false;
 let gamePaused = false;
-let gameBurstDone = false;
 let gameLoopEpoch = 0;
 let gameLoopPromise = null;
 let gameRowEl = null;
 
 const GAME_HOLD_KEYS = new Set(['left', 'right', 'up', 'down', 'a']);
-const SIM_GAME_FRAMES_PER_TICK = 3;
-const SIM_GAME_MAX_FRAMES = 30;
-const SIM_GAME_CEILING_CU = 1_320_000;
-const SIM_GAME_TICK_MS = 0;
+const LOCAL_GAME_FRAME_MS = 1000 / 60;
 const ONCHAIN_GAME_FRAMES_PER_TX = 6;
 
 // Live On-Chain Session state
@@ -273,15 +270,28 @@ async function verifyEd25519WebCrypto(pubBytes, msgBytes, sigBytes) {
   }
 }
 
-async function fetchOnChainRom(romPubkey) {
+async function fetchOnChainRom(romPubkey, fallbackFile = null) {
   if (romCache.has(romPubkey)) return romCache.get(romPubkey);
   let pending = romInFlight.get(romPubkey);
   if (!pending) {
-    pending = rpc.getAccountBytes(romPubkey).then((bytes) => {
-      if (!bytes || bytes.length < 2048) throw new Error(`On-chain RomAcct ${romPubkey} not found`);
-      romCache.set(romPubkey, bytes);
-      return bytes;
-    }).finally(() => romInFlight.delete(romPubkey));
+    pending = (async () => {
+      try {
+        const bytes = await rpc.getAccountBytes(romPubkey);
+        if (bytes && bytes.length >= 2048) {
+          romCache.set(romPubkey, bytes);
+          return bytes;
+        }
+      } catch { /* fall through to static ROM copy if RPC throttles under viral traffic */ }
+      if (fallbackFile) {
+        const r = await fetch(`roms/${fallbackFile}`);
+        if (r.ok) {
+          const bytes = new Uint8Array(await r.arrayBuffer());
+          romCache.set(romPubkey, bytes);
+          return bytes;
+        }
+      }
+      throw new Error(`On-chain RomAcct ${romPubkey} not found`);
+    })().finally(() => romInFlight.delete(romPubkey));
     romInFlight.set(romPubkey, pending);
   }
   return pending;
@@ -486,15 +496,12 @@ function renderSolanaState(state, { cu = null } = {}) {
     mStatus.className = 'metric-v warn';
     sigBlock.hidden = false;
     sigHeadLabel.textContent = 'Ed25519 signature';
-    if (!liveSessionActive) {
-      sigHexEl.classList.add('prose');
-      sigHexEl.textContent =
-        '8-bit Ed25519 signing started inside the Solana VM.\n' +
-        'Full RFC 8032 signing runs ~40M Game Boy instructions (~1,120 chained Solana txs).\n' +
-        'On-Chain mode executes full Ed25519 signing + the proved 8-round entropy RAM scrub live on Solana.';
-      verifyBadge.textContent = 'Needs On-Chain';
-      verifyBadge.className = 'verify-badge';
-    }
+    sigHexEl.classList.add('prose');
+    sigHexEl.textContent = liveSessionActive
+      ? 'Computing RFC 8032 Ed25519 on-chain…'
+      : 'Computing RFC 8032 Ed25519 + 8-round RAM scrub on 8-bit LR35902 CPU…';
+    verifyBadge.textContent = 'Running 8-bit CPU…';
+    verifyBadge.className = 'verify-badge';
   } else if (st === 0xa1) {
     mStatus.textContent = 'SIGNED';
     mStatus.className = 'metric-v ok';
@@ -549,57 +556,134 @@ async function verifyAndShowSignature(sigBytes) {
 }
 
 // ---------------------------------------------------------------------------
-// Mode 1: Free Solana `simulateTransaction`
+// Mode 1: In-Browser Local Simulation (fetches live on-chain ROM once, 60 FPS)
 // ---------------------------------------------------------------------------
-async function runSolanaSimulation(history, actionLabel = null, { silent = false, isStale = null } = {}) {
-  const prog = deployment.programId;
-  const rom = activeRomPubkey;
-  const stateAcct = deployment.templateStateAcct;
-  const bootJoy = activeRomEntry()?.bootJoy ?? 0;
+async function bootLocalCartridge() {
+  const entry = activeRomEntry();
+  const romBytes = await fetchOnChainRom(activeRomPubkey, entry?.file);
+  const bootJoy = entry?.bootJoy ?? 0;
+  localGb = new GameBoy(romBytes);
+  const rc = localGb.init();
+  if (rc !== 0) throw new Error(`Cartridge init failed (code ${rc})`);
+  localGb.stepFrame(bootJoy, 25000, 1);
+  const st = parseStateAccount(localGb.state);
+  renderSolanaState(st, { cu: entry?.bootCu ?? null });
+  const isGame = activeCart.mode === 'game';
+  const hasDanger = !isGame && st.wram[0x4b];
+  pushTxRow({
+    title: `Boot ${activeCart.title}`,
+    tag: hasDanger ? 'DANGER' : 'SIM',
+    tagCls: hasDanger ? 'tag-danger' : (isGame ? 'tag-game' : 'tag-ok'),
+    meta: `local LR35902 · ${st.totalInsns.toLocaleString()} insns`,
+    addr: activeRomPubkey,
+  });
+}
 
-  const ixs = [initIx(prog, rom, stateAcct)];
-  if (activeCart.mode === 'game') {
-    ixs.push(stepFrameIx(prog, rom, stateAcct, bootJoy, 25000, history.length === 0 ? 1 : 0));
-    for (let i = 0; i < history.length; i++) {
-      const isLast = i === history.length - 1;
-      ixs.push(stepFrameIx(prog, rom, stateAcct, history[i], 15000, isLast ? 1 : 0));
-    }
-  } else {
-    ixs.push(stepFrameIx(prog, rom, stateAcct, bootJoy, 25000, history.length === 0 ? 1 : 0));
-    const triggersSign = lastState?.wram?.[0] === 0x50 && (lastState?.scrub?.passLen ?? 0) >= 3;
-    for (let i = 0; i < history.length; i++) {
-      const isLast = i === history.length - 1;
-      const btn = history[i];
-      if (isLast && (btn === BTN_A || triggersSign)) {
-        // Cap final sign-triggering frame so entering 40M-insn Ed25519 stays well under 1.4M CU
-        ixs.push(stepFrameIx(prog, rom, stateAcct, btn, 2500, 1));
-      } else {
-        ixs.push(stepFrameIx(prog, rom, stateAcct, btn, 12000, 0));
-        ixs.push(stepFrameIx(prog, rom, stateAcct, 0, 4000, isLast ? 1 : 0));
-      }
-    }
-  }
+async function runLocalEd25519Signing(insnsStart) {
+  signingAbort = false;
+  setSigningVisual(true);
+  verifyBadge.textContent = 'Running 8-bit CPU…';
+  verifyBadge.className = 'verify-badge';
+  sigHexEl.classList.add('prose');
+  sigHexEl.textContent = 'Computing RFC 8032 Ed25519 + 8-round RAM scrub on 8-bit LR35902 CPU…';
 
-  const SIM_FEE_PAYER = '11111111111111111111111111111112';
-  const res = await rpc.simulateState(SIM_FEE_PAYER, stateAcct, ixs, 1_400_000);
-  if (isStale && isStale()) {
-    return res;
-  }
-  renderSolanaState(res.state, { cu: res.unitsConsumed });
+  signingRowEl = pushTxRow({
+    title: 'Local 8-bit Ed25519 + 8x scrub',
+    tag: 'SIGNING',
+    tagCls: 'tag-game',
+    meta: '0% · running LR35902',
+    addr: activeRomPubkey,
+    progress: 1,
+  });
 
-  if (!silent) {
-    const isGame = activeCart.mode === 'game';
-    const hasDanger = !isGame && res.state.wram[0x4b];
-    const title = actionLabel || `Boot ${activeCart.title}`;
-    pushTxRow({
-      title,
-      tag: hasDanger ? 'DANGER' : 'SIM',
-      tagCls: hasDanger ? 'tag-danger' : (isGame ? 'tag-game' : 'tag-ok'),
-      meta: `${res.unitsConsumed.toLocaleString()} CU · ${res.state.totalInsns.toLocaleString()} insns`,
-      addr: rom,
+  const t0 = performance.now();
+  const gb = localGb;
+  let worker = null;
+  let abortPoll = null;
+  try {
+    if (!gb) return;
+    worker = new Worker(new URL('./gb_worker.js?v=1', import.meta.url), { type: 'module' });
+    const romCopy = gb.rom.slice();
+    const stateCopy = gb.state.slice();
+    const result = await new Promise((resolve, reject) => {
+      let settled = false;
+      const finish = (fn, val) => {
+        if (settled) return;
+        settled = true;
+        clearInterval(abortPoll);
+        fn(val);
+      };
+      const abort = () => {
+        if (settled || !signingAbort) return;
+        if (worker) { worker.terminate(); worker = null; }
+        finish(resolve, null);
+      };
+      abortPoll = setInterval(abort, 100);
+      worker.onmessage = (ev) => {
+        if (signingAbort) { abort(); return; }
+        const msg = ev.data;
+        if (msg.type === 'progress') {
+          const done = msg.totalInsns - insnsStart;
+          const pct = Math.min(99, Math.round((done / 40_200_000) * 100));
+          mStatus.textContent = `SIGNING ${pct}%`;
+          updateTxRow(signingRowEl, {
+            meta: `${pct}% · ${(done / 1e6).toFixed(1)}M insns`,
+            progress: pct,
+          });
+        } else if (msg.type === 'done') {
+          finish(resolve, msg);
+        } else if (msg.type === 'error') {
+          finish(reject, new Error(msg.message || 'LR35902 signing error'));
+        }
+      };
+      worker.onerror = (ev) => {
+        finish(reject, new Error(ev?.message || 'Signing worker failed'));
+      };
+      worker.postMessage({ type: 'sign', rom: romCopy, state: stateCopy }, [romCopy.buffer, stateCopy.buffer]);
     });
+    if (!signingAbort && result && localGb === gb) {
+      localGb.state.set(result.state);
+      const finalState = parseStateAccount(localGb.state);
+      const secs = ((performance.now() - t0) / 1000).toFixed(2);
+      const totalSignInsns = finalState.totalInsns - insnsStart;
+      renderSolanaState(finalState);
+      updateTxRow(signingRowEl, {
+        title: 'Ed25519 signed + RAM scrubbed (SIM)',
+        tag: 'SIGNED',
+        tagCls: 'tag-ok',
+        meta: `${(totalSignInsns / 1e6).toFixed(1)}M LR35902 insns · ${secs}s`,
+        progress: 100,
+      });
+    }
+  } finally {
+    clearInterval(abortPoll);
+    if (worker) worker.terminate();
+    setSigningVisual(false);
+    signingRowEl = null;
   }
-  return res;
+}
+
+async function stepLocalButton(bit) {
+  if (!localGb) await bootLocalCartridge();
+  const insnsBefore = localGb.getTotalInsns();
+  localGb.stepFrame(bit, 20000, 1);
+  if (localGb.state[8320] !== 0x51) {
+    localGb.stepFrame(0, 5000, 1);
+  }
+  const st = parseStateAccount(localGb.state);
+  renderSolanaState(st);
+  if (st.wram[0] === 0x51) {
+    await runLocalEd25519Signing(insnsBefore);
+    return;
+  }
+  const hasDanger = st.wram[0x4b];
+  pushTxRow({
+    title: `${activeCart.title} · ${BTN_LABEL[bit]}`,
+    tag: hasDanger ? 'DANGER' : 'SIM',
+    tagCls: hasDanger ? 'tag-danger' : 'tag-ok',
+    meta: `local LR35902 · ${st.totalInsns.toLocaleString()} insns`,
+    addr: activeRomPubkey,
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -846,9 +930,8 @@ function updateGameControlUI() {
   const isGame = activeCart?.mode === 'game';
   gameControls.hidden = !isGame;
   if (!isGame) return;
-  const stopped = gamePaused || gameBurstDone;
-  gamePauseBtn.textContent = stopped ? 'Play' : 'Pause';
-  gamePauseBtn.classList.toggle('btn-primary', stopped);
+  gamePauseBtn.textContent = gamePaused ? 'Play' : 'Pause';
+  gamePauseBtn.classList.toggle('btn-primary', gamePaused);
 }
 
 function handleGameHold(name, down) {
@@ -858,10 +941,6 @@ function handleGameHold(name, down) {
   if (down) {
     heldGameMask |= bit;
     tapGameMask |= bit;
-    if (gameBurstDone) {
-      simInputHistory = [];
-      gameBurstDone = false;
-    }
     if (!gamePaused) startGameLoop();
   } else {
     heldGameMask &= ~bit;
@@ -880,64 +959,56 @@ async function haltGameLoop() {
   if (pending) await pending.catch(() => {});
 }
 
-function finishSimBurst(meta) {
-  gameBurstDone = true;
-  if (gameRowEl) {
-    updateTxRow(gameRowEl, {
-      title: 'Free sim burst complete · Switch to On-Chain for continuous play',
-      tag: 'SIM',
-      tagCls: 'tag-game',
-      meta,
-    });
-  }
-  updateGameControlUI();
-}
-
 async function runSimGameLoop(epoch) {
   const title = activeCart.title;
+  if (!localGb) return;
   if (!gameRowEl) {
     gameRowEl = pushTxRow({
-      title: `${title} · Frame ${lastState?.frameCount ?? 0} (sim)`,
+      title: `${title} · 60 FPS (sim)`,
       tag: 'SIM',
       tagCls: 'tag-game',
-      meta: 'Free continuous sim',
+      meta: 'Continuous local 60 FPS · switch On-Chain for live Solana txs',
       addr: activeRomPubkey,
     });
   }
-  while (epoch === gameLoopEpoch && gameLoopActive && !gamePaused) {
-    const remaining = SIM_GAME_MAX_FRAMES - simInputHistory.length;
-    if (remaining <= 0) {
-      finishSimBurst(`${SIM_GAME_MAX_FRAMES}-frame burst ceiling`);
-      return;
+  // Fixed-timestep accumulator: game time stays at 60 Hz on 30/60/120/144 Hz displays,
+  // catching up to 4 frames per paint if the browser stutters; renders once per paint.
+  let lastTickAt = performance.now();
+  let pendingMs = 0;
+  let uiCounter = 0;
+  await new Promise((resolve) => {
+    function tick(now) {
+      if (epoch !== gameLoopEpoch || !gameLoopActive || gamePaused || !localGb) {
+        resolve();
+        return;
+      }
+      pendingMs += Math.min(now - lastTickAt, 250);
+      lastTickAt = now;
+      let steps = 0;
+      while (pendingMs >= LOCAL_GAME_FRAME_MS && steps < 4) {
+        const mask = heldGameMask | tapGameMask;
+        tapGameMask = 0;
+        pendingMs -= LOCAL_GAME_FRAME_MS;
+        steps++;
+        localGb.stepFrame(mask, 25000, pendingMs < LOCAL_GAME_FRAME_MS || steps === 4 ? 1 : 0);
+      }
+      if (steps === 4) pendingMs = 0;
+      if (steps > 0) {
+        const st = parseStateAccount(localGb.state);
+        renderSolanaState(st);
+        if (++uiCounter % 20 === 0) {
+          updateTxRow(gameRowEl, {
+            title: `${title} · Frame ${st.frameCount} (sim)`,
+            tag: 'SIM',
+            tagCls: 'tag-game',
+            meta: `60 FPS local · ${st.totalInsns.toLocaleString()} insns`,
+          });
+        }
+      }
+      requestAnimationFrame(tick);
     }
-    const add = Math.min(SIM_GAME_FRAMES_PER_TICK, remaining);
-    const mask = heldGameMask | tapGameMask;
-    tapGameMask = 0;
-    for (let i = 0; i < add; i++) simInputHistory.push(mask);
-    let res;
-    try {
-      res = await runSolanaSimulation(simInputHistory, null, {
-        silent: true,
-        isStale: () => epoch !== gameLoopEpoch,
-      });
-    } catch (err) {
-      if (epoch !== gameLoopEpoch) return;
-      finishSimBurst(err.message || String(err));
-      return;
-    }
-    if (epoch !== gameLoopEpoch) return;
-    updateTxRow(gameRowEl, {
-      title: `${title} · Frame ${res.state.frameCount} (sim)`,
-      tag: 'SIM',
-      tagCls: 'tag-game',
-      meta: `${res.unitsConsumed.toLocaleString()} CU · ${res.state.totalInsns.toLocaleString()} insns`,
-    });
-    if (res.unitsConsumed >= SIM_GAME_CEILING_CU || simInputHistory.length >= SIM_GAME_MAX_FRAMES) {
-      finishSimBurst(`${res.unitsConsumed.toLocaleString()} CU · ${res.state.frameCount} frames`);
-      return;
-    }
-    if (SIM_GAME_TICK_MS > 0) await new Promise((r) => setTimeout(r, SIM_GAME_TICK_MS));
-  }
+    requestAnimationFrame(tick);
+  });
 }
 
 async function runOnChainGameLoop(epoch) {
@@ -1029,20 +1100,19 @@ async function selectCartridge(cart) {
     heldGameMask = 0;
     tapGameMask = 0;
     gamePaused = false;
-    gameBurstDone = false;
     gameRowEl = null;
     signingAbort = true;
     activeCart = cart;
     activeRomPubkey = deployment.roms[cart.id]?.pubkey;
     downloadRomBtn.hidden = !activeRomPubkey;
-    simInputHistory = [];
+    localGb = null;
     applyCartridgeModeUI(cart);
     syncCartSelection();
 
     if (liveSessionActive) {
       await bootCurrentCartridgeOnChain();
     } else {
-      await runSolanaSimulation([]);
+      await bootLocalCartridge();
     }
     bootOk = true;
   } catch (err) {
@@ -1069,9 +1139,7 @@ async function handleButtonPress(name) {
     if (liveSessionActive) {
       await sendOnChainButton(bit);
     } else {
-      if (simInputHistory.length >= 14) simInputHistory = [];
-      simInputHistory.push(bit);
-      await runSolanaSimulation(simInputHistory, `${activeCart.title} · ${BTN_LABEL[bit]}`);
+      await stepLocalButton(bit);
     }
   } catch (err) {
     pushTxRow({
@@ -1277,12 +1345,8 @@ window.addEventListener('blur', () => {
 
 gamePauseBtn.addEventListener('click', () => {
   if (busy || !activeCart || activeCart.mode !== 'game') return;
-  if (gamePaused || gameBurstDone) {
+  if (gamePaused) {
     gamePaused = false;
-    if (gameBurstDone) {
-      gameBurstDone = false;
-      simInputHistory = [];
-    }
     startGameLoop();
   } else {
     gamePaused = true;
@@ -1298,9 +1362,8 @@ modeSwitchBtn.addEventListener('click', async () => {
   heldGameMask = 0;
   tapGameMask = 0;
   gamePaused = false;
-  gameBurstDone = false;
   gameRowEl = null;
-  simInputHistory = [];
+  localGb = null;
   const wantLive = modeSwitchBtn.dataset.mode !== 'live';
   if (!wantLive) {
     sessionDrawer.hidden = true;
@@ -1377,7 +1440,6 @@ closeSessionBtn.addEventListener('click', async () => {
     heldGameMask = 0;
     tapGameMask = 0;
     gamePaused = false;
-    gameBurstDone = false;
     gameRowEl = null;
     const dest = connectedWalletPubkey || sessionKp.pubkey;
     const closeIxs = [closeAcctIx(deployment.programId, stateKp.pubkey, dest)];
