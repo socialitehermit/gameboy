@@ -10,8 +10,12 @@ open LeanGB.SolanaTx
 
 def addrVersionDispatch : Nat := 0x0160
 def addrConfigMaskCheck : Nat := 0x0180
-def addrCompactU16      : Nat := 0x01C0
-def addrMain            : Nat := 0x0200
+def addrCheckedAdvance  : Nat := 0x01C0
+def addrCheckExactEnd   : Nat := 0x01E0
+def addrCompactU16      : Nat := 0x0200
+def addrApprovalGate    : Nat := 0x0260
+def addrMain            : Nat := 0x02A0
+def addrWalletPubkey    : Nat := 0x3FDC
 def addrTxLen           : Nat := 0x3FFE
 def addrTxPayload       : Nat := 0x4000
 
@@ -39,102 +43,144 @@ def emitVersionDispatch : List UInt8 := [
 Valid: `Carry=0`, `A = configValuesBytesLen` (`0..20`).
 Invalid: `Carry=1`, `A = 0xFF`. Clobbers `B, C`. (58 bytes) -/
 def emitConfigMaskCheck : List UInt8 := [
-  0x2A,        -- LD A, (HL+)    ; m0
-  0x47,        -- LD B, A        ; B = m0
-  0x2A,        -- LD A, (HL+)    ; m1
-  0xB6,        -- OR (HL)        ; m1 | m2
-  0x23,        -- INC HL         ; -> m3
-  0xB6,        -- OR (HL)        ; m1 | m2 | m3
-  0x23,        -- INC HL         ; -> blockhash (HL += 4)
-  0x20, 0x2D,  -- JR NZ, invalid (54 - 9 = 45 = 0x2D)
-  0x78,        -- LD A, B
-  0xE6, 0xE0,  -- AND 0xE0       ; bits 5..7 must be 0
-  0x20, 0x28,  -- JR NZ, invalid (54 - 14 = 40 = 0x28)
-  0x0E, 0x00,  -- LD C, 0x00     ; len = 0
-  0x78,        -- LD A, B
-  0xE6, 0x03,  -- AND 0x03       ; priorityFee bits 0..1
-  0x28, 0x06,  -- JR Z, chk_bit2 (27 - 21 = 6)
-  0xFE, 0x03,  -- CP 0x03
-  0x20, 0x1D,  -- JR NZ, invalid (54 - 25 = 29 = 0x1D)
-  0x0E, 0x08,  -- LD C, 0x08     ; 0b11 -> 8 bytes
-  0xCB, 0x50,  -- chk_bit2: BIT 2, B
-  0x28, 0x04,  -- JR Z, chk_bit3
-  0x79,        -- LD A, C
-  0xC6, 0x04,  -- ADD A, 0x04
-  0x4F,        -- LD C, A
-  0xCB, 0x58,  -- chk_bit3: BIT 3, B
-  0x28, 0x04,  -- JR Z, chk_bit4
-  0x79,        -- LD A, C
-  0xC6, 0x04,  -- ADD A, 0x04
-  0x4F,        -- LD C, A
-  0xCB, 0x60,  -- chk_bit4: BIT 4, B
-  0x28, 0x04,  -- JR Z, done
-  0x79,        -- LD A, C
-  0xC6, 0x04,  -- ADD A, 0x04
-  0x4F,        -- LD C, A
-  0x79,        -- done: LD A, C
-  0xB7,        -- OR A (clears Carry)
-  0xC9,        -- RET
-  0x3E, 0xFF,  -- invalid: LD A, 0xFF
-  0x37,        -- SCF (Carry=1)
-  0xC9         -- RET
+  0x2A, 0x47, 0x2A, 0xB6, 0x23, 0xB6, 0x23,
+  0x20, 0x2D,
+  0x78, 0xE6, 0xE0,
+  0x20, 0x28,
+  0x0E, 0x00,
+  0x78, 0xE6, 0x03,
+  0x28, 0x06,
+  0xFE, 0x03,
+  0x20, 0x1D,
+  0x0E, 0x08,
+  0xCB, 0x50,
+  0x28, 0x04,
+  0x79, 0xC6, 0x04, 0x4F,
+  0xCB, 0x58,
+  0x28, 0x04,
+  0x79, 0xC6, 0x04, 0x4F,
+  0xCB, 0x60,
+  0x28, 0x04,
+  0x79, 0xC6, 0x04, 0x4F,
+  0x79, 0xB7, 0xC9,
+  0x3E, 0xFF, 0x37, 0xC9
 ]
 
-/-- Decodes canonical 1- or 2-byte Solana `compact-u16` at `(HL)`.
-Valid: `Carry=0`, value in `BC`, `HL` advanced by 1 or 2.
-Overlong (`b0>=0x80, b1==0`) or 3-byte (`b1>=0x80`): `Carry=1`, `BC=0xFFFF`. (36 bytes) -/
+/-- `HL + BC <= DE` with zero 16-bit wraparound.
+Valid: `Carry=0`, `HL := HL + BC`. Invalid: `Carry=1`, `HL` unchanged. (21 bytes) -/
+def emitCheckedAdvance : List UInt8 := [
+  0x09,        -- ADD HL, BC
+  0x38, 0x10,  -- JR C, fail
+  0x7C, 0xBA,  -- LD A, H ; CP D
+  0x38, 0x0A,  -- JR C, ok
+  0x20, 0x0A,  -- JR NZ, fail
+  0x7D, 0xBB,  -- LD A, L ; CP E
+  0x28, 0x04,  -- JR Z, ok
+  0x38, 0x02,  -- JR C, ok
+  0x18, 0x02,  -- JR fail
+  0xB7, 0xC9,  -- ok: OR A ; RET
+  0x37, 0xC9   -- fail: SCF ; RET
+]
+
+/-- `HL == DE` -> `Carry=0`, else `Carry=1`. (12 bytes) -/
+def emitCheckExactEnd : List UInt8 := [
+  0x7C, 0xBA,  -- LD A, H ; CP D
+  0x20, 0x06,  -- JR NZ, fail
+  0x7D, 0xBB,  -- LD A, L ; CP E
+  0x20, 0x02,  -- JR NZ, fail
+  0xB7, 0xC9,  -- OR A ; RET
+  0x37, 0xC9   -- fail: SCF ; RET
+]
+
+/-- Decodes canonical 1-, 2-, or 3-byte Solana `compact-u16` at `(HL)` bounded by `DE`.
+Valid: `Carry=0`, value in `BC`, `HL` advanced by 1/2/3.
+Invalid (truncation, overlong `b1==0`, `b2==0`, `b2>=4`): `Carry=1`, `BC=0xFFFF`. (91 bytes) -/
 def emitCompactU16 : List UInt8 := [
-  0x2A,        -- LD A, (HL+)    ; b0
-  0xCB, 0x7F,  -- BIT 7, A
-  0x20, 0x05,  -- JR NZ, two_byte (10 - 5 = 5)
-  0x4F,        -- LD C, A
-  0x06, 0x00,  -- LD B, 0x00
-  0xB7,        -- OR A (Carry=0)
-  0xC9,        -- RET
-  0xE6, 0x7F,  -- two_byte: AND 0x7F
-  0x4F,        -- LD C, A
-  0x2A,        -- LD A, (HL+)    ; b1
-  0xB7,        -- OR A
-  0x28, 0x0E,  -- JR Z, invalid (31 - 17 = 14 = 0x0E)
-  0xCB, 0x7F,  -- BIT 7, A
-  0x20, 0x0A,  -- JR NZ, invalid (31 - 21 = 10 = 0x0A)
-  0x47,        -- LD B, A        ; B = b1
-  0x0F,        -- RRCA           ; bit0 of b1 -> bit7 of A
-  0xE6, 0x80,  -- AND 0x80
-  0xB1,        -- OR C
-  0x4F,        -- LD C, A        ; C = (b0 & 0x7F) | ((b1 & 1) << 7)
-  0xCB, 0x38,  -- SRL B          ; B = b1 >> 1
-  0xB7,        -- OR A (Carry=0)
-  0xC9,        -- RET
-  0x01, 0xFF, 0xFF, -- invalid: LD BC, 0xFFFF
-  0x37,        -- SCF (Carry=1)
-  0xC9         -- RET
+  0x7C, 0xBA, 0x38, 0x06, 0x20, 0x50, 0x7D, 0xBB, 0x30, 0x4C,
+  0x2A, 0xCB, 0x7F, 0x20, 0x05, 0x4F, 0x06, 0x00, 0xB7, 0xC9,
+  0xE6, 0x7F, 0x4F,
+  0x7C, 0xBA, 0x38, 0x06, 0x20, 0x39, 0x7D, 0xBB, 0x30, 0x35,
+  0x2A, 0xB7, 0x28, 0x31, 0xCB, 0x7F, 0x20, 0x0A,
+  0x47, 0x0F, 0xE6, 0x80, 0xB1, 0x4F, 0xCB, 0x38, 0xB7, 0xC9,
+  0x47, 0x0F, 0xE6, 0x80, 0xB1, 0x4F, 0x78, 0xE6, 0x7F, 0xCB, 0x3F, 0x47,
+  0x7C, 0xBA, 0x38, 0x06, 0x20, 0x11, 0x7D, 0xBB, 0x30, 0x0D,
+  0x2A, 0xB7, 0x28, 0x09, 0xFE, 0x04, 0x30, 0x05, 0x0F, 0x0F, 0xB0, 0x47, 0xC9,
+  0x01, 0xFF, 0xFF, 0x37, 0xC9
 ]
 
-/-! ## WRAM Layout (0xC000..0xC03F) -/
+/-- Multi-page approval gate. Reads WRAM `0xC000` status, `0xC048` walletIsSigner,
+`0xC004` numIx, `0xC049` curPage, `0xC04A` maxViewed.
+`Carry=0` iff `status == 0x01 ∧ walletIsSigner == 1 ∧ numIx > 0 ∧
+curPage == numIx - 1 ∧ maxViewed == numIx - 1`. (38 bytes) -/
+def emitApprovalGate : List UInt8 := [
+  0xFA, 0x00, 0xC0, 0xFE, 0x01, 0x20, 0x1D,
+  0xFA, 0x48, 0xC0, 0xFE, 0x01, 0x20, 0x16,
+  0xFA, 0x04, 0xC0, 0xB7, 0x28, 0x10,
+  0x47, 0x05,
+  0xFA, 0x49, 0xC0, 0xB8, 0x20, 0x08,
+  0xFA, 0x4A, 0xC0, 0xB8, 0x20, 0x02,
+  0xB7, 0xC9,
+  0x37, 0xC9
+]
 
-def wramStatus   : Nat := 0xC000
-def wramVer      : Nat := 0xC001
-def wramNumSigs  : Nat := 0xC002
-def wramNumKeys  : Nat := 0xC003
-def wramNumIx    : Nat := 0xC004
-def wramProgKind : Nat := 0xC005
-def wramCfgMask  : Nat := 0xC006
-def wramCfgLen   : Nat := 0xC007
-def wramAmount   : Nat := 0xC008  -- 8 bytes u64 LE
-def wramToAddr   : Nat := 0xC010  -- 8 bytes
-def wramBh       : Nat := 0xC018  -- 8 bytes
-def wramScratch  : Nat := 0xC020  -- 8 bytes (SOL decimal subtraction)
-def wramMsgEnd   : Nat := 0xC028  -- 2 bytes u16 LE
-def wramKeysPtr  : Nat := 0xC02A  -- 2 bytes u16 LE
-def wramDataPtr  : Nat := 0xC02C  -- 2 bytes u16 LE
-def wramDataLen  : Nat := 0xC02E  -- 2 bytes u16 LE
-def wramProgIdx  : Nat := 0xC030  -- 1 byte
-def wramNAccts   : Nat := 0xC031  -- 1 byte
-def wramAcctsPtr : Nat := 0xC032  -- 2 bytes u16 LE
-def wramFmtBuf   : Nat := 0xC034  -- 12 bytes (formatted decimal tile IDs)
+/-! ## WRAM Layout (0xC000..0xC53F; 0xC100..0xC13F & 0xC540..0xDF7F reserved for Step 2) -/
 
-/-! ## Crisp 8x8 1bpp Bitmap Font (54 tiles, tile 1..10='0'..'9', 11..16='A'..'F') -/
+def wramStatus         : Nat := 0xC000
+def wramVer            : Nat := 0xC001
+def wramNumSigs        : Nat := 0xC002
+def wramNumKeys        : Nat := 0xC003
+def wramNumIx          : Nat := 0xC004
+def wramProgKind       : Nat := 0xC005
+def wramCfgMask        : Nat := 0xC006
+def wramCfgLen         : Nat := 0xC007
+def wramAmount         : Nat := 0xC008  -- 8 bytes u64 LE (active page)
+def wramToAddr         : Nat := 0xC010  -- 8 bytes (active page)
+def wramBh             : Nat := 0xC018  -- 8 bytes
+def wramScratch        : Nat := 0xC020  -- 8 bytes (decimal formatter scratch)
+def wramMsgEnd         : Nat := 0xC028  -- 2 bytes u16 LE
+def wramKeysPtr        : Nat := 0xC02A  -- 2 bytes u16 LE
+def wramCursor         : Nat := 0xC02C  -- 2 bytes u16 LE
+def wramIxHdrCur       : Nat := 0xC02E  -- 2 bytes u16 LE (V1/V2 ix header cursor)
+def wramFmtBuf         : Nat := 0xC034  -- 12 bytes
+def wramNumStatic      : Nat := 0xC040  -- 1 byte
+def wramNumAlt         : Nat := 0xC041  -- 1 byte
+def wramTotalKeys      : Nat := 0xC042  -- 2 bytes u16 LE (1..256)
+def wramNumRoSigned    : Nat := 0xC044  -- 1 byte
+def wramNumRoUnsigned  : Nat := 0xC045  -- 1 byte
+def wramCurIx          : Nat := 0xC046  -- 1 byte
+def wramAltRem         : Nat := 0xC047  -- 1 byte
+def wramWalletIsSigner : Nat := 0xC048  -- 1 byte
+def wramCurPage        : Nat := 0xC049  -- 1 byte
+def wramMaxViewed      : Nat := 0xC04A  -- 1 byte
+def wramHasDanger      : Nat := 0xC04B  -- 1 byte (sticky)
+def wramHasWarn        : Nat := 0xC04C  -- 1 byte (sticky)
+def wramActiveIxKind   : Nat := 0xC04D  -- 1 byte
+def wramAltBadge       : Nat := 0xC04E  -- 1 byte (active page)
+def wramActiveAltIdx   : Nat := 0xC04F  -- 1 byte (active page)
+def wramIxProgIdx      : Nat := 0xC050  -- 1 byte
+def wramIxNAccts       : Nat := 0xC051  -- 1 byte
+def wramIxAcctsPtr     : Nat := 0xC052  -- 2 bytes u16 LE
+def wramIxDataOff      : Nat := 0xC054  -- 2 bytes u16 LE
+def wramIxDataLen      : Nat := 0xC056  -- 2 bytes u16 LE
+def wramIxProgPtr      : Nat := 0xC058  -- 2 bytes u16 LE
+def wramIxKind         : Nat := 0xC05A  -- 1 byte
+def wramIxProgKind     : Nat := 0xC05B  -- 1 byte
+def wramIxRisk         : Nat := 0xC05C  -- 1 byte
+def wramIxAltBadge     : Nat := 0xC05D  -- 1 byte
+def wramIxAltIdx       : Nat := 0xC05E  -- 1 byte
+def wramActiveRisk     : Nat := 0xC05F  -- 1 byte
+def wramIxAmount       : Nat := 0xC060  -- 8 bytes
+def wramIxTo8          : Nat := 0xC068  -- 8 bytes
+def wramIxProgId8      : Nat := 0xC070  -- 8 bytes
+def wramActiveDataOff  : Nat := 0xC078  -- 2 bytes u16 LE
+def wramActiveDataLen  : Nat := 0xC07A  -- 2 bytes u16 LE
+def wramActiveProgId8  : Nat := 0xC07C  -- 8 bytes (0xC07C..0xC083)
+
+/-- 16 x 64-byte instruction summary slots at `0xC140..0xC53F`. -/
+def ixSlotBase : Nat := 0xC140
+def ixSlotSize : Nat := 64
+
+/-! ## Crisp 8x8 1bpp Bitmap Font -/
 
 private def parseGlyphRow (s : String) : UInt8 :=
   Id.run do
@@ -147,9 +193,7 @@ private def mkGlyph (rows : List String) : List UInt8 :=
   rows.map parseGlyphRow
 
 def fontTiles : List (List UInt8) := [
-  -- 0: ' '
   mkGlyph ["........","........","........","........","........","........","........","........"],
-  -- 1..10: '0'..'9'
   mkGlyph ["..####..",".##..##.",".##.###.",".####.#.",".###.##.",".##..##.","..####..","........"],
   mkGlyph ["...##...","..###...","...##...","...##...","...##...","...##...",".######.","........"],
   mkGlyph ["..####..",".##..##.",".....##.","...###..","..##....",".##.....",".######.","........"],
@@ -160,7 +204,6 @@ def fontTiles : List (List UInt8) := [
   mkGlyph [".######.",".....##.","....##..","...##...","..##....","..##....","..##....","........"],
   mkGlyph ["..####..",".##..##.",".##..##.","..####..",".##..##.",".##..##.","..####..","........"],
   mkGlyph ["..####..",".##..##.",".##..##.","..#####.",".....##.",".##..##.","..####..","........"],
-  -- 11..36: 'A'..'Z'
   mkGlyph ["..####..",".##..##.",".##..##.",".######.",".##..##.",".##..##.",".##..##.","........"],
   mkGlyph [".#####..",".##..##.",".##..##.",".#####..",".##..##.",".##..##.",".#####..","........"],
   mkGlyph ["..####..",".##..##.",".##.....",".##.....",".##.....",".##..##.","..####..","........"],
@@ -187,7 +230,6 @@ def fontTiles : List (List UInt8) := [
   mkGlyph [".##..##.",".##..##.","..####..","...##...","..####..",".##..##.",".##..##.","........"],
   mkGlyph [".##..##.",".##..##.","..####..","...##...","...##...","...##...","...##...","........"],
   mkGlyph [".######.",".....##.","....##..","...##...","..##....",".##.....",".######.","........"],
-  -- 37..45: ':' '-' '.' '(' ')' '[' ']' '!' '/'
   mkGlyph ["........","...##...","...##...","........","...##...","...##...","........","........"],
   mkGlyph ["........","........","........",".######.","........","........","........","........"],
   mkGlyph ["........","........","........","........","........","...##...","...##...","........"],
@@ -197,7 +239,6 @@ def fontTiles : List (List UInt8) := [
   mkGlyph ["..####..","....##..","....##..","....##..","....##..","....##..","..####..","........"],
   mkGlyph ["...##...","...##...","...##...","...##...","...##...","........","...##...","........"],
   mkGlyph [".....##.","....##..","...##...","...##...","..##....",".##.....","##......","........"],
-  -- 46..53: box drawing (TL, TR, BL, BR, H, V, TeeL, TeeR)
   mkGlyph ["........","........","...#####","..##....","..##....","..##....","..##....","..##...."],
   mkGlyph ["........","........","#####...","....##..","....##..","....##..","....##..","....##.."],
   mkGlyph ["..##....","..##....","..##....","..##....","..##....","...#####","........","........"],
@@ -205,7 +246,9 @@ def fontTiles : List (List UInt8) := [
   mkGlyph ["........","........","########","........","........","........","........","........"],
   mkGlyph ["...##...","...##...","...##...","...##...","...##...","...##...","...##...","...##..."],
   mkGlyph ["..##....","..##....","..######","..##....","..##....","..##....","..##....","..##...."],
-  mkGlyph ["....##..","....##..","######..","....##..","....##..","....##..","....##..","....##.."]
+  mkGlyph ["....##..","....##..","######..","....##..","....##..","....##..","....##..","....##.."],
+  mkGlyph [".##.....","..##....","...##...","....##..","...##...","..##....",".##.....","........"], -- 54: '>'
+  mkGlyph ["..##.##.","..##.##.",".#######","..##.##.",".#######","..##.##.","..##.##.","........"]  -- 55: '#'
 ]
 
 def tileTL : UInt8 := 46
@@ -230,6 +273,8 @@ def charToTile (c : Char) : UInt8 :=
   else if c == ']' then 43
   else if c == '!' then 44
   else if c == '/' then 45
+  else if c == '>' then 54
+  else if c == '#' then 55
   else 0
 
 def encodeStr (s : String) : List UInt8 :=
@@ -241,24 +286,35 @@ def encodeRawRow (l : UInt8) (inner : String) (r : UInt8) : List UInt8 :=
 def tilemapAddr (row col : Nat) : Nat :=
   0x9800 + row * 32 + col
 
-/-- 8-byte LE powers of 10 from 10^12 (1000 SOL) down to 10^5 (0.0001 SOL). -/
+/-- 8-byte LE powers of 10 from 10^12 down to 10^5. -/
 def pow10Lamports : List UInt8 :=
   let vals : List UInt64 := [
-    1000000000000, -- 1000.0000 SOL
-    100000000000,  --  100.0000 SOL
-    10000000000,   --   10.0000 SOL
-    1000000000,    --    1.0000 SOL
-    100000000,     --    0.1000 SOL
-    10000000,      --    0.0100 SOL
-    1000000,       --    0.0010 SOL
-    100000         --    0.0001 SOL
+    1000000000000, 100000000000, 10000000000, 1000000000,
+    100000000, 10000000, 1000000, 100000
   ]
   vals.foldl (fun acc v =>
     let bytes := (List.range 8).map (fun i => UInt8.ofNat ((v.toNat >>> (i * 8)) &&& 0xFF))
     acc ++ bytes) []
 
-/-! ## Complete Clear-Signer Main Program Builder (at 0x0200) -/
+/-! ## Complete Clear-Signer Main Program Builder (at 0x02A0) -/
 
+private def ldDE (addr : Nat) (b : Builder) : Builder :=
+  b.emit (0xFA :: u16le addr) |>.emit [0x5F] |>.emit (0xFA :: u16le (addr + 1)) |>.emit [0x57]
+
+private def ldHL (addr : Nat) (b : Builder) : Builder :=
+  b.emit (0xFA :: u16le addr) |>.emit [0x6F] |>.emit (0xFA :: u16le (addr + 1)) |>.emit [0x67]
+
+private def stHL (addr : Nat) (b : Builder) : Builder :=
+  b.emit [0x7D] |>.emit (0xEA :: u16le addr) |>.emit [0x7C] |>.emit (0xEA :: u16le (addr + 1))
+
+private def ldBC (addr : Nat) (b : Builder) : Builder :=
+  b.emit (0xFA :: u16le addr) |>.emit [0x4F] |>.emit (0xFA :: u16le (addr + 1)) |>.emit [0x47]
+
+private def stBC (addr : Nat) (b : Builder) : Builder :=
+  b.emit [0x79] |>.emit (0xEA :: u16le addr) |>.emit [0x78] |>.emit (0xEA :: u16le (addr + 1))
+
+/-- Boot, clear WRAM 0xC000..0xC083, validate txLen (4..16384), compute wramMsgEnd,
+and dispatch transaction version via `addrVersionDispatch`. -/
 private def emitMainHeader (b0 : Builder) : Builder :=
   b0
     |>.emit [0xF3]
@@ -266,29 +322,35 @@ private def emitMainHeader (b0 : Builder) : Builder :=
     |>.emit [0x3E, 0xE4, 0xE0, 0x47]
     |>.emit [0xAF, 0xE0, 0x42, 0xE0, 0x43]
     |>.emit [0x3E, 0x91, 0xE0, 0x40]
+    -- Clear WRAM 0xC000..0xC083 (132 bytes)
     |>.emit (0x21 :: u16le wramStatus)
-    |>.emit [0x06, 0x40, 0xAF]
+    |>.emit [0x06, 132, 0xAF]
     |>.lbl "clr_wram"
     |>.emit [0x22, 0x05]
     |>.jrNZ "clr_wram"
     |>.emit [0x3E, 0xFF]
     |>.emit (0xEA :: u16le wramVer)
     |>.emit (0xEA :: u16le wramProgKind)
+    -- Load DE = txLen at 0x3FFE; require 4 <= txLen <= 0x4000
     |>.emit (0x21 :: u16le addrTxLen)
-    |>.emit [0x2A, 0x4F, 0x2A, 0x47]
-    |>.emit [0x78, 0xB1]
-    |>.jpZ "mark_invalid"
-    |>.emit [0x78, 0xFE, 0x41]
-    |>.jpNC "mark_invalid"
-    |>.emit [0x78, 0xFE, 0x40]
-    |>.jrNZ "len_ok"
-    |>.emit [0x79, 0xB7]
+    |>.emit [0x2A, 0x5F, 0x7E, 0x57]          -- E = lo, D = hi
+    |>.emit [0x7A, 0xB7]                      -- hi == 0?
+    |>.jrNZ "len_hi_nz"
+    |>.emit [0x7B, 0xFE, 4]                   -- lo < 4?
+    |>.jpC "mark_invalid"
+    |>.jr "len_ok"
+    |>.lbl "len_hi_nz"
+    |>.emit [0x7A, 0xFE, 0x40]
+    |>.jrC "len_ok"
+    |>.jpNZ "mark_invalid"
+    |>.emit [0x7B, 0xB7]
     |>.jpNZ "mark_invalid"
     |>.lbl "len_ok"
-    |>.emit [0x79]
-    |>.emit (0xEA :: u16le wramMsgEnd)
-    |>.emit [0x78, 0xC6, 0x40]
-    |>.emit (0xEA :: u16le (wramMsgEnd + 1))
+    -- wramMsgEnd = 0x4000 + txLen
+    |>.emit (0x21 :: u16le addrTxPayload)
+    |>.emit [0x19]                            -- HL = 0x4000 + DE
+    |> stHL wramMsgEnd
+    -- Classify version via verified routine @ 0x0160
     |>.emit (0xFA :: u16le addrTxPayload)
     |>.callAddr addrVersionDispatch
     |>.jpC "mark_invalid"
@@ -296,232 +358,401 @@ private def emitMainHeader (b0 : Builder) : Builder :=
     |>.emit [0xFE, 0x02]
     |>.jpNC "parse_v1v2"
 
+/-- Parse Legacy (ver=0) and V0 (ver=1) headers, static keys, blockhash, and numIx. -/
 private def emitParseLegacyV0 (b0 : Builder) : Builder :=
   b0
     |>.emit (0x21 :: u16le addrTxPayload)
-    |>.emit [0xB7]
-    |>.jrZ "leg_hdr"
-    |>.emit [0x23]
+    |>.emit (0xFA :: u16le wramVer)
+    |>.emit [0xFE, 1]
+    |>.jrNZ "leg_hdr"
+    |>.emit [0x23]                            -- skip 0x80 prefix for V0
     |>.lbl "leg_hdr"
-    |>.emit [0x2A]
+    -- CheckedAdvance 3 bytes for header (numReqSigs, numRoSigned, numRoUnsigned)
+    |>.emit [0x01, 3, 0]
+    |> ldDE wramMsgEnd
+    |>.emit [0xE5]                            -- save hdr start
+    |>.callAddr addrCheckedAdvance
+    |>.jpC "pop_invalid"
+    |>.emit [0xE1]                            -- HL = hdr start (known +3 <= msgEnd)
+    |>.emit [0x2A]                            -- A = numReqSigs, HL++
     |>.emit (0xEA :: u16le wramNumSigs)
-    |>.emit [0x23, 0x23]
+    |>.emit [0xB7]                            -- numReqSigs == 0 -> invalid
+    |>.jpZ "mark_invalid"
+    |>.emit [0x47]                            -- B = numReqSigs
+    |>.emit [0x2A]                            -- A = numRoSigned, HL++
+    |>.emit (0xEA :: u16le wramNumRoSigned)
+    |>.emit [0x5F]                            -- E = numRoSigned
+    |>.emit [0x78, 0xBB]                      -- CP numReqSigs, numRoSigned (C iff numReqSigs < numRoSigned)
+    |>.jpC "mark_invalid"
+    |>.emit [0x2A]                            -- A = numRoUnsigned, HL++
+    |>.emit (0xEA :: u16le wramNumRoUnsigned)
+    -- Decode compact-u16 numStaticKeys (require 1..255)
+    |> ldDE wramMsgEnd
     |>.callAddr addrCompactU16
     |>.jpC "mark_invalid"
-    |>.emit [0x78, 0xB7]
+    |>.emit [0x78, 0xB7]                      -- hi != 0 -> invalid (>255)
     |>.jpNZ "mark_invalid"
-    |>.emit [0x79, 0xB7]
+    |>.emit [0x79, 0xB7]                      -- lo == 0 -> invalid
     |>.jpZ "mark_invalid"
+    |>.emit [0x79]
+    |>.emit (0xEA :: u16le wramNumStatic)
     |>.emit (0xEA :: u16le wramNumKeys)
-    |>.emit [0x7D]
-    |>.emit (0xEA :: u16le wramKeysPtr)
-    |>.emit [0x7C]
-    |>.emit (0xEA :: u16le (wramKeysPtr + 1))
-    |>.emit [0x79]
-    |>.callLbl "hl_add_32a"
-    |>.callLbl "check_hl_lt_end"
+    |>.emit (0xEA :: u16le wramTotalKeys)     -- totalKeys = numStatic (hi=0)
+    -- Check numReqSigs + numRoUnsigned <= numStatic (no 8-bit overflow)
+    |>.emit (0xFA :: u16le wramNumSigs)
+    |>.emit [0x47]
+    |>.emit (0xFA :: u16le wramNumRoUnsigned)
+    |>.emit [0x80]                            -- A = numSigs + numRoUnsigned
+    |>.jpC "mark_invalid"                     -- overflow > 255 > numStatic
+    |>.emit [0x47]                            -- B = sum
+    |>.emit (0xFA :: u16le wramNumStatic)
+    |>.emit [0xB8]                            -- numStatic < sum -> Carry
     |>.jpC "mark_invalid"
-    |>.emit [0xE5]
+    -- Save keysPtr = HL; advance by numStatic * 32 via addrCheckedAdvance
+    |> stHL wramKeysPtr
+    |>.emit [0xE5]                            -- save HL = keysPtr
+    |>.emit (0xFA :: u16le wramNumStatic)
+    |>.emit [0x6F, 0x26, 0x00]                -- HL = numStatic
+    |>.emit [0x29, 0x29, 0x29, 0x29, 0x29]    -- HL = numStatic * 32
+    |>.emit [0x44, 0x4D]                      -- BC = numStatic * 32
+    |>.emit [0xE1]                            -- HL = keysPtr
+    |> ldDE wramMsgEnd
+    |>.callAddr addrCheckedAdvance
+    |>.jpC "mark_invalid"
+    -- HL now points to 32-byte blockhash; check +32 <= msgEnd, copy 8B to wramBh
+    |>.emit [0xE5]                            -- save bhPtr
+    |>.emit [0x01, 32, 0]
+    |> ldDE wramMsgEnd
+    |>.callAddr addrCheckedAdvance
+    |>.jpC "pop_invalid"
+    |> stHL wramCursor                        -- save cursor after blockhash
+    |>.emit [0xE1]                            -- HL = bhPtr
     |>.emit (0x11 :: u16le wramBh)
-    |>.emit [0x06, 0x08]
+    |>.emit [0x06, 8]
     |>.callLbl "copy_hl_de_b"
-    |>.emit [0xE1]
-    |>.emit (0x11 :: u16le 32)
-    |>.emit [0x19]
-    |>.callLbl "check_hl_lt_end"
-    |>.jpC "mark_invalid"
+    -- Decode compact-u16 numIx (require 1..16)
+    |> ldHL wramCursor
+    |> ldDE wramMsgEnd
     |>.callAddr addrCompactU16
     |>.jpC "mark_invalid"
     |>.emit [0x78, 0xB7]
     |>.jpNZ "mark_invalid"
     |>.emit [0x79, 0xB7]
     |>.jpZ "mark_invalid"
+    |>.emit [0x79, 0xFE, 17]                  -- numIx < 17
+    |>.jpNC "mark_invalid"
+    |>.emit [0x79]
     |>.emit (0xEA :: u16le wramNumIx)
-    |>.callLbl "check_hl_lt_end"
-    |>.jpC "mark_invalid"
-    |>.emit [0x2A]
-    |>.emit (0xEA :: u16le wramProgIdx)
-    |>.callAddr addrCompactU16
-    |>.jpC "mark_invalid"
-    |>.emit [0x78, 0xB7]
-    |>.jpNZ "mark_invalid"
-    |>.emit [0x79]
-    |>.emit (0xEA :: u16le wramNAccts)
-    |>.emit [0x7D]
-    |>.emit (0xEA :: u16le wramAcctsPtr)
-    |>.emit [0x7C]
-    |>.emit (0xEA :: u16le (wramAcctsPtr + 1))
-    |>.emit [0x58, 0x59, 0x19]
-    |>.callLbl "check_hl_lt_end"
-    |>.jpC "mark_invalid"
-    |>.callAddr addrCompactU16
-    |>.jpC "mark_invalid"
-    |>.emit [0x79]
-    |>.emit (0xEA :: u16le wramDataLen)
-    |>.emit [0x78]
-    |>.emit (0xEA :: u16le (wramDataLen + 1))
-    |>.emit [0x7D]
-    |>.emit (0xEA :: u16le wramDataPtr)
-    |>.emit [0x7C]
-    |>.emit (0xEA :: u16le (wramDataPtr + 1))
-    |>.emit [0x50, 0x59, 0x19]
-    |>.callLbl "check_hl_le_end"
-    |>.jpC "mark_invalid"
-    |>.jp "recognize_ix0"
+    |> stHL wramCursor                        -- cursor at first instruction
+    |>.jp "check_wallet"
 
-private def emitParseV1V2 (b0 : Builder) : Builder :=
-  b0
+    -- Parse V1 (0x81) and V2 PQ (0x82) header, configMask, blockhash, keys, cfgVals, ixHeaders
     |>.lbl "parse_v1v2"
-    |>.emit (0xFA :: u16le addrTxLen)
-    |>.emit [0xFE, 42]
-    |>.jrNC "v12_len_ok"
+    -- Require txLen >= 42
     |>.emit (0xFA :: u16le (addrTxLen + 1))
     |>.emit [0xB7]
-    |>.jpZ "mark_invalid"
+    |>.jrNZ "v12_len_ok"
+    |>.emit (0xFA :: u16le addrTxLen)
+    |>.emit [0xFE, 42]
+    |>.jpC "mark_invalid"
     |>.lbl "v12_len_ok"
-    |>.emit (0xFA :: u16le (addrTxPayload + 1))
+    |>.emit (0x21 :: u16le (addrTxPayload + 1))
+    |>.emit [0x2A]                            -- numReqSigs
     |>.emit (0xEA :: u16le wramNumSigs)
-    |>.emit (0xFA :: u16le (addrTxPayload + 4))
+    |>.emit [0xB7]
+    |>.jpZ "mark_invalid"
+    |>.emit [0x47]
+    |>.emit [0x2A]                            -- numRoSigned
+    |>.emit (0xEA :: u16le wramNumRoSigned)
+    |>.emit [0x5F]
+    |>.emit [0x78, 0xBB]                      -- numReqSigs < numRoSigned?
+    |>.jpC "mark_invalid"
+    |>.emit [0x2A]                            -- numRoUnsigned
+    |>.emit (0xEA :: u16le wramNumRoUnsigned)
+    -- Validate 4-byte configMask at addrTxPayload + 4 via verified routine @ 0x0180
+    |>.emit [0x7E]                            -- m0 = (HL)
     |>.emit (0xEA :: u16le wramCfgMask)
-    |>.emit (0x21 :: u16le (addrTxPayload + 4))
     |>.callAddr addrConfigMaskCheck
     |>.jpC "mark_invalid"
     |>.emit (0xEA :: u16le wramCfgLen)
+    -- HL now at addrTxPayload + 8 (blockhash); copy 8 bytes to wramBh
     |>.emit (0x11 :: u16le wramBh)
-    |>.emit [0x06, 0x08]
+    |>.emit [0x06, 8]
     |>.callLbl "copy_hl_de_b"
+    -- Read numIx at +40, numKeys at +41
     |>.emit (0xFA :: u16le (addrTxPayload + 40))
     |>.emit [0xB7]
     |>.jpZ "mark_invalid"
+    |>.emit [0xFE, 17]
+    |>.jpNC "mark_invalid"
     |>.emit (0xEA :: u16le wramNumIx)
     |>.emit (0xFA :: u16le (addrTxPayload + 41))
     |>.emit [0xB7]
     |>.jpZ "mark_invalid"
+    |>.emit (0xEA :: u16le wramNumStatic)
     |>.emit (0xEA :: u16le wramNumKeys)
-    |>.emit (0x21 :: u16le (addrTxPayload + 42))
-    |>.emit [0x7D]
-    |>.emit (0xEA :: u16le wramKeysPtr)
-    |>.emit [0x7C]
-    |>.emit (0xEA :: u16le (wramKeysPtr + 1))
-    |>.emit (0xFA :: u16le wramNumKeys)
-    |>.callLbl "hl_add_32a"
-    |>.emit [0x16, 0x00]
-    |>.emit (0xFA :: u16le wramCfgLen)
-    |>.emit [0x5F, 0x19]
-    |>.callLbl "check_hl_lt_end"
+    |>.emit (0xEA :: u16le wramTotalKeys)
+    -- Check numReqSigs + numRoUnsigned <= numStatic
+    |>.emit (0xFA :: u16le wramNumSigs)
+    |>.emit [0x47]
+    |>.emit (0xFA :: u16le wramNumRoUnsigned)
+    |>.emit [0x80]
     |>.jpC "mark_invalid"
+    |>.emit [0x47]
+    |>.emit (0xFA :: u16le wramNumStatic)
+    |>.emit [0xB8]
+    |>.jpC "mark_invalid"
+    -- keysPtr = addrTxPayload + 42
+    |>.emit (0x21 :: u16le (addrTxPayload + 42))
+    |> stHL wramKeysPtr
+    -- Advance by numStatic * 32
+    |>.emit [0xE5]
+    |>.emit (0xFA :: u16le wramNumStatic)
+    |>.emit [0x6F, 0x26, 0x00]
+    |>.emit [0x29, 0x29, 0x29, 0x29, 0x29]
+    |>.emit [0x44, 0x4D]                      -- BC = numStatic * 32
+    |>.emit [0xE1]                            -- HL = keysPtr
+    |> ldDE wramMsgEnd
+    |>.callAddr addrCheckedAdvance
+    |>.jpC "mark_invalid"
+    -- Advance by cfgLen
+    |>.emit (0xFA :: u16le wramCfgLen)
+    |>.emit [0x4F, 0x06, 0x00]                -- BC = cfgLen
+    |> ldDE wramMsgEnd
+    |>.callAddr addrCheckedAdvance
+    |>.jpC "mark_invalid"
+    -- HL now points to ixHeaders (numIx * 4 bytes)
+    |> stHL wramIxHdrCur
     |>.emit [0xE5]
     |>.emit (0xFA :: u16le wramNumIx)
-    |>.emit [0x5F, 0x16, 0x00]
-    |>.emit [0xCB, 0x23, 0xCB, 0x12]
-    |>.emit [0xCB, 0x23, 0xCB, 0x12]
-    |>.emit [0x19]
-    |>.callLbl "check_hl_le_end"
-    |>.jpC "pop_invalid"
-    |>.emit [0x7D]
-    |>.emit (0xEA :: u16le wramAcctsPtr)
-    |>.emit [0x7C]
-    |>.emit (0xEA :: u16le (wramAcctsPtr + 1))
-    |>.emit [0x54, 0x5D]
-    |>.emit [0xE1]
-    |>.emit [0x2A]
-    |>.emit (0xEA :: u16le wramProgIdx)
-    |>.emit [0x2A]
-    |>.emit (0xEA :: u16le wramNAccts)
-    |>.emit [0x47]
-    |>.emit [0x2A]
-    |>.emit (0xEA :: u16le wramDataLen)
-    |>.emit [0x2A]
-    |>.emit (0xEA :: u16le (wramDataLen + 1))
-    |>.emit [0x62, 0x6B]
-    |>.emit [0x16, 0x00, 0x58, 0x19]
-    |>.emit [0x7D]
-    |>.emit (0xEA :: u16le wramDataPtr)
-    |>.emit [0x7C]
-    |>.emit (0xEA :: u16le (wramDataPtr + 1))
-    |>.emit (0xFA :: u16le wramDataLen)
-    |>.emit [0x5F]
-    |>.emit (0xFA :: u16le (wramDataLen + 1))
-    |>.emit [0x57, 0x19]
-    |>.callLbl "check_hl_le_end"
+    |>.emit [0x6F, 0x26, 0x00]
+    |>.emit [0x29, 0x29]                      -- HL = numIx * 4
+    |>.emit [0x44, 0x4D]                      -- BC = numIx * 4
+    |>.emit [0xE1]                            -- HL = ixHdrStart
+    |> ldDE wramMsgEnd
+    |>.callAddr addrCheckedAdvance
     |>.jpC "mark_invalid"
+    |> stHL wramCursor                        -- cursor at first ix payload
+    |>.jp "check_wallet"
 
-private def emitRecognizeIx (b0 : Builder) : Builder :=
+/-- Check if walletPubkey matches ANY required signer key in keys[0..numSigs-1],
+then parse all `numIx` instructions, V0 ALTs, exact end, and all account indices. -/
+private def emitWalletAndParseLoop (b0 : Builder) : Builder :=
   b0
-    |>.lbl "recognize_ix0"
-    |>.emit (0xFA :: u16le wramNumKeys)
-    |>.emit [0x47]
-    |>.emit (0xFA :: u16le wramProgIdx)
-    |>.emit [0xB8]
-    |>.jpNC "mark_invalid"
-    |>.callLbl "load_keys_ptr_hl"
-    |>.emit (0xFA :: u16le wramProgIdx)
-    |>.callLbl "hl_add_32a"
-    |>.emit [0xE5]
-    |>.emit [0x06, 32, 0xAF]
-    |>.lbl "chk_sys_loop"
-    |>.emit [0xB6, 0x23, 0x05]
-    |>.jrNZ "chk_sys_loop"
-    |>.emit [0xE1]
-    |>.emit [0xB7]
-    |>.jrNZ "chk_spl"
-    |>.emit (0xFA :: u16le wramNAccts)
-    |>.emit [0xFE, 2]
-    |>.jrC "set_custom"
-    |>.emit (0xFA :: u16le (wramDataLen + 1))
-    |>.emit [0xB7]
-    |>.jrNZ "set_custom"
-    |>.emit (0xFA :: u16le wramDataLen)
-    |>.emit [0xFE, 12]
-    |>.jrNZ "set_custom"
-    |>.callLbl "load_data_ptr_hl"
-    |>.emit [0x2A, 0xFE, 2]
-    |>.jrNZ "set_custom"
-    |>.emit [0x2A, 0xB6, 0x23, 0xB6, 0x23]
-    |>.jrNZ "set_custom"
-    |>.emit [0x3E, 0x01]
-    |>.emit (0xEA :: u16le wramProgKind)
-    |>.emit (0x11 :: u16le wramAmount)
-    |>.emit [0x06, 0x08]
-    |>.callLbl "copy_hl_de_b"
-    |>.callLbl "copy_to_acct1"
-    |>.jp "parse_ready"
-    |>.lbl "chk_spl"
-    |>.emit [0xE5]
-    |>.ldDE_lbl "spl_prog_id"
+    |>.lbl "check_wallet"
+    |> ldHL wramKeysPtr
+    |>.emit (0xFA :: u16le wramNumSigs)
+    |>.emit [0x4F]                            -- C = remaining signer keys
+    |>.lbl "wal_loop"
+    |>.emit [0xC5, 0xE5]                      -- push BC, HL
+    |>.emit (0x11 :: u16le addrWalletPubkey)
     |>.emit [0x06, 32]
-    |>.lbl "chk_spl_loop"
-    |>.emit [0x1A, 0xBE]
-    |>.jrNZ "chk_spl_miss"
-    |>.emit [0x23, 0x13, 0x05]
-    |>.jrNZ "chk_spl_loop"
-    |>.emit [0xE1]
-    |>.emit (0xFA :: u16le wramNAccts)
-    |>.emit [0xFE, 3]
-    |>.jrC "set_custom"
-    |>.emit (0xFA :: u16le (wramDataLen + 1))
-    |>.emit [0xB7]
-    |>.jrNZ "set_custom"
-    |>.emit (0xFA :: u16le wramDataLen)
-    |>.emit [0xFE, 9]
-    |>.jrNZ "set_custom"
-    |>.callLbl "load_data_ptr_hl"
-    |>.emit [0x2A, 0xFE, 3]
-    |>.jrNZ "set_custom"
-    |>.emit [0x3E, 0x02]
-    |>.emit (0xEA :: u16le wramProgKind)
-    |>.emit (0x11 :: u16le wramAmount)
-    |>.emit [0x06, 0x08]
-    |>.callLbl "copy_hl_de_b"
-    |>.callLbl "copy_to_acct1"
-    |>.jp "parse_ready"
-    |>.lbl "chk_spl_miss"
-    |>.emit [0xE1]
-    |>.lbl "set_custom"
+    |>.callLbl "cmp_hl_de_b"
+    |>.emit [0xE1, 0xC1]                      -- pop HL, BC
+    |>.jrNC "wal_found"
+    |>.emit [0x11, 32, 0, 0x19]               -- HL += 32
+    |>.emit [0x0D]                            -- DEC C
+    |>.jrNZ "wal_loop"
+    |>.emit [0xAF]                            -- not found -> 0
+    |>.jr "wal_store"
+    |>.lbl "wal_found"
+    |>.emit [0x3E, 0x01]
+    |>.lbl "wal_store"
+    |>.emit (0xEA :: u16le wramWalletIsSigner)
+
+    -- Loop ix = 0 .. numIx - 1
     |>.emit [0xAF]
-    |>.emit (0xEA :: u16le wramProgKind)
-    |>.callLbl "copy_to_acct1"
-    |>.jp "parse_ready"
+    |>.emit (0xEA :: u16le wramCurIx)
+    |>.lbl "ix_loop"
+    |>.emit (0xFA :: u16le wramCurIx)
+    |>.emit [0x47]
+    |>.emit (0xFA :: u16le wramNumIx)
+    |>.emit [0xB8]
+    |>.jpZ "after_ix"
+    -- Dispatch Legacy/V0 vs V1/V2 instruction framing
+    |>.emit (0xFA :: u16le wramVer)
+    |>.emit [0xFE, 0x02]
+    |>.jpNC "ix_v12"
+
+    -- Legacy / V0 instruction: progIdx[1], compact(nAccts), accts[nAccts], compact(dLen), data[dLen]
+    |> ldHL wramCursor
+    |>.emit [0x01, 1, 0]
+    |> ldDE wramMsgEnd
+    |>.emit [0xE5]
+    |>.callAddr addrCheckedAdvance
+    |>.jpC "pop_invalid"
+    |>.emit [0xE1]
+    |>.emit [0x2A]                            -- A = progIdx, HL++
+    |>.emit (0xEA :: u16le wramIxProgIdx)
+    -- compact-u16 nAccts (< 256)
+    |> ldDE wramMsgEnd
+    |>.callAddr addrCompactU16
+    |>.jpC "mark_invalid"
+    |>.emit [0x78, 0xB7]
+    |>.jpNZ "mark_invalid"
+    |>.emit [0x79]
+    |>.emit (0xEA :: u16le wramIxNAccts)
+    |> stHL wramIxAcctsPtr
+    -- advance HL by nAccts (BC already = nAccts)
+    |> ldDE wramMsgEnd
+    |>.callAddr addrCheckedAdvance
+    |>.jpC "mark_invalid"
+    -- compact-u16 dataLen
+    |> ldDE wramMsgEnd
+    |>.callAddr addrCompactU16
+    |>.jpC "mark_invalid"
+    |> stBC wramIxDataLen
+    |> stHL wramIxDataOff
+    -- advance HL by dataLen (BC already = dataLen)
+    |> ldDE wramMsgEnd
+    |>.callAddr addrCheckedAdvance
+    |>.jpC "mark_invalid"
+    |> stHL wramCursor
+    |>.jp "ix_body"
+
+    -- V1 / V2 instruction: header 4B at wramIxHdrCur, payload at wramCursor
+    |>.lbl "ix_v12"
+    |> ldHL wramIxHdrCur
+    |>.emit [0x2A]
+    |>.emit (0xEA :: u16le wramIxProgIdx)
+    |>.emit [0x2A]
+    |>.emit (0xEA :: u16le wramIxNAccts)
+    |>.emit [0x2A]
+    |>.emit (0xEA :: u16le wramIxDataLen)
+    |>.emit [0x2A]
+    |>.emit (0xEA :: u16le (wramIxDataLen + 1))
+    |> stHL wramIxHdrCur
+    |> ldHL wramCursor
+    |> stHL wramIxAcctsPtr
+    |>.emit (0xFA :: u16le wramIxNAccts)
+    |>.emit [0x4F, 0x06, 0x00]
+    |> ldDE wramMsgEnd
+    |>.callAddr addrCheckedAdvance
+    |>.jpC "mark_invalid"
+    |> stHL wramIxDataOff
+    |> ldBC wramIxDataLen
+    |> ldDE wramMsgEnd
+    |>.callAddr addrCheckedAdvance
+    |>.jpC "mark_invalid"
+    |> stHL wramCursor
+
+    -- Common per-instruction validation, 32-byte program classification, and slot storage
+    |>.lbl "ix_body"
+    -- Reject progIdx >= numStatic (strict Solana V0 + Legacy + V1 + V2 rule)
+    |>.emit (0xFA :: u16le wramNumStatic)
+    |>.emit [0x47]                            -- B = numStatic
+    |>.emit (0xFA :: u16le wramIxProgIdx)     -- A = progIdx
+    |>.emit [0xB8]                            -- Carry iff progIdx < numStatic
+    |>.jpNC "mark_invalid"
+    -- wramIxProgPtr = wramKeysPtr + progIdx * 32
+    |>.emit [0x6F, 0x26, 0x00]
+    |>.emit [0x29, 0x29, 0x29, 0x29, 0x29]
+    |> ldDE wramKeysPtr
+    |>.emit [0x19]
+    |> stHL wramIxProgPtr
+    -- Copy first 8 bytes of progId -> wramIxProgId8
+    |>.emit (0x11 :: u16le wramIxProgId8)
+    |>.emit [0x06, 8]
+    |>.callLbl "copy_hl_de_b"
+    -- Classify program & instruction (sets wramIxKind, wramIxProgKind, wramIxRisk, wramIxAmount)
+    |>.callLbl "classify_ix"
+    -- Update sticky wramHasDanger / wramHasWarn
+    |>.emit (0xFA :: u16le wramIxRisk)
+    |>.emit [0xFE, 2]
+    |>.jrNZ "ix_not_danger"
+    |>.emit [0x3E, 1]
+    |>.emit (0xEA :: u16le wramHasDanger)
+    |>.jr "ix_to_calc"
+    |>.lbl "ix_not_danger"
+    |>.emit [0xFE, 1]
+    |>.jrNZ "ix_to_calc"
+    |>.emit [0x3E, 1]
+    |>.emit (0xEA :: u16le wramHasWarn)
+    -- Compute wramIxTo8: acct[1] pubkey[0..7] if nAccts >= 2 && acct[1] < numStatic, else progId8
+    |>.lbl "ix_to_calc"
+    |>.emit (0xFA :: u16le wramIxNAccts)
+    |>.emit [0xFE, 2]
+    |>.jrC "ix_to_prog"
+    |> ldHL wramIxAcctsPtr
+    |>.emit [0x23, 0x7E]                      -- A = acct[1]
+    |>.emit [0x4F]                            -- C = acct[1]
+    |>.emit (0xFA :: u16le wramNumStatic)
+    |>.emit [0x47]                            -- B = numStatic
+    |>.emit [0x79, 0xB8]                      -- Carry iff acct[1] < numStatic
+    |>.jrNC "ix_to_prog"
+    |>.emit [0x79, 0x6F, 0x26, 0x00]
+    |>.emit [0x29, 0x29, 0x29, 0x29, 0x29]    -- HL = acct[1] * 32
+    |> ldDE wramKeysPtr
+    |>.emit [0x19]
+    |>.emit (0x11 :: u16le wramIxTo8)
+    |>.emit [0x06, 8]
+    |>.callLbl "copy_hl_de_b"
+    |>.jr "ix_store_slot"
+    |>.lbl "ix_to_prog"
+    |>.emit (0x21 :: u16le wramIxProgId8)
+    |>.emit (0x11 :: u16le wramIxTo8)
+    |>.emit [0x06, 8]
+    |>.callLbl "copy_hl_de_b"
+    -- Store current ix summary into 64-byte slot at ixSlotBase + wramCurIx * 64
+    |>.lbl "ix_store_slot"
+    |>.emit (0xFA :: u16le wramCurIx)
+    |>.callLbl "calc_slot_hl"                 -- HL = 0xC140 + A * 64
+    |>.emit (0xFA :: u16le wramIxKind)        |>.emit [0x22] -- +0
+    |>.emit (0xFA :: u16le wramIxProgKind)    |>.emit [0x22] -- +1
+    |>.emit (0xFA :: u16le wramIxRisk)        |>.emit [0x22] -- +2
+    |>.emit [0xAF, 0x22]                                     -- +3 altBadge (filled in acct pass)
+    |>.emit (0xFA :: u16le wramIxNAccts)      |>.emit [0x22] -- +4
+    |>.emit (0xFA :: u16le wramIxAcctsPtr)    |>.emit [0x22] -- +5
+    |>.emit (0xFA :: u16le (wramIxAcctsPtr+1))|>.emit [0x22] -- +6
+    |>.emit [0xAF, 0x22]                                     -- +7 altIdx (filled in acct pass)
+    -- Copy +8..+15 amount, +16..+23 to8, +24..+31 progId8 (24 contiguous bytes from wramIxAmount!)
+    |>.emit [0x54, 0x5D]                      -- DE = slot + 8
+    |>.emit (0x21 :: u16le wramIxAmount)      -- HL = wramIxAmount (contiguous 24 B)
+    |>.emit [0x06, 24]
+    |>.callLbl "copy_hl_de_b"
+    -- DE now at slot + 32: store dataOff (2B) and dataLen (2B)
+    |>.emit [0x62, 0x6B]                      -- HL = DE = slot + 32
+    |>.emit (0xFA :: u16le wramIxDataOff)     |>.emit [0x22]
+    |>.emit (0xFA :: u16le (wramIxDataOff+1)) |>.emit [0x22]
+    |>.emit (0xFA :: u16le wramIxDataLen)     |>.emit [0x22]
+    |>.emit (0xFA :: u16le (wramIxDataLen+1)) |>.emit [0x22]
+    -- wramCurIx++
+    |>.emit (0xFA :: u16le wramCurIx)
+    |>.emit [0x3C]
+    |>.emit (0xEA :: u16le wramCurIx)
+    |>.jp "ix_loop"
+
+    -- After all instructions: if V0, parse ALTs; then verify exact end & validate all acct indices
+    |>.lbl "after_ix"
+    |>.emit (0xFA :: u16le wramVer)
+    |>.emit [0xFE, 0x01]
+    |>.jrNZ "check_exact_end"
+    |>.callLbl "parse_alts"
+    |>.jpC "mark_invalid"
+    |>.lbl "check_exact_end"
+    |> ldHL wramCursor
+    |> ldDE wramMsgEnd
+    |>.callAddr addrCheckExactEnd
+    |>.jpC "mark_invalid"
+    -- Validate every instruction's account indices < totalKeys and tag ALT refs
+    |>.callLbl "validate_all_accts"
+    |>.jpC "mark_invalid"
+    -- Load page 0 into active WRAM mirrors (0xC005, 0xC008..0xC017, 0xC04D..0xC04F)
+    |>.emit [0xAF]
+    |>.emit (0xEA :: u16le wramCurPage)
+    |>.emit (0xEA :: u16le wramMaxViewed)
+    |>.callLbl "load_active_slot"
+    -- Check walletIsSigner
+    |>.emit (0xFA :: u16le wramWalletIsSigner)
+    |>.emit [0xB7]
+    |>.jrZ "mark_not_signer"
+    |>.emit [0x3E, 0x01]
+    |>.emit (0xEA :: u16le wramStatus)
+    |>.jp "draw_screen"
+    |>.lbl "mark_not_signer"
+    |>.emit [0x3E, 0xEE]
+    |>.emit (0xEA :: u16le wramStatus)
+    |>.jp "draw_screen"
     |>.lbl "pop_invalid"
     |>.emit [0xE1]
     |>.lbl "mark_invalid"
@@ -529,29 +760,390 @@ private def emitRecognizeIx (b0 : Builder) : Builder :=
     |>.emit (0xEA :: u16le wramStatus)
     |>.emit [0x3E, 0xFF]
     |>.emit (0xEA :: u16le wramProgKind)
-    |>.jr "draw_screen"
-    |>.lbl "parse_ready"
-    |>.emit [0x3E, 0x01]
-    |>.emit (0xEA :: u16le wramStatus)
+    |>.emit (0xEA :: u16le wramActiveIxKind)
+    |>.jp "draw_screen"
 
-private def emitDrawFrameAndText (b0 : Builder) : Builder :=
+/-- Full 32-byte program ID classifier + instruction discriminator & amount extractor. -/
+private def emitClassifier (b0 : Builder) : Builder :=
+  b0
+    |>.lbl "classify_ix"
+    -- Zero wramIxAmount (8 B) and defaults
+    |>.emit (0x21 :: u16le wramIxAmount)
+    |>.emit [0x06, 8, 0xAF]
+    |>.lbl "cl_clr_amt"
+    |>.emit [0x22, 0x05]
+    |>.jrNZ "cl_clr_amt"
+    |>.emit [0xAF]
+    |>.emit (0xEA :: u16le wramIxProgKind)
+    |>.emit (0xEA :: u16le wramIxRisk)
+    -- 1. SystemProgram (32B)
+    |> ldHL wramIxProgPtr
+    |>.ldDE_lbl "sys_prog_id"
+    |>.emit [0x06, 32]
+    |>.callLbl "cmp_hl_de_b"
+    |>.jrC "cl_chk_spl"
+    -- SystemProgram: require dataLen >= 4 and data[1..3] == 0
+    |>.emit (0xFA :: u16le (wramIxDataLen + 1))
+    |>.emit [0xB7]
+    |>.jrNZ "cl_sys_len_ok"
+    |>.emit (0xFA :: u16le wramIxDataLen)
+    |>.emit [0xFE, 4]
+    |>.jpC "cl_unk"
+    |>.lbl "cl_sys_len_ok"
+    |> ldHL wramIxDataOff
+    |>.emit [0x2A, 0x4F]                      -- C = data[0], HL = data+1
+    |>.emit [0x2A, 0xB6, 0x23, 0xB6]          -- A = data[1] | data[2] | data[3]
+    |>.jpNZ "cl_unk"
+    |>.emit [0x79]
+    |>.emit [0xFE, 0] |>.jrNZ "cl_sys_1"
+    |>.emit [0x3E, 0] |>.jp "cl_set_safe"     -- CreateAccount
+    |>.lbl "cl_sys_1"
+    |>.emit [0xFE, 1] |>.jrNZ "cl_sys_2"
+    |>.emit [0x3E, 1] |>.jp "cl_set_danger"   -- Assign (DANGER)
+    |>.lbl "cl_sys_2"
+    |>.emit [0xFE, 2] |>.jrNZ "cl_sys_8"
+    -- System Transfer: progKindCompat=1, extract u64 at data+4 if dataLen >= 12
+    |>.emit [0x3E, 1] |>.emit (0xEA :: u16le wramIxProgKind)
+    |>.emit (0xFA :: u16le (wramIxDataLen + 1))
+    |>.emit [0xB7] |>.jrNZ "cl_sys_amt"
+    |>.emit (0xFA :: u16le wramIxDataLen)
+    |>.emit [0xFE, 12] |>.jrC "cl_sys_2_done"
+    |>.lbl "cl_sys_amt"
+    |> ldHL wramIxDataOff
+    |>.emit [0x23, 0x23, 0x23, 0x23]
+    |>.emit (0x11 :: u16le wramIxAmount)
+    |>.emit [0x06, 8]
+    |>.callLbl "copy_hl_de_b"
+    |>.lbl "cl_sys_2_done"
+    |>.emit [0x3E, 2] |>.jp "cl_set_safe"
+    |>.lbl "cl_sys_8"
+    |>.emit [0xFE, 8] |>.jpNZ "cl_unk"
+    |>.emit [0x3E, 3] |>.jp "cl_set_safe"     -- Allocate
+
+    -- 2. SPL Token / Token-2022 (32B)
+    |>.lbl "cl_chk_spl"
+    |> ldHL wramIxProgPtr
+    |>.ldDE_lbl "spl_prog_id"
+    |>.emit [0x06, 32]
+    |>.callLbl "cmp_hl_de_b"
+    |>.jrNC "cl_is_spl"
+    |> ldHL wramIxProgPtr
+    |>.ldDE_lbl "token2022_prog_id"
+    |>.emit [0x06, 32]
+    |>.callLbl "cmp_hl_de_b"
+    |>.jrC "cl_chk_cb"
+    |>.lbl "cl_is_spl"
+    |>.emit (0xFA :: u16le (wramIxDataLen + 1))
+    |>.emit [0xB7] |>.jrNZ "cl_spl_len_ok"
+    |>.emit (0xFA :: u16le wramIxDataLen)
+    |>.emit [0xB7] |>.jpZ "cl_unk"
+    |>.lbl "cl_spl_len_ok"
+    |> ldHL wramIxDataOff
+    |>.emit [0x7E]                            -- A = disc byte
+    |>.emit [0xFE, 3]  |>.jrZ "cl_spl_xfer"
+    |>.emit [0xFE, 12] |>.jrZ "cl_spl_xfer_chk"
+    |>.emit [0xFE, 4]  |>.jrZ "cl_spl_approve"
+    |>.emit [0xFE, 13] |>.jrZ "cl_spl_app_chk"
+    |>.emit [0xFE, 6]  |>.jrZ "cl_spl_auth"
+    |>.emit [0xFE, 9]  |>.jrZ "cl_spl_close"
+    |>.emit [0xFE, 8]  |>.jrZ "cl_spl_burn"
+    |>.emit [0xFE, 15] |>.jrZ "cl_spl_burn_chk"
+    |>.jp "cl_unk"
+    |>.lbl "cl_spl_xfer"
+    |>.emit [0x3E, 2] |>.emit (0xEA :: u16le wramIxProgKind)
+    |>.callLbl "copy_spl_amt"
+    |>.emit [0x3E, 4] |>.jp "cl_set_safe"
+    |>.lbl "cl_spl_xfer_chk"
+    |>.emit [0x3E, 2] |>.emit (0xEA :: u16le wramIxProgKind)
+    |>.callLbl "copy_spl_amt"
+    |>.emit [0x3E, 9] |>.jp "cl_set_safe"
+    |>.lbl "cl_spl_approve"
+    |>.callLbl "copy_spl_amt"
+    |>.emit [0x3E, 5] |>.jp "cl_set_danger"
+    |>.lbl "cl_spl_app_chk"
+    |>.callLbl "copy_spl_amt"
+    |>.emit [0x3E, 10] |>.jp "cl_set_danger"
+    |>.lbl "cl_spl_auth"
+    |>.emit [0x3E, 6] |>.jp "cl_set_danger"
+    |>.lbl "cl_spl_close"
+    |>.emit [0x3E, 8] |>.jp "cl_set_danger"
+    |>.lbl "cl_spl_burn"
+    |>.callLbl "copy_spl_amt"
+    |>.emit [0x3E, 7] |>.jp "cl_set_warn"
+    |>.lbl "cl_spl_burn_chk"
+    |>.callLbl "copy_spl_amt"
+    |>.emit [0x3E, 11] |>.jp "cl_set_warn"
+
+    -- 3. ComputeBudget (32B)
+    |>.lbl "cl_chk_cb"
+    |> ldHL wramIxProgPtr
+    |>.ldDE_lbl "compute_budget_id"
+    |>.emit [0x06, 32]
+    |>.callLbl "cmp_hl_de_b"
+    |>.jrC "cl_chk_memo"
+    |>.emit (0xFA :: u16le (wramIxDataLen + 1))
+    |>.emit [0xB7] |>.jrNZ "cl_cb_len_ok"
+    |>.emit (0xFA :: u16le wramIxDataLen)
+    |>.emit [0xB7] |>.jpZ "cl_unk"
+    |>.lbl "cl_cb_len_ok"
+    |> ldHL wramIxDataOff
+    |>.emit [0x7E]
+    |>.emit [0xFE, 1] |>.jrNZ "cl_cb2" |>.emit [0x3E, 12] |>.jp "cl_set_safe"
+    |>.lbl "cl_cb2"
+    |>.emit [0xFE, 2] |>.jrNZ "cl_cb3" |>.emit [0x3E, 13] |>.jp "cl_set_safe"
+    |>.lbl "cl_cb3"
+    |>.emit [0xFE, 3] |>.jrNZ "cl_cb4" |>.emit [0x3E, 14] |>.jp "cl_set_safe"
+    |>.lbl "cl_cb4"
+    |>.emit [0xFE, 4] |>.jpNZ "cl_unk" |>.emit [0x3E, 15] |>.jp "cl_set_safe"
+
+    -- 4. Memo V2 / Memo V1 (32B)
+    |>.lbl "cl_chk_memo"
+    |> ldHL wramIxProgPtr
+    |>.ldDE_lbl "memo_v2_id"
+    |>.emit [0x06, 32]
+    |>.callLbl "cmp_hl_de_b"
+    |>.jrC "cl_chk_memo1"
+    |>.emit [0x3E, 16] |>.jp "cl_set_safe"
+    |>.lbl "cl_chk_memo1"
+    |> ldHL wramIxProgPtr
+    |>.ldDE_lbl "memo_v1_id"
+    |>.emit [0x06, 32]
+    |>.callLbl "cmp_hl_de_b"
+    |>.jrC "cl_unk"
+    |>.emit [0x3E, 17] |>.jp "cl_set_safe"
+
+    -- Setters
+    |>.lbl "cl_unk"
+    |>.emit [0x3E, 0xFF]
+    |>.lbl "cl_set_danger"
+    |>.emit (0xEA :: u16le wramIxKind)
+    |>.emit [0x3E, 2]
+    |>.emit (0xEA :: u16le wramIxRisk)
+    |>.emit [0xC9]
+    |>.lbl "cl_set_warn"
+    |>.emit (0xEA :: u16le wramIxKind)
+    |>.emit [0x3E, 1]
+    |>.emit (0xEA :: u16le wramIxRisk)
+    |>.emit [0xC9]
+    |>.lbl "cl_set_safe"
+    |>.emit (0xEA :: u16le wramIxKind)
+    |>.emit [0xAF]
+    |>.emit (0xEA :: u16le wramIxRisk)
+    |>.emit [0xC9]
+
+    -- Helper: copy 8-byte SPL amount at data+1 if dataLen >= 9
+    |>.lbl "copy_spl_amt"
+    |>.emit (0xFA :: u16le (wramIxDataLen + 1))
+    |>.emit [0xB7] |>.jrNZ "csa_go"
+    |>.emit (0xFA :: u16le wramIxDataLen)
+    |>.emit [0xFE, 9] |>.jrNC "csa_go"
+    |>.emit [0xC9]
+    |>.lbl "csa_go"
+    |> ldHL wramIxDataOff
+    |>.emit [0x23]
+    |>.emit (0x11 :: u16le wramIxAmount)
+    |>.emit [0x06, 8]
+    |>.jp "copy_hl_de_b"
+
+/-- Parse V0 Address Lookup Tables, validate totalKeys <= 256, validate all ix acct indices,
+and provide slot/memory helpers. -/
+private def emitAltsAndHelpers (b0 : Builder) : Builder :=
+  b0
+    |>.lbl "parse_alts"
+    |> ldHL wramCursor
+    |> ldDE wramMsgEnd
+    |>.callAddr addrCompactU16
+    |>.jpC "alts_fail"
+    |>.emit [0x78, 0xB7]                      -- numAlts <= 255
+    |>.jpNZ "alts_fail"
+    |>.emit [0x79]
+    |>.emit (0xEA :: u16le wramAltRem)
+    |> stHL wramCursor
+    |>.lbl "alts_loop"
+    |>.emit (0xFA :: u16le wramAltRem)
+    |>.emit [0xB7]
+    |>.jrZ "alts_ok"
+    |>.emit [0x3D]
+    |>.emit (0xEA :: u16le wramAltRem)
+    -- Skip 32-byte ALT pubkey
+    |> ldHL wramCursor
+    |>.emit [0x01, 32, 0]
+    |> ldDE wramMsgEnd
+    |>.callAddr addrCheckedAdvance
+    |>.jpC "alts_fail"
+    -- Writable indices compact-u16 + bytes
+    |> ldDE wramMsgEnd
+    |>.callAddr addrCompactU16
+    |>.jpC "alts_fail"
+    |>.callLbl "add_alt_keys_bc"
+    |>.jpC "alts_fail"
+    |> ldDE wramMsgEnd
+    |>.callAddr addrCheckedAdvance
+    |>.jpC "alts_fail"
+    -- Readonly indices compact-u16 + bytes
+    |> ldDE wramMsgEnd
+    |>.callAddr addrCompactU16
+    |>.jpC "alts_fail"
+    |>.callLbl "add_alt_keys_bc"
+    |>.jpC "alts_fail"
+    |> ldDE wramMsgEnd
+    |>.callAddr addrCheckedAdvance
+    |>.jpC "alts_fail"
+    |> stHL wramCursor
+    |>.jp "alts_loop"
+    |>.lbl "alts_ok"
+    |>.emit [0xB7, 0xC9]                      -- Carry=0
+    |>.lbl "alts_fail"
+    |>.emit [0x37, 0xC9]                      -- Carry=1
+
+    -- Add BC to 16-bit wramTotalKeys & wramNumAlt; fail (Carry=1) if totalKeys > 256. Preserves HL, BC!
+    |>.lbl "add_alt_keys_bc"
+    |>.emit [0xE5]                            -- push HL
+    |>.emit [0x78, 0xB7]                      -- BC high byte != 0 -> >255 -> totalKeys > 256
+    |>.jrNZ "aak_fail"
+    -- Update wramNumAlt += C
+    |>.emit (0xFA :: u16le wramNumAlt)
+    |>.emit [0x81]
+    |>.emit (0xEA :: u16le wramNumAlt)
+    -- Update 16-bit wramTotalKeys += BC
+    |> ldHL wramTotalKeys
+    |>.emit [0x09]                            -- HL += BC
+    |>.jrC "aak_fail"
+    -- Require HL <= 256: valid iff H == 0 || (H == 1 && L == 0)
+    |>.emit [0x7C, 0xB7]
+    |>.jrZ "aak_ok"
+    |>.emit [0xFE, 1]
+    |>.jrNZ "aak_fail"
+    |>.emit [0x7D, 0xB7]
+    |>.jrNZ "aak_fail"
+    |>.lbl "aak_ok"
+    |> stHL wramTotalKeys
+    |>.emit [0xE1, 0xB7, 0xC9]
+    |>.lbl "aak_fail"
+    |>.emit [0xE1, 0x37, 0xC9]
+
+    -- Validate all instructions' account indices < totalKeys and tag ALT refs (>= numStatic)
+    |>.lbl "validate_all_accts"
+    |>.emit [0xAF]
+    |>.emit (0xEA :: u16le wramCurIx)
+    |>.lbl "vaa_ix"
+    |>.emit (0xFA :: u16le wramCurIx)
+    |>.emit [0x47]
+    |>.emit (0xFA :: u16le wramNumIx)
+    |>.emit [0xB8]
+    |>.jrZ "vaa_ok"
+    |>.emit [0x78]
+    |>.callLbl "calc_slot_hl"                 -- HL = slot base
+    |>.emit [0xE5]                            -- push slot base
+    |>.emit [0x11, 4, 0, 0x19]                -- HL = slot + 4 (nAccts)
+    |>.emit [0x2A, 0x47]                      -- B = nAccts
+    |>.emit [0x2A, 0x5F, 0x7E, 0x57]          -- DE = acctsPtr
+    |>.emit [0x62, 0x6B]                      -- HL = acctsPtr
+    |>.lbl "vaa_loop"
+    |>.emit [0x78, 0xB7]
+    |>.jrZ "vaa_next_ix"
+    |>.emit [0x2A, 0x4F]                      -- C = acctIdx, HL++
+    -- Check C < wramTotalKeys (if totalKeys_hi != 0, totalKeys == 256 so any u8 C < 256 is valid!)
+    |>.emit (0xFA :: u16le (wramTotalKeys + 1))
+    |>.emit [0xB7]
+    |>.jrNZ "vaa_in_bounds"
+    |>.emit (0xFA :: u16le wramTotalKeys)
+    |>.emit [0x57]                            -- D = totalKeys_lo
+    |>.emit [0x79, 0xBA]                      -- Carry iff C < totalKeys_lo
+    |>.jrNC "vaa_fail"
+    |>.lbl "vaa_in_bounds"
+    -- Check if C >= numStatic -> ALT reference!
+    |>.emit (0xFA :: u16le wramNumStatic)
+    |>.emit [0x57]                            -- D = numStatic
+    |>.emit [0x79, 0xBA]                      -- Carry iff C < numStatic
+    |>.jrC "vaa_cont"
+    -- Tag slot+3 = 1 (altBadge) and slot+7 = C (altIdx)
+    |>.emit [0xE5]                            -- push acctsPtr
+    |>.emit (0xFA :: u16le wramCurIx)
+    |>.callLbl "calc_slot_hl"
+    |>.emit [0x23, 0x23, 0x23]                -- slot + 3
+    |>.emit [0x36, 1]                         -- altBadge = 1
+    |>.emit [0x23, 0x23, 0x23, 0x23]          -- slot + 7
+    |>.emit [0x71]                            -- altIdx = C
+    |>.emit [0xE1]                            -- pop acctsPtr
+    |>.lbl "vaa_cont"
+    |>.emit [0x05]                            -- DEC B
+    |>.jr "vaa_loop"
+    |>.lbl "vaa_next_ix"
+    |>.emit [0xE1]                            -- pop slot base
+    |>.emit (0xFA :: u16le wramCurIx)
+    |>.emit [0x3C]
+    |>.emit (0xEA :: u16le wramCurIx)
+    |>.jr "vaa_ix"
+    |>.lbl "vaa_ok"
+    |>.emit [0xB7, 0xC9]
+    |>.lbl "vaa_fail"
+    |>.emit [0xE1, 0x37, 0xC9]
+
+    -- Load slot `wramCurPage` into active WRAM mirrors (0xC005, 0xC008..0xC017, 0xC04D..0xC04F, etc.)
+    |>.lbl "load_active_slot"
+    |>.emit (0xFA :: u16le wramCurPage)
+    |>.callLbl "calc_slot_hl"                 -- HL = slot base
+    |>.emit [0x2A] |>.emit (0xEA :: u16le wramActiveIxKind)  -- +0
+    |>.emit [0x2A] |>.emit (0xEA :: u16le wramProgKind)      -- +1
+    |>.emit [0x2A] |>.emit (0xEA :: u16le wramActiveRisk)    -- +2
+    |>.emit [0x2A] |>.emit (0xEA :: u16le wramAltBadge)      -- +3
+    |>.emit [0x23, 0x23, 0x23]                               -- skip +4..+6
+    |>.emit [0x2A] |>.emit (0xEA :: u16le wramActiveAltIdx)  -- +7
+    -- +8..+15 -> wramAmount, +16..+23 -> wramToAddr (16 contiguous bytes!)
+    |>.emit (0x11 :: u16le wramAmount)
+    |>.emit [0x06, 16]
+    |>.callLbl "copy_hl_de_b"
+    -- +24..+31 -> wramActiveProgId8
+    |>.emit (0x11 :: u16le wramActiveProgId8)
+    |>.emit [0x06, 8]
+    |>.callLbl "copy_hl_de_b"
+    -- +32..+35 -> wramActiveDataOff, wramActiveDataLen
+    |>.emit [0x2A] |>.emit (0xEA :: u16le wramActiveDataOff)
+    |>.emit [0x2A] |>.emit (0xEA :: u16le (wramActiveDataOff + 1))
+    |>.emit [0x2A] |>.emit (0xEA :: u16le wramActiveDataLen)
+    |>.emit [0x2A] |>.emit (0xEA :: u16le (wramActiveDataLen + 1))
+    |>.emit [0xC9]
+
+    -- HL = ixSlotBase (0xC140) + A * 64
+    |>.lbl "calc_slot_hl"
+    |>.emit [0x6F, 0x26, 0x00]                -- HL = A
+    |>.emit [0x29, 0x29, 0x29, 0x29, 0x29, 0x29] -- HL = A * 64
+    |>.emit (0x11 :: u16le ixSlotBase)
+    |>.emit [0x19, 0xC9]
+
+    -- Copy B bytes from (HL) to (DE)
+    |>.lbl "copy_hl_de_b"
+    |>.emit [0x2A, 0x12, 0x13, 0x05]
+    |>.jrNZ "copy_hl_de_b"
+    |>.emit [0xC9]
+
+    -- Compare B bytes at (HL) and (DE); Carry=0 if equal, Carry=1 if mismatch
+    |>.lbl "cmp_hl_de_b"
+    |>.emit [0x1A, 0xBE]
+    |>.jrNZ "cmp_miss"
+    |>.emit [0x23, 0x13, 0x05]
+    |>.jrNZ "cmp_hl_de_b"
+    |>.emit [0xB7, 0xC9]
+    |>.lbl "cmp_miss"
+    |>.emit [0x37, 0xC9]
+
+/-- Draw DMG bitmap font, static frame chrome, dynamic page content, and joypad HALT loop. -/
+private def emitDrawAndLoop (b0 : Builder) : Builder :=
   b0
     |>.lbl "draw_screen"
+    -- Load 56 x 8B 1bpp font tiles into 0x8000 (expanded to 2bpp = 896 B)
     |>.ldHL_lbl "font_data"
     |>.emit (0x11 :: u16le 0x8000)
     |>.emit (0x01 :: u16le (fontTiles.length * 8))
     |>.lbl "font_loop"
     |>.emit [0x2A, 0x12, 0x13, 0x12, 0x13, 0x0B, 0x78, 0xB1]
     |>.jrNZ "font_loop"
-    |>.emit (0x21 :: u16le (tilemapAddr 0 0))
-    |>.ldDE_lbl "tpl_top"
-    |>.callLbl "draw_20_de"
-    |>.emit (0x21 :: u16le (tilemapAddr 1 0))
-    |>.ldDE_lbl "tpl_title"
-    |>.callLbl "draw_20_de"
-    |>.emit (0x21 :: u16le (tilemapAddr 2 0))
-    |>.ldDE_lbl "tpl_div"
-    |>.callLbl "draw_20_de"
+    -- Static border chrome
+    |>.emit (0x21 :: u16le (tilemapAddr 0 0))  |>.ldDE_lbl "tpl_top"   |>.callLbl "draw_20_de"
+    |>.emit (0x21 :: u16le (tilemapAddr 1 0))  |>.ldDE_lbl "tpl_title" |>.callLbl "draw_20_de"
+    |>.emit (0x21 :: u16le (tilemapAddr 2 0))  |>.ldDE_lbl "tpl_div"   |>.callLbl "draw_20_de"
+    -- Clear interior rows 3..16 (14 rows)
     |>.emit [0x0E, 14]
     |>.emit (0x21 :: u16le (tilemapAddr 3 0))
     |>.lbl "clr_rows"
@@ -559,163 +1151,393 @@ private def emitDrawFrameAndText (b0 : Builder) : Builder :=
     |>.lbl "clr_cols"
     |>.emit [0x22, 0x05]
     |>.jrNZ "clr_cols"
-    |>.emit [0x3E, tileV, 0x22]
-    |>.emit (0x11 :: u16le 12)
-    |>.emit [0x19, 0x0D]
+    |>.emit [0x3E, tileV, 0x22, 0x11, 12, 0, 0x19, 0x0D]
     |>.jrNZ "clr_rows"
-    |>.emit (0x21 :: u16le (tilemapAddr 6 0))
-    |>.ldDE_lbl "tpl_div"
-    |>.callLbl "draw_20_de"
-    |>.emit (0x21 :: u16le (tilemapAddr 13 0))
-    |>.ldDE_lbl "tpl_div"
-    |>.callLbl "draw_20_de"
-    |>.emit (0x21 :: u16le (tilemapAddr 15 0))
-    |>.ldDE_lbl "tpl_div"
-    |>.callLbl "draw_20_de"
-    |>.emit (0x21 :: u16le (tilemapAddr 17 0))
-    |>.ldDE_lbl "tpl_bot"
-    |>.callLbl "draw_20_de"
+    -- Horizontal dividers + bottom border
+    |>.emit (0x21 :: u16le (tilemapAddr 5 0))  |>.ldDE_lbl "tpl_div"   |>.callLbl "draw_20_de"
+    |>.emit (0x21 :: u16le (tilemapAddr 13 0)) |>.ldDE_lbl "tpl_div"   |>.callLbl "draw_20_de"
+    |>.emit (0x21 :: u16le (tilemapAddr 15 0)) |>.ldDE_lbl "tpl_div"   |>.callLbl "draw_20_de"
+    |>.emit (0x21 :: u16le (tilemapAddr 17 0)) |>.ldDE_lbl "tpl_bot"   |>.callLbl "draw_20_de"
+    -- Row 3 col 1: version string (<= 11 chars)
     |>.emit (0x21 :: u16le (tilemapAddr 3 1))
     |>.emit (0xFA :: u16le wramVer)
-    |>.emit [0xFE, 0] |>.jrNZ "ver_n0" |>.ldDE_lbl "str_ver_leg" |>.jr "ver_draw"
-    |>.lbl "ver_n0" |>.emit [0xFE, 1] |>.jrNZ "ver_n1" |>.ldDE_lbl "str_ver_v0" |>.jr "ver_draw"
-    |>.lbl "ver_n1" |>.emit [0xFE, 2] |>.jrNZ "ver_n2" |>.ldDE_lbl "str_ver_v1" |>.jr "ver_draw"
-    |>.lbl "ver_n2" |>.emit [0xFE, 3] |>.jrNZ "ver_inv" |>.ldDE_lbl "str_ver_v2" |>.jr "ver_draw"
-    |>.lbl "ver_inv" |>.ldDE_lbl "str_ver_inv"
-    |>.lbl "ver_draw" |>.callLbl "draw_str_de"
+    |>.emit [0xFE, 0] |>.jrNZ "dv_1" |>.ldDE_lbl "str_ver_leg" |>.jr "dv_go"
+    |>.lbl "dv_1"
+    |>.emit [0xFE, 1] |>.jrNZ "dv_2" |>.ldDE_lbl "str_ver_v0"  |>.jr "dv_go"
+    |>.lbl "dv_2"
+    |>.emit [0xFE, 2] |>.jrNZ "dv_3" |>.ldDE_lbl "str_ver_v1"  |>.jr "dv_go"
+    |>.lbl "dv_3"
+    |>.emit [0xFE, 3] |>.jrNZ "dv_i" |>.ldDE_lbl "str_ver_v2"  |>.jr "dv_go"
+    |>.lbl "dv_i"
+    |>.ldDE_lbl "str_ver_inv"
+    |>.lbl "dv_go"
+    |>.callLbl "draw_str_de"
+    -- Row 4 col 1: SIG:OK / NO-SIG
     |>.emit (0x21 :: u16le (tilemapAddr 4 1))
-    |>.ldDE_lbl "str_sig_lbl" |>.callLbl "draw_str_de"
-    |>.emit (0xFA :: u16le wramNumSigs) |>.callLbl "draw_hex_a"
-    |>.ldDE_lbl "str_k_lbl" |>.callLbl "draw_str_de"
-    |>.emit (0xFA :: u16le wramNumKeys) |>.callLbl "draw_hex_a"
-    |>.ldDE_lbl "str_ix_lbl" |>.callLbl "draw_str_de"
-    |>.emit (0xFA :: u16le wramNumIx) |>.callLbl "draw_hex_a"
+    |>.emit (0xFA :: u16le wramWalletIsSigner)
+    |>.emit [0xB7] |>.jrZ "ds_no"
+    |>.ldDE_lbl "str_sig_ok" |>.jr "ds_go"
+    |>.lbl "ds_no"
+    |>.ldDE_lbl "str_no_sig"
+    |>.lbl "ds_go"
+    |>.callLbl "draw_str_de"
+    -- Row 4 col 10: BLOCKED if status==0xEE, else sticky !DANGER! / !WARN! / SAFE
+    |>.emit (0x21 :: u16le (tilemapAddr 4 10))
+    |>.emit (0xFA :: u16le wramStatus)
+    |>.emit [0xFE, 0xEE] |>.jrNZ "db_d"
+    |>.ldDE_lbl "str_blocked" |>.jr "db_go"
+    |>.lbl "db_d"
+    |>.emit (0xFA :: u16le wramHasDanger)
+    |>.emit [0xB7] |>.jrZ "db_w"
+    |>.ldDE_lbl "str_danger" |>.jr "db_go"
+    |>.lbl "db_w"
+    |>.emit (0xFA :: u16le wramHasWarn)
+    |>.emit [0xB7] |>.jrZ "db_ok"
+    |>.ldDE_lbl "str_warn" |>.jr "db_go"
+    |>.lbl "db_ok"
+    |>.ldDE_lbl "str_safe"
+    |>.lbl "db_go"
+    |>.callLbl "draw_str_de"
+    -- Draw initial page (or error page), then enable VBlank interrupt (IE=1, EI) for HALT frame sync
+    |>.callLbl "draw_page"
+    |>.emit [0x3E, 0x01, 0xE0, 0xFF, 0xFB]
 
-private def emitDrawDetailsAndLoop (b0 : Builder) : Builder :=
+    -- Main HALT joypad loop (one HALT wake per StepFrame)
+    |>.lbl "main_loop"
+    |>.emit [0x76]                            -- HALT
+    |>.emit (0xFA :: u16le wramStatus)
+    |>.emit [0xFE, 0x01]
+    |>.jpNZ "main_loop"                       -- approved/rejected/invalid are absorbing!
+    -- Read D-pad (0x20 -> low nibble active-low: b0=Right, b1=Left)
+    |>.emit [0x3E, 0x20, 0xE0, 0x00, 0xF0, 0x00, 0xF0, 0x00, 0x2F, 0xE6, 0x0F, 0x4F]
+    -- Check Right (bit 0)
+    |>.emit [0xCB, 0x41]                      -- BIT 0, C
+    |>.jrZ "chk_left"
+    |>.emit (0xFA :: u16le wramCurPage)
+    |>.emit [0x3C, 0x47]                      -- B = curPage + 1
+    |>.emit (0xFA :: u16le wramNumIx)         -- A = numIx
+    |>.emit [0xB8]                            -- Z if curPage+1 == numIx; C if numIx < curPage+1
+    |>.jrZ "chk_btns"
+    |>.jrC "chk_btns"
+    |>.emit [0x78]
+    |>.emit (0xEA :: u16le wramCurPage)
+    -- Update maxViewed = max(maxViewed, curPage)
+    |>.emit (0xFA :: u16le wramMaxViewed)
+    |>.emit [0xB8]                            -- C iff maxViewed < curPage
+    |>.jrNC "pg_redraw"
+    |>.emit [0x78]
+    |>.emit (0xEA :: u16le wramMaxViewed)
+    |>.jr "pg_redraw"
+    |>.lbl "chk_left"
+    |>.emit [0xCB, 0x49]                      -- BIT 1, C
+    |>.jrZ "chk_btns"
+    |>.emit (0xFA :: u16le wramCurPage)
+    |>.emit [0xB7]
+    |>.jrZ "chk_btns"
+    |>.emit [0x3D]
+    |>.emit (0xEA :: u16le wramCurPage)
+    |>.lbl "pg_redraw"
+    |>.callLbl "load_active_slot"
+    |>.callLbl "draw_page"
+    |>.jp "main_loop"
+    -- Read Buttons (0x10 -> low nibble active-low: b0=A, b1=B)
+    |>.lbl "chk_btns"
+    |>.emit [0x3E, 0x10, 0xE0, 0x00, 0xF0, 0x00, 0xF0, 0x00, 0x2F, 0xE6, 0x0F, 0x4F]
+    |>.emit [0xCB, 0x41]                      -- BIT 0, C (BTN_A)
+    |>.jrZ "chk_btn_b"
+    |>.callAddr addrApprovalGate              -- formally verified multi-page approval gate!
+    |>.jpC "main_loop"
+    |>.emit [0x3E, 0xA1]
+    |>.emit (0xEA :: u16le wramStatus)
+    |>.callLbl "draw_status_row"
+    |>.jp "main_loop"
+    |>.lbl "chk_btn_b"
+    |>.emit [0xCB, 0x49]                      -- BIT 1, C (BTN_B)
+    |>.jpZ "main_loop"
+    |>.emit [0x3E, 0xB0]
+    |>.emit (0xEA :: u16le wramStatus)
+    |>.callLbl "draw_status_row"
+    |>.jp "main_loop"
+
+/-- Draw the active page body (rows 6..12), page indicator on row 3, and footer rows 14 & 16. -/
+private def emitDrawPage (b0 : Builder) : Builder :=
   b0
-    |>.emit (0x21 :: u16le (tilemapAddr 5 1))
-    |>.emit (0xFA :: u16le wramVer)
-    |>.emit [0xFE, 2] |>.jrC "cfg_none"
-    |>.emit [0xFE, 4] |>.jrNC "cfg_none"
-    |>.ldDE_lbl "str_cfg_lbl" |>.callLbl "draw_str_de"
-    |>.emit (0xFA :: u16le wramCfgMask) |>.callLbl "draw_hex_a"
-    |>.emit (0xFA :: u16le wramStatus) |>.emit [0xFE, 0xEE] |>.jrNZ "cfg_ok"
-    |>.ldDE_lbl "str_cfg_bad" |>.callLbl "draw_str_de" |>.jr "draw_prog"
-    |>.lbl "cfg_ok"
-    |>.ldDE_lbl "str_cfg_len" |>.callLbl "draw_str_de"
-    |>.emit (0xFA :: u16le wramCfgLen) |>.callLbl "draw_hex_a"
-    |>.ldDE_lbl "str_cfg_end" |>.callLbl "draw_str_de" |>.jr "draw_prog"
-    |>.lbl "cfg_none"
-    |>.ldDE_lbl "str_cfg_none" |>.callLbl "draw_str_de"
-    |>.lbl "draw_prog"
+    |>.lbl "draw_page"
+    -- Clear rows 6..12 (7 rows) inner 18 cols
+    |>.emit [0x0E, 7]
+    |>.emit (0x21 :: u16le (tilemapAddr 6 1))
+    |>.lbl "dp_clr_r"
+    |>.emit [0x06, 18, 0xAF]
+    |>.lbl "dp_clr_c"
+    |>.emit [0x22, 0x05]
+    |>.jrNZ "dp_clr_c"
+    |>.emit [0x11, 14, 0, 0x19, 0x0D]
+    |>.jrNZ "dp_clr_r"
+    -- Check if error state (status == 0xEE)
+    |>.emit (0xFA :: u16le wramStatus)
+    |>.emit [0xFE, 0xEE]
+    |>.jpZ "draw_error_page"
+    -- Row 3 col 13: PG:k/N (1-indexed digits)
+    |>.emit (0x21 :: u16le (tilemapAddr 3 13))
+    |>.ldDE_lbl "str_pg_lbl"
+    |>.callLbl "draw_str_de"
+    |>.emit (0xFA :: u16le wramCurPage)
+    |>.emit [0x3C]                            -- curPage + 1
+    |>.callLbl "draw_dec_small"
+    |>.emit [0x3E, 45, 0x22]                  -- '/'
+    |>.emit (0xFA :: u16le wramNumIx)
+    |>.callLbl "draw_dec_small"
+    -- Row 6 col 1: Instruction kind label
+    |>.emit (0x21 :: u16le (tilemapAddr 6 1))
+    |>.callLbl "draw_ix_label"
+    -- Row 7 col 1: AMT (for transfer/approve/burn), MEMO preview, or PROG prefix
+    |>.emit (0xFA :: u16le wramActiveIxKind)
+    |>.emit [0xFE, 2]  |>.jrZ "dp_show_amt"
+    |>.emit [0xFE, 4]  |>.jrZ "dp_show_amt"
+    |>.emit [0xFE, 5]  |>.jrZ "dp_show_amt"
+    |>.emit [0xFE, 7]  |>.jrZ "dp_show_amt"
+    |>.emit [0xFE, 9]  |>.jrZ "dp_show_amt"
+    |>.emit [0xFE, 10] |>.jrZ "dp_show_amt"
+    |>.emit [0xFE, 11] |>.jrZ "dp_show_amt"
+    |>.emit [0xFE, 16] |>.jrZ "dp_show_memo"
+    |>.emit [0xFE, 17] |>.jrZ "dp_show_memo"
+    -- Otherwise show PROG: <4B hex>
+    |>.emit (0x21 :: u16le (tilemapAddr 7 1))
+    |>.ldDE_lbl "str_id_lbl"
+    |>.callLbl "draw_str_de"
+    |>.emit (0x11 :: u16le wramActiveProgId8)
+    |>.emit [0x06, 6]
+    |>.callLbl "draw_hex_de_b"
+    |>.jr "dp_row8"
+    |>.lbl "dp_show_memo"
+    |>.emit (0x21 :: u16le (tilemapAddr 7 1))
+    |>.ldDE_lbl "str_memo_lbl"
+    |>.callLbl "draw_str_de"
+    -- Print up to 12 ASCII chars from wramActiveDataOff
+    |>.emit (0xFA :: u16le wramActiveDataLen)
+    |>.emit [0xFE, 12] |>.jrC "dpm_len_ok"
+    |>.emit [0x3E, 12]
+    |>.lbl "dpm_len_ok"
+    |>.emit [0xB7] |>.jrZ "dp_row8"
+    |>.emit [0x47]                            -- B = count
+    |> ldDE wramActiveDataOff
+    |>.lbl "dpm_loop"
+    |>.emit [0x1A, 0x13]                      -- A = ascii byte, DE++
+    |>.callLbl "ascii_to_tile"
+    |>.emit [0x22, 0x05]
+    |>.jrNZ "dpm_loop"
+    |>.jr "dp_row8"
+    |>.lbl "dp_show_amt"
+    |>.callLbl "format_sol_decimal"
+    |>.emit (0x21 :: u16le (tilemapAddr 7 1))
+    |>.ldDE_lbl "str_amt_lbl"
+    |>.callLbl "draw_str_de"
+    |>.emit (0x11 :: u16le wramFmtBuf)
+    |>.callLbl "draw_str_de"
+    |>.emit (0xFA :: u16le wramActiveIxKind)
+    |>.emit [0xFE, 2] |>.jrNZ "dp_unit_tok"
+    |>.ldDE_lbl "str_sol_unit" |>.jr "dp_unit_go"
+    |>.lbl "dp_unit_tok"
+    |>.ldDE_lbl "str_tok_unit"
+    |>.lbl "dp_unit_go"
+    |>.callLbl "draw_str_de"
+    -- Row 8 & 9: TO: (either ALT#xx UNRESOLVED or 16-hex addr)
+    |>.lbl "dp_row8"
+    |>.emit (0x21 :: u16le (tilemapAddr 8 1))
+    |>.emit (0xFA :: u16le wramAltBadge)
+    |>.emit [0xB7] |>.jrZ "dp_to_static"
+    |>.ldDE_lbl "str_to_alt"
+    |>.callLbl "draw_str_de"
+    |>.emit (0xFA :: u16le wramActiveAltIdx)
+    |>.callLbl "draw_hex_a"
+    |>.emit (0x21 :: u16le (tilemapAddr 9 1))
+    |>.ldDE_lbl "str_alt_unres"
+    |>.callLbl "draw_str_de"
+    |>.jr "dp_row10"
+    |>.lbl "dp_to_static"
+    |>.ldDE_lbl "str_to_lbl"
+    |>.callLbl "draw_str_de"
+    |>.emit (0x21 :: u16le (tilemapAddr 9 2))
+    |>.emit (0x11 :: u16le wramToAddr)
+    |>.emit [0x06, 8]
+    |>.callLbl "draw_hex_de_b"
+    -- Row 10 & 11: Blockhash
+    |>.lbl "dp_row10"
+    |>.emit (0x21 :: u16le (tilemapAddr 10 1))
+    |>.ldDE_lbl "str_bh_lbl"
+    |>.callLbl "draw_str_de"
+    |>.emit (0x21 :: u16le (tilemapAddr 11 2))
+    |>.emit (0x11 :: u16le wramBh)
+    |>.emit [0x06, 8]
+    |>.callLbl "draw_hex_de_b"
+    -- Row 12: Page risk status
+    |>.emit (0x21 :: u16le (tilemapAddr 12 1))
+    |>.emit (0xFA :: u16le wramActiveRisk)
+    |>.emit [0xFE, 2] |>.jrNZ "dpr_w"
+    |>.ldDE_lbl "str_ix_danger" |>.jr "dpr_go"
+    |>.lbl "dpr_w"
+    |>.emit [0xFE, 1] |>.jrNZ "dpr_ok"
+    |>.ldDE_lbl "str_ix_warn" |>.jr "dpr_go"
+    |>.lbl "dpr_ok"
+    |>.ldDE_lbl "str_ix_ok"
+    |>.lbl "dpr_go"
+    |>.callLbl "draw_str_de"
+    -- Footer rows 14 & 16
+    |>.callLbl "draw_status_row"
+    |>.emit [0xC9]
+
+    |>.lbl "draw_error_page"
     |>.emit (0x21 :: u16le (tilemapAddr 7 1))
     |>.emit (0xFA :: u16le wramProgKind)
-    |>.emit [0xFE, 1] |>.jrNZ "pk_n1" |>.ldDE_lbl "str_prog_sys" |>.jr "pk_draw"
-    |>.lbl "pk_n1" |>.emit [0xFE, 2] |>.jrNZ "pk_n2" |>.ldDE_lbl "str_prog_spl" |>.jr "pk_draw"
-    |>.lbl "pk_n2" |>.emit [0xFE, 0xFF] |>.jrNZ "pk_cust" |>.ldDE_lbl "str_prog_blk" |>.jr "pk_draw"
-    |>.lbl "pk_cust" |>.ldDE_lbl "str_prog_cust"
-    |>.lbl "pk_draw" |>.callLbl "draw_str_de"
-    |>.emit (0x21 :: u16le (tilemapAddr 8 1))
-    |>.emit (0xFA :: u16le wramProgKind)
-    |>.emit [0xFE, 1] |>.jrZ "draw_amt_val"
-    |>.emit [0xFE, 2] |>.jrZ "draw_amt_val"
-    |>.ldDE_lbl "str_amt_na" |>.callLbl "draw_str_de" |>.jr "draw_addrs"
-    |>.lbl "draw_amt_val"
-    |>.callLbl "format_sol_decimal"
-    |>.emit (0x21 :: u16le (tilemapAddr 8 1))
-    |>.ldDE_lbl "str_amt_lbl" |>.callLbl "draw_str_de"
-    |>.emit (0x11 :: u16le wramFmtBuf) |>.callLbl "draw_str_de"
-    |>.emit (0xFA :: u16le wramProgKind) |>.emit [0xFE, 2] |>.jrNZ "amt_sol_sfx"
-    |>.ldDE_lbl "str_tok_sfx" |>.jr "amt_sfx_go"
-    |>.lbl "amt_sol_sfx" |>.ldDE_lbl "str_sol_sfx"
-    |>.lbl "amt_sfx_go" |>.callLbl "draw_str_de"
-    |>.lbl "draw_addrs"
+    |>.emit [0xFE, 0xFF] |>.jrZ "dep_inv"
+    |>.ldDE_lbl "str_err_signer" |>.jr "dep_go"
+    |>.lbl "dep_inv"
+    |>.ldDE_lbl "str_err_invalid"
+    |>.lbl "dep_go"
+    |>.callLbl "draw_str_de"
     |>.emit (0x21 :: u16le (tilemapAddr 9 1))
-    |>.ldDE_lbl "str_to_lbl" |>.callLbl "draw_str_de"
-    |>.emit (0x21 :: u16le (tilemapAddr 10 2))
-    |>.emit (0x11 :: u16le wramToAddr) |>.emit [0x06, 8] |>.callLbl "draw_hex_de_b"
-    |>.emit (0x21 :: u16le (tilemapAddr 11 1))
-    |>.ldDE_lbl "str_bh_lbl" |>.callLbl "draw_str_de"
-    |>.emit (0x21 :: u16le (tilemapAddr 12 2))
-    |>.emit (0x11 :: u16le wramBh) |>.emit [0x06, 8] |>.callLbl "draw_hex_de_b"
-    |>.emit (0x21 :: u16le (tilemapAddr 14 1))
-    |>.emit (0xFA :: u16le wramStatus) |>.emit [0xFE, 0xEE] |>.jrNZ "row14_ok"
-    |>.ldDE_lbl "str_blocked_hint" |>.jr "row14_go"
-    |>.lbl "row14_ok" |>.ldDE_lbl "str_verified_hint"
-    |>.lbl "row14_go" |>.callLbl "draw_str_de"
+    |>.ldDE_lbl "str_sign_locked"
+    |>.callLbl "draw_str_de"
     |>.callLbl "draw_status_row"
-    |>.emit [0x3E, 0x01, 0xE0, 0xFF, 0xFB]
-    |>.lbl "main_loop"
-    |>.emit [0x76]
-    |>.emit (0xFA :: u16le wramStatus) |>.emit [0xFE, 0x01] |>.jrNZ "main_loop"
-    |>.emit [0x3E, 0x10, 0xE0, 0x00, 0xF0, 0x00, 0xF0, 0x00]
-    |>.emit [0xCB, 0x47] |>.jrNZ "chk_btn_b"
-    |>.emit [0x3E, 0xA1] |>.emit (0xEA :: u16le wramStatus)
-    |>.callLbl "draw_status_row" |>.jr "main_loop"
-    |>.lbl "chk_btn_b"
-    |>.emit [0xCB, 0x4F] |>.jrNZ "main_loop"
-    |>.emit [0x3E, 0xB0] |>.emit (0xEA :: u16le wramStatus)
-    |>.callLbl "draw_status_row" |>.jr "main_loop"
+    |>.emit [0xC9]
 
-private def emitHelpersA (b0 : Builder) : Builder :=
-  b0
     |>.lbl "draw_status_row"
+    -- Clear row 14 and row 16 inner 18 cols
+    |>.emit (0x21 :: u16le (tilemapAddr 14 1))
+    |>.emit [0x06, 18, 0xAF]
+    |>.lbl "dsr_c1" |>.emit [0x22, 0x05] |>.jrNZ "dsr_c1"
     |>.emit (0x21 :: u16le (tilemapAddr 16 1))
+    |>.emit [0x06, 18, 0xAF]
+    |>.lbl "dsr_c2" |>.emit [0x22, 0x05] |>.jrNZ "dsr_c2"
+    |>.emit (0x21 :: u16le (tilemapAddr 14 1))
     |>.emit (0xFA :: u16le wramStatus)
-    |>.emit [0xFE, 0x01] |>.jrNZ "st_nready" |>.ldDE_lbl "str_st_ready" |>.jr "st_go"
-    |>.lbl "st_nready" |>.emit [0xFE, 0xA1] |>.jrNZ "st_napp" |>.ldDE_lbl "str_st_approved" |>.jr "st_go"
-    |>.lbl "st_napp" |>.emit [0xFE, 0xB0] |>.jrNZ "st_inv" |>.ldDE_lbl "str_st_rejected" |>.jr "st_go"
-    |>.lbl "st_inv" |>.ldDE_lbl "str_st_invalid"
-    |>.lbl "st_go" |>.callLbl "draw_str_de" |>.emit [0xC9]
-    |>.lbl "hl_add_32a"
-    |>.emit [0x16, 0x00, 0x5F]
-    |>.emit [0xCB, 0x23, 0xCB, 0x12, 0xCB, 0x23, 0xCB, 0x12]
-    |>.emit [0xCB, 0x23, 0xCB, 0x12, 0xCB, 0x23, 0xCB, 0x12]
-    |>.emit [0xCB, 0x23, 0xCB, 0x12, 0x19, 0xC9]
-    |>.lbl "check_hl_lt_end"
-    |>.emit (0xFA :: u16le (wramMsgEnd + 1)) |>.emit [0xBC, 0xD8, 0xC0]
-    |>.emit (0xFA :: u16le wramMsgEnd) |>.emit [0xBD, 0xD8, 0xC0, 0x37, 0xC9]
-    |>.lbl "check_hl_le_end"
-    |>.emit (0xFA :: u16le (wramMsgEnd + 1)) |>.emit [0xBC, 0xD8, 0xC0]
-    |>.emit (0xFA :: u16le wramMsgEnd) |>.emit [0xBD, 0xC9]
-    |>.lbl "load_keys_ptr_hl"
-    |>.emit (0xFA :: u16le wramKeysPtr) |>.emit [0x6F]
-    |>.emit (0xFA :: u16le (wramKeysPtr + 1)) |>.emit [0x67, 0xC9]
-    |>.lbl "load_data_ptr_hl"
-    |>.emit (0xFA :: u16le wramDataPtr) |>.emit [0x6F]
-    |>.emit (0xFA :: u16le (wramDataPtr + 1)) |>.emit [0x67, 0xC9]
-    |>.lbl "copy_hl_de_b"
-    |>.emit [0x2A, 0x12, 0x13, 0x05] |>.jrNZ "copy_hl_de_b" |>.emit [0xC9]
-    |>.lbl "copy_to_acct1"
-    |>.emit (0xFA :: u16le wramNAccts) |>.emit [0xFE, 2] |>.jrC "cta_prog"
-    |>.emit (0xFA :: u16le wramAcctsPtr) |>.emit [0x6F]
-    |>.emit (0xFA :: u16le (wramAcctsPtr + 1)) |>.emit [0x67]
-    |>.emit [0x23, 0x7E, 0x4F]
-    |>.emit (0xFA :: u16le wramNumKeys) |>.emit [0x47, 0x79, 0xB8] |>.jrNC "cta_prog"
-    |>.callLbl "load_keys_ptr_hl" |>.emit [0x79] |>.callLbl "hl_add_32a" |>.jr "cta_copy"
-    |>.lbl "cta_prog"
-    |>.callLbl "load_keys_ptr_hl" |>.emit (0xFA :: u16le wramProgIdx) |>.callLbl "hl_add_32a"
-    |>.lbl "cta_copy"
-    |>.emit (0x11 :: u16le wramToAddr) |>.emit [0x06, 8] |>.jp "copy_hl_de_b"
+    |>.emit [0xFE, 0x01] |>.jrNZ "dsr_chk_a1"
+    -- Ready: check if curPage + 1 == numIx && maxViewed + 1 == numIx
+    |>.emit (0xFA :: u16le wramCurPage)
+    |>.emit [0x3C, 0x47]
+    |>.emit (0xFA :: u16le wramNumIx)
+    |>.emit [0xB8] |>.jrNZ "dsr_next"
+    |>.emit (0xFA :: u16le wramMaxViewed)
+    |>.emit [0x3C, 0x47]
+    |>.emit (0xFA :: u16le wramNumIx)
+    |>.emit [0xB8] |>.jrNZ "dsr_next"
+    |>.ldDE_lbl "str_bar_sign" |>.callLbl "draw_str_de"
+    |>.emit (0x21 :: u16le (tilemapAddr 16 1))
+    |>.ldDE_lbl "str_foot_ready" |>.jp "draw_str_de"
+    |>.lbl "dsr_next"
+    |>.ldDE_lbl "str_bar_next" |>.callLbl "draw_str_de"
+    |>.emit (0x21 :: u16le (tilemapAddr 16 1))
+    |>.ldDE_lbl "str_foot_lock" |>.jp "draw_str_de"
+    |>.lbl "dsr_chk_a1"
+    |>.emit [0xFE, 0xA1] |>.jrNZ "dsr_chk_b0"
+    |>.ldDE_lbl "str_st_approved" |>.callLbl "draw_str_de"
+    |>.emit (0x21 :: u16le (tilemapAddr 16 1))
+    |>.ldDE_lbl "str_foot_done" |>.jp "draw_str_de"
+    |>.lbl "dsr_chk_b0"
+    |>.emit [0xFE, 0xB0] |>.jrNZ "dsr_inv"
+    |>.ldDE_lbl "str_st_rejected" |>.callLbl "draw_str_de"
+    |>.emit (0x21 :: u16le (tilemapAddr 16 1))
+    |>.ldDE_lbl "str_foot_done" |>.jp "draw_str_de"
+    |>.lbl "dsr_inv"
+    |>.ldDE_lbl "str_bar_err" |>.callLbl "draw_str_de"
+    |>.emit (0x21 :: u16le (tilemapAddr 16 1))
+    |>.ldDE_lbl "str_foot_err" |>.jp "draw_str_de"
+
+/-- Drawing primitives, ASCII-to-tile converter, instruction label selector, and SOL formatter. -/
+private def emitDrawHelpers (b0 : Builder) : Builder :=
+  b0
+    |>.lbl "draw_ix_label"
+    |>.emit (0xFA :: u16le wramActiveIxKind)
+    |>.emit [0xFE, 0]  |>.jrNZ "dl1"  |>.ldDE_lbl "str_ix_sys_crt"  |>.jp "draw_str_de"
+    |>.lbl "dl1"
+    |>.emit [0xFE, 1]  |>.jrNZ "dl2"  |>.ldDE_lbl "str_ix_sys_asg"  |>.jp "draw_str_de"
+    |>.lbl "dl2"
+    |>.emit [0xFE, 2]  |>.jrNZ "dl3"  |>.ldDE_lbl "str_ix_sys_xfr"  |>.jp "draw_str_de"
+    |>.lbl "dl3"
+    |>.emit [0xFE, 3]  |>.jrNZ "dl4"  |>.ldDE_lbl "str_ix_sys_alc"  |>.jp "draw_str_de"
+    |>.lbl "dl4"
+    |>.emit [0xFE, 4]  |>.jrNZ "dl5"  |>.ldDE_lbl "str_ix_spl_xfr"  |>.jp "draw_str_de"
+    |>.lbl "dl5"
+    |>.emit [0xFE, 5]  |>.jrNZ "dl6"  |>.ldDE_lbl "str_ix_spl_app"  |>.jp "draw_str_de"
+    |>.lbl "dl6"
+    |>.emit [0xFE, 6]  |>.jrNZ "dl7"  |>.ldDE_lbl "str_ix_spl_aut"  |>.jp "draw_str_de"
+    |>.lbl "dl7"
+    |>.emit [0xFE, 7]  |>.jrNZ "dl8"  |>.ldDE_lbl "str_ix_spl_brn"  |>.jp "draw_str_de"
+    |>.lbl "dl8"
+    |>.emit [0xFE, 8]  |>.jrNZ "dl9"  |>.ldDE_lbl "str_ix_spl_cls"  |>.jp "draw_str_de"
+    |>.lbl "dl9"
+    |>.emit [0xFE, 9]  |>.jrNZ "dl10" |>.ldDE_lbl "str_ix_spl_xck"  |>.jp "draw_str_de"
+    |>.lbl "dl10"
+    |>.emit [0xFE, 10] |>.jrNZ "dl11" |>.ldDE_lbl "str_ix_spl_ack"  |>.jp "draw_str_de"
+    |>.lbl "dl11"
+    |>.emit [0xFE, 11] |>.jrNZ "dl12" |>.ldDE_lbl "str_ix_spl_bck"  |>.jp "draw_str_de"
+    |>.lbl "dl12"
+    |>.emit [0xFE, 12] |>.jrNZ "dl13" |>.ldDE_lbl "str_ix_cb_heap"  |>.jp "draw_str_de"
+    |>.lbl "dl13"
+    |>.emit [0xFE, 13] |>.jrNZ "dl14" |>.ldDE_lbl "str_ix_cb_lim"   |>.jp "draw_str_de"
+    |>.lbl "dl14"
+    |>.emit [0xFE, 14] |>.jrNZ "dl15" |>.ldDE_lbl "str_ix_cb_prc"   |>.jp "draw_str_de"
+    |>.lbl "dl15"
+    |>.emit [0xFE, 15] |>.jrNZ "dl16" |>.ldDE_lbl "str_ix_cb_acc"   |>.jp "draw_str_de"
+    |>.lbl "dl16"
+    |>.emit [0xFE, 16] |>.jrNZ "dl17" |>.ldDE_lbl "str_ix_memo2"    |>.jp "draw_str_de"
+    |>.lbl "dl17"
+    |>.emit [0xFE, 17] |>.jrNZ "dlU"  |>.ldDE_lbl "str_ix_memo1"    |>.jp "draw_str_de"
+    |>.lbl "dlU"
+    |>.ldDE_lbl "str_ix_unk" |>.jp "draw_str_de"
+
+    -- Draw 1..16 as decimal (1 digit if <10, 2 digits if 10..16)
+    |>.lbl "draw_dec_small"
+    |>.emit [0xFE, 10] |>.jrC "dds_1"
+    |>.emit [0xD6, 10, 0x4F, 0x3E, 2, 0x22, 0x79] -- write '1' (tile 2), A = A - 10
+    |>.lbl "dds_1"
+    |>.emit [0x3C, 0x22, 0xC9]                    -- tile = digit + 1
+
+    -- Convert ASCII byte in A to tile index in A
+    |>.lbl "ascii_to_tile"
+    |>.emit [0xFE, 0x30] |>.jrC "att_sp"
+    |>.emit [0xFE, 0x3A] |>.jrNC "att_u"
+    |>.emit [0xD6, 0x2F, 0xC9]                -- '0'..'9' -> 1..10
+    |>.lbl "att_u"
+    |>.emit [0xFE, 0x41] |>.jrC "att_sp"
+    |>.emit [0xFE, 0x5B] |>.jrNC "att_l"
+    |>.emit [0xD6, 0x36, 0xC9]                -- 'A'..'Z' -> 11..36
+    |>.lbl "att_l"
+    |>.emit [0xFE, 0x61] |>.jrC "att_sp"
+    |>.emit [0xFE, 0x7B] |>.jrNC "att_sp"
+    |>.emit [0xD6, 0x56, 0xC9]                -- 'a'..'z' -> 11..36
+    |>.lbl "att_sp"
+    |>.emit [0xAF, 0xC9]
+
     |>.lbl "draw_20_de"
     |>.emit [0x06, 20]
     |>.lbl "d20_l"
-    |>.emit [0x1A, 0x22, 0x13, 0x05] |>.jrNZ "d20_l" |>.emit [0xC9]
+    |>.emit [0x1A, 0x22, 0x13, 0x05]
+    |>.jrNZ "d20_l"
+    |>.emit [0xC9]
+
     |>.lbl "draw_str_de"
-    |>.emit [0x1A, 0xFE, 0xFF, 0xC8, 0x22, 0x13] |>.jr "draw_str_de"
+    |>.emit [0x1A, 0xFE, 0xFF, 0xC8, 0x22, 0x13]
+    |>.jr "draw_str_de"
+
     |>.lbl "draw_hex_a"
     |>.emit [0xF5, 0xCB, 0x37, 0xE6, 0x0F, 0x3C, 0x22]
     |>.emit [0xF1, 0xE6, 0x0F, 0x3C, 0x22, 0xC9]
+
     |>.lbl "draw_hex_de_b"
-    |>.emit [0xC5, 0x1A, 0x13] |>.callLbl "draw_hex_a"
-    |>.emit [0xC1, 0x05] |>.jrNZ "draw_hex_de_b" |>.emit [0xC9]
+    |>.emit [0xC5, 0x1A, 0x13]
+    |>.callLbl "draw_hex_a"
+    |>.emit [0xC1, 0x05]
+    |>.jrNZ "draw_hex_de_b"
+    |>.emit [0xC9]
 
 private def emitFormatSol (b0 : Builder) : Builder :=
   b0
     |>.lbl "format_sol_decimal"
     |>.emit (0x21 :: u16le wramAmount)
     |>.emit (0x11 :: u16le wramScratch)
-    |>.emit [0x06, 8] |>.callLbl "copy_hl_de_b"
+    |>.emit [0x06, 8]
+    |>.callLbl "copy_hl_de_b"
     |>.emit [0x0E, 0]
     |>.lbl "fsol_digit"
     |>.emit [0xC5]
@@ -731,7 +1553,8 @@ private def emitFormatSol (b0 : Builder) : Builder :=
     |>.emit [0x1A, 0x47, 0x7E, 0x2B, 0x1B, 0xB8]
     |>.jrC "fsol_lt"
     |>.jrNZ "fsol_ge"
-    |>.emit [0x0D] |>.jrNZ "fsol_cmp"
+    |>.emit [0x0D]
+    |>.jrNZ "fsol_cmp"
     |>.lbl "fsol_ge"
     |>.emit [0xC1, 0xD1]
     |>.emit [0xD5, 0xC5]
@@ -744,73 +1567,115 @@ private def emitFormatSol (b0 : Builder) : Builder :=
     |>.jr "fsol_sub_try"
     |>.lbl "fsol_lt"
     |>.emit [0xC1, 0xD1, 0x78, 0x3C, 0xC1, 0x47]
-    |>.emit [0x79, 0xFE, 4] |>.jrC "fsol_pos_ok" |>.emit [0x3C]
+    |>.emit [0x79, 0xFE, 4]
+    |>.jrC "fsol_pos_ok"
+    |>.emit [0x3C]
     |>.lbl "fsol_pos_ok"
     |>.emit (0x21 :: u16le wramFmtBuf)
     |>.emit [0x85, 0x6F, 0x30, 0x01, 0x24, 0x70, 0x0C, 0x79, 0xFE, 8]
     |>.jpC "fsol_digit"
-    |>.emit [0x3E, 39] |>.emit (0xEA :: u16le (wramFmtBuf + 4))
-    |>.emit [0x3E, 0xFF] |>.emit (0xEA :: u16le (wramFmtBuf + 9))
-    |>.emit (0x21 :: u16le wramFmtBuf) |>.emit [0x06, 3]
+    |>.emit [0x3E, 39]
+    |>.emit (0xEA :: u16le (wramFmtBuf + 4))
+    |>.emit [0x3E, 0xFF]
+    |>.emit (0xEA :: u16le (wramFmtBuf + 9))
+    |>.emit (0x21 :: u16le wramFmtBuf)
+    |>.emit [0x06, 3]
     |>.lbl "fsol_trim"
-    |>.emit [0x7E, 0xFE, 1] |>.jrNZ "fsol_done"
-    |>.emit [0x36, 0, 0x23, 0x05] |>.jrNZ "fsol_trim"
-    |>.lbl "fsol_done" |>.emit [0xC9]
+    |>.emit [0x7E, 0xFE, 1]
+    |>.jrNZ "fsol_done"
+    |>.emit [0x36, 0, 0x23, 0x05]
+    |>.jrNZ "fsol_trim"
+    |>.lbl "fsol_done"
+    |>.emit [0xC9]
 
 private def emitStaticData (b0 : Builder) : Builder :=
   b0
-    |>.lbl "spl_prog_id" |>.emit splTokenProgramId
-    |>.lbl "pow10_tbl" |>.emit pow10Lamports
-    |>.lbl "font_data" |>.emit (fontTiles.foldl (fun acc g => acc ++ g) [])
-    |>.lbl "tpl_top" |>.emit ([tileTL] ++ List.replicate 18 tileH ++ [tileTR])
-    |>.lbl "tpl_title" |>.emit (encodeRawRow tileV "  LEAN-GB SIGNER  " tileV)
-    |>.lbl "tpl_div" |>.emit ([tileTeeL] ++ List.replicate 18 tileH ++ [tileTeeR])
-    |>.lbl "tpl_bot" |>.emit ([tileBL] ++ List.replicate 18 tileH ++ [tileBR])
-    |>.lbl "str_ver_leg" |>.emit (encodeStr "VER: LEGACY")
-    |>.lbl "str_ver_v0" |>.emit (encodeStr "VER: V0 (ALTS)")
-    |>.lbl "str_ver_v1" |>.emit (encodeStr "VER: V1 (CONFIG)")
-    |>.lbl "str_ver_v2" |>.emit (encodeStr "VER: V2 PQ MLDSA")
-    |>.lbl "str_ver_inv" |>.emit (encodeStr "VER: INVALID")
-    |>.lbl "str_sig_lbl" |>.emit (encodeStr "SIG:")
-    |>.lbl "str_k_lbl" |>.emit (encodeStr " K:")
-    |>.lbl "str_ix_lbl" |>.emit (encodeStr " IX:")
-    |>.lbl "str_cfg_lbl" |>.emit (encodeStr "CFG:")
-    |>.lbl "str_cfg_len" |>.emit (encodeStr " LEN:")
-    |>.lbl "str_cfg_end" |>.emit (encodeStr "B OK")
-    |>.lbl "str_cfg_bad" |>.emit (encodeStr " BAD MASK!")
-    |>.lbl "str_cfg_none" |>.emit (encodeStr "CFG: NONE")
-    |>.lbl "str_prog_sys" |>.emit (encodeStr "PROG: SYS XFER")
-    |>.lbl "str_prog_spl" |>.emit (encodeStr "PROG: SPL XFER")
-    |>.lbl "str_prog_cust" |>.emit (encodeStr "PROG: CUSTOM PROG")
-    |>.lbl "str_prog_blk" |>.emit (encodeStr "PROG: BLOCKED")
-    |>.lbl "str_amt_lbl" |>.emit (encodeStr "AMT:")
-    |>.lbl "str_sol_sfx" |>.emit (encodeStr " SOL")
-    |>.lbl "str_tok_sfx" |>.emit (encodeStr " TOK")
-    |>.lbl "str_amt_na" |>.emit (encodeStr "AMT: N/A")
-    |>.lbl "str_to_lbl" |>.emit (encodeStr "TO (FIRST 8B):")
-    |>.lbl "str_bh_lbl" |>.emit (encodeStr "BLOCKHASH (8B):")
-    |>.lbl "str_verified_hint" |>.emit (encodeStr "LEAN 4 PROVEN ROM")
-    |>.lbl "str_blocked_hint" |>.emit (encodeStr "PRESS [A] BLOCKED")
-    |>.lbl "str_st_ready" |>.emit (encodeStr " [A] OK  [B] REJ")
-    |>.lbl "str_st_approved" |>.emit (encodeStr " STATUS: APPROVED!")
-    |>.lbl "str_st_rejected" |>.emit (encodeStr " STATUS: REJECTED!")
-    |>.lbl "str_st_invalid" |>.emit (encodeStr " ERR: INVALID TX!")
+    |>.lbl "sys_prog_id"       |>.emit systemProgramId
+    |>.lbl "spl_prog_id"       |>.emit splTokenProgramId
+    |>.lbl "token2022_prog_id" |>.emit token2022ProgramId
+    |>.lbl "compute_budget_id" |>.emit computeBudgetProgramId
+    |>.lbl "memo_v2_id"        |>.emit memoV2ProgramId
+    |>.lbl "memo_v1_id"        |>.emit memoV1ProgramId
+    |>.lbl "pow10_tbl"         |>.emit pow10Lamports
+    |>.lbl "font_data"         |>.emit (fontTiles.foldl (fun acc g => acc ++ g) [])
+    |>.lbl "tpl_top"           |>.emit ([tileTL] ++ List.replicate 18 tileH ++ [tileTR])
+    |>.lbl "tpl_title"         |>.emit (encodeRawRow tileV "  LEAN-GB SIGNER  " tileV)
+    |>.lbl "tpl_div"           |>.emit ([tileTeeL] ++ List.replicate 18 tileH ++ [tileTeeR])
+    |>.lbl "tpl_bot"           |>.emit ([tileBL] ++ List.replicate 18 tileH ++ [tileBR])
+    |>.lbl "str_ver_leg"       |>.emit (encodeStr "VER: LEGACY")
+    |>.lbl "str_ver_v0"        |>.emit (encodeStr "VER: V0 ALT")
+    |>.lbl "str_ver_v1"        |>.emit (encodeStr "VER: V1 CFG")
+    |>.lbl "str_ver_v2"        |>.emit (encodeStr "VER: V2 PQ")
+    |>.lbl "str_ver_inv"       |>.emit (encodeStr "VER: INVALID")
+    |>.lbl "str_pg_lbl"        |>.emit (encodeStr "PG:")
+    |>.lbl "str_sig_ok"        |>.emit (encodeStr "SIG:OK")
+    |>.lbl "str_no_sig"        |>.emit (encodeStr "NO-SIG")
+    |>.lbl "str_danger"        |>.emit (encodeStr "!DANGER!")
+    |>.lbl "str_warn"          |>.emit (encodeStr "!WARN!")
+    |>.lbl "str_safe"          |>.emit (encodeStr "SAFE")
+    |>.lbl "str_blocked"       |>.emit (encodeStr "BLOCKED!")
+    |>.lbl "str_amt_lbl"       |>.emit (encodeStr "AMT:")
+    |>.lbl "str_sol_unit"      |>.emit (encodeStr " SOL")
+    |>.lbl "str_tok_unit"      |>.emit (encodeStr " TOK")
+    |>.lbl "str_id_lbl"        |>.emit (encodeStr "ID: ")
+    |>.lbl "str_memo_lbl"      |>.emit (encodeStr "MEMO:")
+    |>.lbl "str_to_lbl"        |>.emit (encodeStr "TO:")
+    |>.lbl "str_to_alt"        |>.emit (encodeStr "TO: ALT#")
+    |>.lbl "str_alt_unres"     |>.emit (encodeStr "  (UNRESOLVED ALT)")
+    |>.lbl "str_bh_lbl"        |>.emit (encodeStr "BH:")
+    |>.lbl "str_ix_danger"     |>.emit (encodeStr "RISK: !DANGER!")
+    |>.lbl "str_ix_warn"       |>.emit (encodeStr "RISK: !WARN!")
+    |>.lbl "str_ix_ok"         |>.emit (encodeStr "RISK: OK")
+    |>.lbl "str_bar_next"      |>.emit (encodeStr "[>] NEXT   [B] REJ")
+    |>.lbl "str_bar_sign"      |>.emit (encodeStr "[A] SIGN   [B] REJ")
+    |>.lbl "str_bar_err"       |>.emit (encodeStr "SIGNING BLOCKED!")
+    |>.lbl "str_err_invalid"   |>.emit (encodeStr "ERR: INVALID TX!")
+    |>.lbl "str_err_signer"    |>.emit (encodeStr "ERR: NOT A SIGNER")
+    |>.lbl "str_sign_locked"   |>.emit (encodeStr "APPROVAL LOCKED")
+    |>.lbl "str_st_approved"   |>.emit (encodeStr "STATUS: APPROVED!")
+    |>.lbl "str_st_rejected"   |>.emit (encodeStr "STATUS: REJECTED!")
+    |>.lbl "str_foot_ready"    |>.emit (encodeStr "ALL PAGES VIEWED")
+    |>.lbl "str_foot_lock"     |>.emit (encodeStr "VIEW ALL TO SIGN")
+    |>.lbl "str_foot_done"     |>.emit (encodeStr "LEAN4 VERIFIED")
+    |>.lbl "str_foot_err"      |>.emit (encodeStr "KERNEL GATE: DENY")
+    -- Instruction labels (<= 18 chars each)
+    |>.lbl "str_ix_sys_crt"    |>.emit (encodeStr "IX: SYS CREATE")
+    |>.lbl "str_ix_sys_asg"    |>.emit (encodeStr "IX: SYS ASSIGN!")
+    |>.lbl "str_ix_sys_xfr"    |>.emit (encodeStr "IX: SYS TRANSFER")
+    |>.lbl "str_ix_sys_alc"    |>.emit (encodeStr "IX: SYS ALLOCATE")
+    |>.lbl "str_ix_spl_xfr"    |>.emit (encodeStr "IX: SPL TRANSFER")
+    |>.lbl "str_ix_spl_app"    |>.emit (encodeStr "IX: SPL APPROVE!")
+    |>.lbl "str_ix_spl_aut"    |>.emit (encodeStr "IX: SPL SET AUTH!")
+    |>.lbl "str_ix_spl_brn"    |>.emit (encodeStr "IX: SPL BURN")
+    |>.lbl "str_ix_spl_cls"    |>.emit (encodeStr "IX: SPL CLOSE!")
+    |>.lbl "str_ix_spl_xck"    |>.emit (encodeStr "IX: SPL XFER CHK")
+    |>.lbl "str_ix_spl_ack"    |>.emit (encodeStr "IX: SPL APP CHK!")
+    |>.lbl "str_ix_spl_bck"    |>.emit (encodeStr "IX: SPL BURN CHK")
+    |>.lbl "str_ix_cb_heap"    |>.emit (encodeStr "IX: CB HEAP FRAME")
+    |>.lbl "str_ix_cb_lim"     |>.emit (encodeStr "IX: CB CU LIMIT")
+    |>.lbl "str_ix_cb_prc"     |>.emit (encodeStr "IX: CB CU PRICE")
+    |>.lbl "str_ix_cb_acc"     |>.emit (encodeStr "IX: CB ACCT LIMIT")
+    |>.lbl "str_ix_memo2"      |>.emit (encodeStr "IX: MEMO V2")
+    |>.lbl "str_ix_memo1"      |>.emit (encodeStr "IX: MEMO V1")
+    |>.lbl "str_ix_unk"        |>.emit (encodeStr "IX: UNKNOWN PROG!")
 
 def buildMainProgram : List UInt8 :=
   let b : Builder := { base := addrMain }
   let b := emitMainHeader b
   let b := emitParseLegacyV0 b
-  let b := emitParseV1V2 b
-  let b := emitRecognizeIx b
-  let b := emitDrawFrameAndText b
-  let b := emitDrawDetailsAndLoop b
-  let b := emitHelpersA b
+  let b := emitWalletAndParseLoop b
+  let b := emitClassifier b
+  let b := emitAltsAndHelpers b
+  let b := emitDrawAndLoop b
+  let b := emitDrawPage b
+  let b := emitDrawHelpers b
   let b := emitFormatSol b
   let b := emitStaticData b
   b.resolve
 
-/-- Build a complete 32 KB MBC0 `.gb` cartridge embedding `txMessage` at `0x4000`. -/
-def buildSignerRom (txMessage : ByteArray) : ByteArray :=
+/-- Build a complete 32 KB MBC0 `.gb` cartridge embedding `txPayload` at `0x4000`
+and the 32-byte `walletPubkey` at `0x3FDC..0x3FFB`. -/
+def buildSignerRom (txPayload walletPubkey : ByteArray) : ByteArray :=
   let base := ByteArray.mk (Array.replicate romSize (0 : UInt8))
   let r1 := patchBytes base 0x0040 [0xD9]
   let r2 := patchBytes r1 0x0100 (0x00 :: 0xC3 :: u16le addrMain)
@@ -820,11 +1685,16 @@ def buildSignerRom (txMessage : ByteArray) : ByteArray :=
   let r5 := patchBytes r4 0x0147 [0x00, 0x00, 0x00]
   let r6 := patchBytes r5 addrVersionDispatch emitVersionDispatch
   let r7 := patchBytes r6 addrConfigMaskCheck emitConfigMaskCheck
-  let r8 := patchBytes r7 addrCompactU16 emitCompactU16
-  let r9 := patchBytes r8 addrMain buildMainProgram
-  let len := min txMessage.size (romSize - addrTxPayload)
-  let r10 := patchBytes r9 addrTxLen (u16le len)
-  let r11 := patchByteArray r10 addrTxPayload (txMessage.extract 0 len)
-  finalizeHeader (normalizeRomSize r11)
+  let r8 := patchBytes r7 addrCheckedAdvance emitCheckedAdvance
+  let r9 := patchBytes r8 addrCheckExactEnd emitCheckExactEnd
+  let r10 := patchBytes r9 addrCompactU16 emitCompactU16
+  let r11 := patchBytes r10 addrApprovalGate emitApprovalGate
+  let r12 := patchBytes r11 addrMain buildMainProgram
+  let wlen := min walletPubkey.size 32
+  let r13 := patchByteArray r12 addrWalletPubkey (walletPubkey.extract 0 wlen)
+  let len := min txPayload.size (romSize - addrTxPayload)
+  let r14 := patchBytes r13 addrTxLen (u16le len)
+  let r15 := patchByteArray r14 addrTxPayload (txPayload.extract 0 len)
+  finalizeHeader (normalizeRomSize r15)
 
 end LeanGB.SignerRom

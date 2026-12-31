@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 /**
- * Execute all 4 Lean-emitted 32 KB .gb clear-signer ROMs LIVE on unmodified Agave 4.5.0
- * inside emulator/build/gameboy.so.
- * Verifies 0 pixel diffs vs reference LR35902 emulator, exact WRAM state, and CU budgets.
+ * Execute ALL Lean-emitted 32 KB .gb clear-signer ROMs LIVE on unmodified Agave 4.5.0
+ * inside emulator/build/gameboy.so, driving each case's full multi-frame joypad script
+ * from build/tx_fixtures.json. Verifies 0/23,040 pixel diffs vs the reference LR35902
+ * vectors in build/ref_vectors.json and exact WRAM state on every frame.
+ * Env: RPC_URL (default http://127.0.0.1:18899), PAYER_PATH (required funded keypair JSON).
  */
 import {
   createSolanaRpc, createKeyPairSignerFromBytes, generateKeyPairSigner, pipe,
@@ -22,7 +24,7 @@ const payerBytes = new Uint8Array(JSON.parse(fs.readFileSync(PAYER_PATH, 'utf8')
 const payer = await createKeyPairSignerFromBytes(payerBytes);
 const addrEnc = getAddressEncoder();
 const SYSTEM = address('11111111111111111111111111111111');
-const SOLANA_BIN = `${process.env.HOME}/.local/share/solana/install/active_release/bin/solana`;
+const SOLANA_BIN = process.env.SOLANA_BIN || `${process.env.HOME}/.local/share/solana/install/active_release/bin/solana`;
 
 const ROOT = new URL('.', import.meta.url).pathname;
 const SO_PATH = `${ROOT}emulator/build/gameboy.so`;
@@ -35,6 +37,7 @@ const OFF_WRAM = 8320;
 const OFF_FB = 16800;
 const FB_SIZE = 5760;
 const FB_PIXELS = 23040;
+const WRAM_BYTES = 96; // covers status..flags incl. curPage/maxViewed/hasDanger/altBadge
 
 const IX_INIT = 0;
 const IX_WRITE_ROM_CHUNK = 1;
@@ -137,7 +140,7 @@ async function readState(stateAddr) {
   const buf = Buffer.from(acct.value.data[0], 'base64');
   return {
     lastInsns: buf.readUInt32LE(OFF_LAST_INSNS),
-    wram: buf.subarray(OFF_WRAM, OFF_WRAM + 32),
+    wram: buf.subarray(OFF_WRAM, OFF_WRAM + WRAM_BYTES),
     fb: buf.subarray(OFF_FB, OFF_FB + FB_SIZE),
   };
 }
@@ -192,52 +195,71 @@ const dump = {
 
 for (const c of meta.cases) {
   const ref = refVec.cases[c.name];
+  if (!ref) throw new Error(`No reference vectors for case ${c.name}`);
   const rom = new Uint8Array(fs.readFileSync(`${BUILD}/${c.romFile}`));
   await uploadRom(progAddr, romAcct.address, rom);
 
   const initRes = await sendTx([initIx(progAddr, romAcct.address, stateAcct.address)], { cuLimit: 50_000 });
   const initCu = extractProgCU(initRes.logs, progAddr);
 
-  // Frame 0: parse + render full clear-signing screen in ONE Solana tx
-  const f0Res = await sendTx([stepFrameIx(progAddr, romAcct.address, stateAcct.address, 0, 25000, 1)], { cuLimit: 1_100_000 });
-  const f0Cu = extractProgCU(f0Res.logs, progAddr);
-  const st0 = await readState(stateAcct.address);
-  const f0Diffs = countPixelDiffs(st0.fb, Buffer.from(ref.f0FbHex, 'hex'));
-  const f0WramMatch = st0.wram.toString('hex') === ref.f0WramHex;
+  const frames = ref.frames;
+  if (!Array.isArray(frames) || frames.length === 0) throw new Error(`${c.name}: missing reference frames`);
 
-  // Frame 1: apply joypad button (BTN_A / BTN_B)
-  const f1Res = await sendTx([stepFrameIx(progAddr, romAcct.address, stateAcct.address, ref.joy1, 25000, 1)], { cuLimit: 400_000 });
-  const f1Cu = extractProgCU(f1Res.logs, progAddr);
-  const st1 = await readState(stateAcct.address);
-  const f1Diffs = countPixelDiffs(st1.fb, Buffer.from(ref.f1FbHex, 'hex'));
-  const f1WramMatch = st1.wram.toString('hex') === ref.f1WramHex;
+  const outFrames = [];
+  let prevStatus = null;
+  for (let fi = 0; fi < frames.length; fi++) {
+    const rf = frames[fi];
+    const joy = rf.joy;
+    const cuLimit = fi === 0 ? 1_100_000 : 400_000;
+    const res = await sendTx([stepFrameIx(progAddr, romAcct.address, stateAcct.address, joy, 25000, 1)], { cuLimit });
+    const cu = extractProgCU(res.logs, progAddr);
+    const st = await readState(stateAcct.address);
+    const expFb = Buffer.from(rf.fbHex, 'hex');
+    const expWram = Buffer.from(rf.wramHex, 'hex');
+    const pxDiffs = countPixelDiffs(st.fb, expFb);
+    const wramMatch = st.wram.toString('hex') === expWram.toString('hex');
+    const status = st.wram[0];
 
-  if (f0Diffs !== 0 || f1Diffs !== 0 || !f0WramMatch || !f1WramMatch) {
-    throw new Error(`${c.name} MISMATCH: f0Diffs=${f0Diffs} f1Diffs=${f1Diffs} wram0=${f0WramMatch} wram1=${f1WramMatch}`);
+    if (pxDiffs !== 0 || !wramMatch || status !== rf.status) {
+      throw new Error(`${c.name} frame ${fi} MISMATCH: pxDiffs=${pxDiffs}/${FB_PIXELS} wramMatch=${wramMatch} status=0x${status.toString(16)} expected=0x${rf.status.toString(16)}`);
+    }
+
+    outFrames.push({
+      joy,
+      cu,
+      insns: st.lastInsns,
+      status,
+      pxDiffs,
+      wramHex: st.wram.toString('hex'),
+      fbHex: st.fb.toString('hex'),
+    });
+    prevStatus = status;
   }
 
+  const last = outFrames[outFrames.length - 1];
   dump.cases[c.name] = {
     romFile: c.romFile,
+    action: c.action,
     initCu,
-    f0Cu,
-    f1Cu,
-    f0Insns: st0.lastInsns,
-    f1Insns: st1.lastInsns,
-    f0Diffs,
-    f1Diffs,
-    f0Status: st0.wram[0],
-    f1Status: st1.wram[0],
-    joy1: ref.joy1,
-    f0WramHex: st0.wram.toString('hex'),
-    f1WramHex: st1.wram.toString('hex'),
-    f0FbHex: st0.fb.toString('hex'),
-    f1FbHex: st1.fb.toString('hex'),
+    frames: outFrames,
+    // Back-compat flat fields for the showcase renderer (F0 + final frame).
+    f0Cu: outFrames[0].cu,
+    f0Insns: outFrames[0].insns,
+    f0Status: outFrames[0].status,
+    f0WramHex: outFrames[0].wramHex,
+    f0FbHex: outFrames[0].fbHex,
+    f1Cu: last.cu,
+    f1Insns: last.insns,
+    f1Status: last.status,
+    f1WramHex: last.wramHex,
+    f1FbHex: last.fbHex,
   };
 
   console.log(
-    `  [PASS] ${c.romFile.padEnd(25)} | Init=${String(initCu).padStart(4)} CU | F0=${f0Cu.toLocaleString().padStart(7)} CU (${st0.lastInsns} insns, ${f0Diffs}/${FB_PIXELS} px) | F1=${f1Cu.toLocaleString().padStart(7)} CU (joy=0x${ref.joy1.toString(16)}, st=0x${st0.wram[0].toString(16)}->0x${st1.wram[0].toString(16)}, ${f1Diffs}/${FB_PIXELS} px)`
+    `  [PASS] ${c.romFile.padEnd(32)} | Init=${String(initCu).padStart(4)} CU | ${outFrames.length} frames | ` +
+    `F0=${outFrames[0].cu.toLocaleString().padStart(7)} CU | final st=0x${last.status.toString(16)} | 0/${FB_PIXELS} px diffs every frame`
   );
 }
 
 fs.writeFileSync(`${BUILD}/agave_frames.json`, JSON.stringify(dump, null, 2));
-console.log(`\nALL 4 LEAN-GB SIGNER ROMS VERIFIED LIVE ON AGAVE 4.5.0!`);
+console.log(`\nALL ${meta.cases.length} LEAN-GB SIGNER ROMS VERIFIED LIVE ON AGAVE 4.5.0!`);

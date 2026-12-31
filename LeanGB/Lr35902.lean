@@ -36,6 +36,13 @@ def CpuState.setBC (s : CpuState) (v : Nat) : CpuState :=
   let v16 := v % 65536
   { s with b := UInt8.ofNat (v16 / 256), c := UInt8.ofNat (v16 % 256) }
 
+def CpuState.de (s : CpuState) : Nat :=
+  s.d.toNat * 256 + s.e.toNat
+
+def CpuState.setDE (s : CpuState) (v : Nat) : CpuState :=
+  let v16 := v % 65536
+  { s with d := UInt8.ofNat (v16 / 256), e := UInt8.ofNat (v16 % 256) }
+
 def subFlags (a b : UInt8) : Bool × Bool × Bool × Bool :=
   let res := a - b
   (res == 0, true, (a &&& 0x0F) < (b &&& 0x0F), a < b)
@@ -71,37 +78,133 @@ def step (code : List UInt8) (s : CpuState) : Option CpuState :=
     let pc1 := (s.pc + 1) % 65536
     match op.toNat with
     | 0x00 => some { s with pc := pc1 }                                       -- NOP
+    | 0x02 =>                                                                  -- LD (BC), A
+      some { s with mem := fun addr => if addr == s.bc then s.a else s.mem addr, pc := pc1 }
+    | 0x03 =>                                                                  -- INC BC
+      some { s.setBC (s.bc + 1) with pc := pc1 }
+    | 0x04 =>                                                                  -- INC B
+      let (z, n, h, c) := incFlags s.b s.flagC
+      some { s with b := s.b + 1, flagZ := z, flagN := n, flagH := h, flagC := c, pc := pc1 }
+    | 0x05 =>                                                                  -- DEC B
+      let res := s.b - 1
+      some { s with b := res, flagZ := res == 0, flagN := true, flagH := (s.b &&& 0x0F) == 0, pc := pc1 }
     | 0x01 =>                                                                  -- LD BC, d16
       let lo := fetchByte code s pc1
       let hi := fetchByte code s ((pc1 + 1) % 65536)
       some { s with c := lo, b := hi, pc := (pc1 + 2) % 65536 }
     | 0x06 =>                                                                  -- LD B, d8
       some { s with b := fetchByte code s pc1, pc := (pc1 + 1) % 65536 }
+    | 0x09 =>                                                                  -- ADD HL, BC
+      let hl := s.hl
+      let bc := s.bc
+      let sum := hl + bc
+      some { s.setHL sum with flagN := false, flagH := (hl % 4096) + (bc % 4096) > 4095, flagC := sum >= 65536, pc := pc1 }
+    | 0x0A =>                                                                  -- LD A, (BC)
+      some { s with a := s.mem s.bc, pc := pc1 }
+    | 0x0B =>                                                                  -- DEC BC
+      some { s.setBC (s.bc - 1) with pc := pc1 }
+    | 0x0C =>                                                                  -- INC C
+      let (z, n, h, c) := incFlags s.c s.flagC
+      some { s with c := s.c + 1, flagZ := z, flagN := n, flagH := h, flagC := c, pc := pc1 }
+    | 0x0D =>                                                                  -- DEC C
+      let res := s.c - 1
+      some { s with c := res, flagZ := res == 0, flagN := true, flagH := (s.c &&& 0x0F) == 0, pc := pc1 }
     | 0x0E =>                                                                  -- LD C, d8
       some { s with c := fetchByte code s pc1, pc := (pc1 + 1) % 65536 }
     | 0x0F =>                                                                  -- RRCA
       let cbit := (s.a &&& 1) != 0
       let res := (s.a >>> 1) ||| (if cbit then 0x80 else 0)
       some { s with a := res, flagZ := false, flagN := false, flagH := false, flagC := cbit, pc := pc1 }
+    | 0x11 =>                                                                  -- LD DE, d16
+      let lo := fetchByte code s pc1
+      let hi := fetchByte code s ((pc1 + 1) % 65536)
+      some { s with e := lo, d := hi, pc := (pc1 + 2) % 65536 }
+    | 0x12 =>                                                                  -- LD (DE), A
+      some { s with mem := fun addr => if addr == s.de then s.a else s.mem addr, pc := pc1 }
+    | 0x13 =>                                                                  -- INC DE
+      some { s.setDE (s.de + 1) with pc := pc1 }
+    | 0x14 =>                                                                  -- INC D
+      let (z, n, h, c) := incFlags s.d s.flagC
+      some { s with d := s.d + 1, flagZ := z, flagN := n, flagH := h, flagC := c, pc := pc1 }
+    | 0x15 =>                                                                  -- DEC D
+      let res := s.d - 1
+      some { s with d := res, flagZ := res == 0, flagN := true, flagH := (s.d &&& 0x0F) == 0, pc := pc1 }
+    | 0x18 =>                                                                  -- JR r8
+      let rel := fetchByte code s pc1
+      let nextPc := (pc1 + 1) % 65536
+      some { s with pc := applyRel nextPc rel }
+    | 0x19 =>                                                                  -- ADD HL, DE
+      let hl := s.hl
+      let de := s.de
+      let sum := hl + de
+      some { s.setHL sum with flagN := false, flagH := (hl % 4096) + (de % 4096) > 4095, flagC := sum >= 65536, pc := pc1 }
+    | 0x1A =>                                                                  -- LD A, (DE)
+      some { s with a := s.mem s.de, pc := pc1 }
+    | 0x1B =>                                                                  -- DEC DE
+      some { s.setDE (s.de - 1) with pc := pc1 }
+    | 0x1C =>                                                                  -- INC E
+      let (z, n, h, c) := incFlags s.e s.flagC
+      some { s with e := s.e + 1, flagZ := z, flagN := n, flagH := h, flagC := c, pc := pc1 }
+    | 0x1D =>                                                                  -- DEC E
+      let res := s.e - 1
+      some { s with e := res, flagZ := res == 0, flagN := true, flagH := (s.e &&& 0x0F) == 0, pc := pc1 }
     | 0x20 =>                                                                  -- JR NZ, r8
       let rel := fetchByte code s pc1
       let nextPc := (pc1 + 1) % 65536
       some { s with pc := if !s.flagZ then applyRel nextPc rel else nextPc }
+    | 0x21 =>                                                                  -- LD HL, d16
+      let lo := fetchByte code s pc1
+      let hi := fetchByte code s ((pc1 + 1) % 65536)
+      some { s with l := lo, h := hi, pc := (pc1 + 2) % 65536 }
+    | 0x22 =>                                                                  -- LD (HL+), A
+      some { (s.setHL (s.hl + 1)) with mem := fun addr => if addr == s.hl then s.a else s.mem addr, pc := pc1 }
     | 0x23 =>                                                                  -- INC HL
       some { s.setHL (s.hl + 1) with pc := pc1 }
     | 0x28 =>                                                                  -- JR Z, r8
       let rel := fetchByte code s pc1
       let nextPc := (pc1 + 1) % 65536
       some { s with pc := if s.flagZ then applyRel nextPc rel else nextPc }
+    | 0x29 =>                                                                  -- ADD HL, HL
+      let hl := s.hl
+      let sum := hl + hl
+      some { s.setHL sum with flagN := false, flagH := (hl % 4096) + (hl % 4096) > 4095, flagC := sum >= 65536, pc := pc1 }
     | 0x2A =>                                                                  -- LD A, (HL+)
       let val := s.mem s.hl
       some { s.setHL (s.hl + 1) with a := val, pc := pc1 }
+    | 0x2B =>                                                                  -- DEC HL
+      some { s.setHL (s.hl - 1) with pc := pc1 }
+    | 0x2C =>                                                                  -- INC L
+      let (z, n, h, c) := incFlags s.l s.flagC
+      some { s with l := s.l + 1, flagZ := z, flagN := n, flagH := h, flagC := c, pc := pc1 }
+    | 0x2D =>                                                                  -- DEC L
+      let res := s.l - 1
+      some { s with l := res, flagZ := res == 0, flagN := true, flagH := (s.l &&& 0x0F) == 0, pc := pc1 }
     | 0x30 =>                                                                  -- JR NC, r8
       let rel := fetchByte code s pc1
       let nextPc := (pc1 + 1) % 65536
       some { s with pc := if !s.flagC then applyRel nextPc rel else nextPc }
+    | 0x31 =>                                                                  -- LD SP, d16
+      let lo := fetchByte code s pc1
+      let hi := fetchByte code s ((pc1 + 1) % 65536)
+      some { s with sp := lo.toNat + hi.toNat * 256, pc := (pc1 + 2) % 65536 }
+    | 0x32 =>                                                                  -- LD (HL-), A
+      some { (s.setHL (s.hl - 1)) with mem := fun addr => if addr == s.hl then s.a else s.mem addr, pc := pc1 }
     | 0x37 =>                                                                  -- SCF
       some { s with flagN := false, flagH := false, flagC := true, pc := pc1 }
+    | 0x38 =>                                                                  -- JR C, r8
+      let rel := fetchByte code s pc1
+      let nextPc := (pc1 + 1) % 65536
+      some { s with pc := if s.flagC then applyRel nextPc rel else nextPc }
+    | 0x39 =>                                                                  -- ADD HL, SP
+      let hl := s.hl
+      let sum := hl + s.sp
+      some { s.setHL sum with flagN := false, flagH := (hl % 4096) + (s.sp % 4096) > 4095, flagC := sum >= 65536, pc := pc1 }
+    | 0x3A =>                                                                  -- LD A, (HL-)
+      let val := s.mem s.hl
+      some { s.setHL (s.hl - 1) with a := val, pc := pc1 }
+    | 0x3D =>                                                                  -- DEC A
+      let res := s.a - 1
+      some { s with a := res, flagZ := res == 0, flagN := true, flagH := (s.a &&& 0x0F) == 0, pc := pc1 }
     | 0x3C =>                                                                  -- INC A
       let (z, n, h, c) := incFlags s.a s.flagC
       some { s with a := s.a + 1, flagZ := z, flagN := n, flagH := h, flagC := c, pc := pc1 }
@@ -109,13 +212,32 @@ def step (code : List UInt8) (s : CpuState) : Option CpuState :=
       some { s with a := fetchByte code s pc1, pc := (pc1 + 1) % 65536 }
     | 0x3F =>                                                                  -- CCF
       some { s with flagN := false, flagH := false, flagC := !s.flagC, pc := pc1 }
+    | 0x46 =>                                                                  -- LD B, (HL)
+      some { s with b := s.mem s.hl, pc := pc1 }
     | 0x47 => some { s with b := s.a, pc := pc1 }                              -- LD B, A
+    | 0x4E =>                                                                  -- LD C, (HL)
+      some { s with c := s.mem s.hl, pc := pc1 }
     | 0x4F => some { s with c := s.a, pc := pc1 }                              -- LD C, A
+    | 0x57 => some { s with d := s.a, pc := pc1 }                              -- LD D, A
+    | 0x5F => some { s with e := s.a, pc := pc1 }                              -- LD E, A
+    | 0x67 => some { s with h := s.a, pc := pc1 }                              -- LD H, A
+    | 0x6F => some { s with l := s.a, pc := pc1 }                              -- LD L, A
     | 0x76 => some { s with halted := true, pc := pc1 }                        -- HALT
+    | 0x77 =>                                                                  -- LD (HL), A
+      some { s with mem := fun addr => if addr == s.hl then s.a else s.mem addr, pc := pc1 }
     | 0x78 => some { s with a := s.b, pc := pc1 }                              -- LD A, B
     | 0x79 => some { s with a := s.c, pc := pc1 }                              -- LD A, C
+    | 0x7A => some { s with a := s.d, pc := pc1 }                              -- LD A, D
+    | 0x7B => some { s with a := s.e, pc := pc1 }                              -- LD A, E
+    | 0x7C => some { s with a := s.h, pc := pc1 }                              -- LD A, H
+    | 0x7D => some { s with a := s.l, pc := pc1 }                              -- LD A, L
+    | 0x7E =>                                                                  -- LD A, (HL)
+      some { s with a := s.mem s.hl, pc := pc1 }
     | 0xAF =>                                                                  -- XOR A
       some { s with a := 0, flagZ := true, flagN := false, flagH := false, flagC := false, pc := pc1 }
+    | 0xB0 =>                                                                  -- OR B
+      let res := s.a ||| s.b
+      some { s with a := res, flagZ := res == 0, flagN := false, flagH := false, flagC := false, pc := pc1 }
     | 0xB1 =>                                                                  -- OR C
       let res := s.a ||| s.c
       some { s with a := res, flagZ := res == 0, flagN := false, flagH := false, flagC := false, pc := pc1 }
@@ -124,6 +246,18 @@ def step (code : List UInt8) (s : CpuState) : Option CpuState :=
       some { s with a := res, flagZ := res == 0, flagN := false, flagH := false, flagC := false, pc := pc1 }
     | 0xB7 =>                                                                  -- OR A
       some { s with flagZ := s.a == 0, flagN := false, flagH := false, flagC := false, pc := pc1 }
+    | 0xB8 =>                                                                  -- CP B
+      let (z, n, h, c) := subFlags s.a s.b
+      some { s with flagZ := z, flagN := n, flagH := h, flagC := c, pc := pc1 }
+    | 0xB9 =>                                                                  -- CP C
+      let (z, n, h, c) := subFlags s.a s.c
+      some { s with flagZ := z, flagN := n, flagH := h, flagC := c, pc := pc1 }
+    | 0xBA =>                                                                  -- CP D
+      let (z, n, h, c) := subFlags s.a s.d
+      some { s with flagZ := z, flagN := n, flagH := h, flagC := c, pc := pc1 }
+    | 0xBB =>                                                                  -- CP E
+      let (z, n, h, c) := subFlags s.a s.e
+      some { s with flagZ := z, flagN := n, flagH := h, flagC := c, pc := pc1 }
     | 0xC6 =>                                                                  -- ADD A, d8
       let d8 := fetchByte code s pc1
       let (z, n, h, c) := addFlags s.a d8
@@ -137,6 +271,10 @@ def step (code : List UInt8) (s : CpuState) : Option CpuState :=
         let cbit := (s.b &&& 1) != 0
         let res := s.b >>> 1
         some { s with b := res, flagZ := res == 0, flagN := false, flagH := false, flagC := cbit, pc := pc2 }
+      | 0x3F =>                                                                -- SRL A
+        let cbit := (s.a &&& 1) != 0
+        let res := s.a >>> 1
+        some { s with a := res, flagZ := res == 0, flagN := false, flagH := false, flagC := cbit, pc := pc2 }
       | 0x50 =>                                                                -- BIT 2, B
         some { s with flagZ := (s.b &&& 0x04) == 0, flagN := false, flagH := true, pc := pc2 }
       | 0x58 =>                                                                -- BIT 3, B
@@ -150,9 +288,33 @@ def step (code : List UInt8) (s : CpuState) : Option CpuState :=
       let d8 := fetchByte code s pc1
       let (z, n, h, c) := subFlags s.a d8
       some { s with a := s.a - d8, flagZ := z, flagN := n, flagH := h, flagC := c, pc := (pc1 + 1) % 65536 }
+    | 0xE0 =>                                                                  -- LDH (a8), A
+      let a8 := fetchByte code s pc1
+      let addr := 0xFF00 + a8.toNat
+      some { s with mem := fun x => if x == addr then s.a else s.mem x, pc := (pc1 + 1) % 65536 }
     | 0xE6 =>                                                                  -- AND d8
       let res := s.a &&& fetchByte code s pc1
       some { s with a := res, flagZ := res == 0, flagN := false, flagH := true, flagC := false, pc := (pc1 + 1) % 65536 }
+    | 0xEA =>                                                                  -- LD (a16), A
+      let lo := fetchByte code s pc1
+      let hi := fetchByte code s ((pc1 + 1) % 65536)
+      let addr := lo.toNat + hi.toNat * 256
+      some { s with mem := fun x => if x == addr then s.a else s.mem x, pc := (pc1 + 2) % 65536 }
+    | 0xEE =>                                                                  -- XOR d8
+      let d8 := fetchByte code s pc1
+      let res := s.a ^^^ d8
+      some { s with a := res, flagZ := res == 0, flagN := false, flagH := false, flagC := false, pc := (pc1 + 1) % 65536 }
+    | 0xF0 =>                                                                  -- LDH A, (a8)
+      let a8 := fetchByte code s pc1
+      some { s with a := s.mem (0xFF00 + a8.toNat), pc := (pc1 + 1) % 65536 }
+    | 0xF6 =>                                                                  -- OR d8
+      let res := s.a ||| fetchByte code s pc1
+      some { s with a := res, flagZ := res == 0, flagN := false, flagH := false, flagC := false, pc := (pc1 + 1) % 65536 }
+    | 0xFA =>                                                                  -- LD A, (a16)
+      let lo := fetchByte code s pc1
+      let hi := fetchByte code s ((pc1 + 1) % 65536)
+      let addr := lo.toNat + hi.toNat * 256
+      some { s with a := s.mem addr, pc := (pc1 + 2) % 65536 }
     | 0xFE =>                                                                  -- CP d8
       let d8 := fetchByte code s pc1
       let (z, n, h, c) := subFlags s.a d8

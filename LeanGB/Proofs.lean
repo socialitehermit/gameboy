@@ -10,14 +10,14 @@ open LeanGB.SignerRom
 
 /-! ## 1. Cartridge Size & Header Checksum Proofs -/
 
-theorem rom_size_32768 (tx : ByteArray) :
-    (buildSignerRom tx).size = 32768 := by
+theorem rom_size_32768 (txPayload walletPubkey : ByteArray) :
+    (buildSignerRom txPayload walletPubkey).size = 32768 := by
   unfold buildSignerRom
   rw [finalizeHeader_size, normalizeRomSize_size]
   rfl
 
-theorem rom_header_checksum_ok (tx : ByteArray) :
-    calcHeaderChecksum (buildSignerRom tx) = (buildSignerRom tx).get! 0x014D := by
+theorem rom_header_checksum_ok (txPayload walletPubkey : ByteArray) :
+    calcHeaderChecksum (buildSignerRom txPayload walletPubkey) = (buildSignerRom txPayload walletPubkey).get! 0x014D := by
   unfold buildSignerRom
   exact finalizeHeader_header_checksum _ (by rw [normalizeRomSize_size]; decide)
 
@@ -553,21 +553,18 @@ theorem configMask_rom_bytes_correct :
         have hbits := cfg_run_bits m0 0 (m0 &&& 3) true false true false (maskMem m0 0 0 0) 33 (by omega)
         simpa only [UInt8.zero_add] using hbits
 
-/-! ## 3. Canonical compact-u16 Correctness Proofs -/
-
-theorem compactU16_rejects_overlong :
-    ∀ b0 : UInt8, b0.toNat ≥ 0x80 → decodeCompactU16 [b0, 0x00] = none := by
-  intro b0 hb
-  have hnotlt : ¬(b0.toNat < 0x80) := by omega
-  simp [decodeCompactU16, hnotlt]
+/-! ## 3. Canonical compact-u16 Spec Proofs -/
 
 private theorem or_128_eq_add (x : Nat) (hx : x < 128) : x ||| 128 = x + 128 := by
   apply Nat.eq_of_testBit_eq
   intro i
   rw [Nat.testBit_or]
-  have hbit : ∀ j, j < 7 → Nat.testBit 128 j = false := by decide
   by_cases hi : i < 7
-  · rw [hbit i hi, Bool.or_false]
+  · have hb : Nat.testBit 128 i = false := by
+      have : 128 = 2 ^ 7 := rfl
+      rw [this]
+      exact Nat.testBit_two_pow_of_ne (by omega)
+    rw [hb, Bool.or_false]
     have hdiv : (x + 128) / 2 ^ i = x / 2 ^ i + 2 ^ (7 - i) := by
       have h7 : 7 - i + i = 7 := by omega
       have h128 : 128 = 2 ^ (7 - i) * 2 ^ i := by rw [← Nat.pow_add, h7]
@@ -587,62 +584,218 @@ private theorem or_128_eq_add (x : Nat) (hx : x < 128) : x ||| 128 = x + 128 := 
     · have hgt : 8 ≤ i := by omega
       have hpow : 256 ≤ 2 ^ i := by
         calc 256 = 2 ^ 8 := by rfl
-             _   ≤ 2 ^ i := Nat.pow_le_pow_right (by omega) hgt
+             _ ≤ 2 ^ i := Nat.pow_le_pow_right (by omega) hgt
       have h1 : x / 2 ^ i = 0 := Nat.div_eq_of_lt (by omega)
       have h2 : 128 / 2 ^ i = 0 := Nat.div_eq_of_lt (by omega)
       have h3 : (x + 128) / 2 ^ i = 0 := Nat.div_eq_of_lt (by omega)
       simp [Nat.testBit, Nat.shiftRight_eq_div_pow, h1, h2, h3]
 
-theorem compactU16_roundtrip :
-    ∀ n : Nat, n < 16384 →
+private theorem u8_ofNat_toNat (x : Nat) (hx : x < 256) : (UInt8.ofNat x).toNat = x :=
+  Nat.mod_eq_of_lt hx
+
+theorem compactU16_roundtrip_65536 :
+    ∀ n : Nat, n < 65536 →
       match encodeCompactU16 n with
       | some bs => decodeCompactU16 bs = some (n, bs.length)
       | none    => False := by
   intro n hn
   unfold encodeCompactU16
   by_cases h1 : n < 0x80
-  · have hlt : (UInt8.ofNat n).toNat = n :=
-      Nat.mod_eq_of_lt (by omega : n < 256)
+  · have hlt : (UInt8.ofNat n).toNat = n := u8_ofNat_toNat n (by omega)
     simp [h1, decodeCompactU16, hlt]
-  · have hlow_eq : n &&& 0x7F = n % 128 := Nat.and_two_pow_sub_one_eq_mod n 7
-    have hb0_val : (n &&& 0x7F) ||| 0x80 = (n % 128) + 128 := by
-      rw [hlow_eq]; exact or_128_eq_add (n % 128) (Nat.mod_lt _ (by omega))
-    have hb0_lt : (n &&& 0x7F) ||| 0x80 < 256 := by omega
-    have hb0 : (UInt8.ofNat ((n &&& 0x7F) ||| 0x80)).toNat = (n % 128) + 128 := by
-      show ((n &&& 0x7F) ||| 0x80) % 256 = (n % 128) + 128
-      rw [Nat.mod_eq_of_lt hb0_lt, hb0_val]
-    have hshr : n >>> 7 = n / 128 := by rw [Nat.shiftRight_eq_div_pow]
-    have hb1 : (UInt8.ofNat (n >>> 7)).toNat = n / 128 := by
-      rw [hshr]
-      exact Nat.mod_eq_of_lt (by omega : n / 128 < 256)
-    have hnotlt : ¬((UInt8.ofNat ((n &&& 0x7F) ||| 0x80)).toNat < 0x80) := by omega
-    have hne0 : (UInt8.ofNat (n >>> 7) == 0) = false := by
-      apply beq_false_of_ne
-      intro heq
-      have : (UInt8.ofNat (n >>> 7)).toNat = 0 := by rw [heq]; rfl
-      omega
-    have hb1lt : ¬((UInt8.ofNat (n >>> 7)).toNat ≥ 0x80) := by omega
-    have hmask : ((n % 128) + 128) &&& 0x7F = n % 128 := by
-      rw [Nat.and_two_pow_sub_one_eq_mod _ 7]; omega
-    simp only [h1, hn, ite_false, ite_true, decodeCompactU16, hnotlt, hne0, hb1lt,
-               Bool.false_or, List.length_cons, List.length_nil]
-    rw [hb0, hb1, hmask]
-    simp only [decide_false, Bool.false_eq_true, ite_false]
-    have hsum : n % 128 + n / 128 * 128 = n := by omega
-    rw [hsum]
+  · by_cases h2 : n < 16384
+    · have hlow : n &&& 0x7F = n % 128 := Nat.and_two_pow_sub_one_eq_mod n 7
+      have hb0v : (n &&& 0x7F) ||| 0x80 = n % 128 + 128 := by
+        rw [hlow]; exact or_128_eq_add _ (Nat.mod_lt _ (by omega))
+      have hb0 : (UInt8.ofNat ((n &&& 0x7F) ||| 0x80)).toNat = n % 128 + 128 := by
+        rw [u8_ofNat_toNat _ (by omega), hb0v]
+      have hb1 : (UInt8.ofNat (n >>> 7)).toNat = n / 128 := by
+        rw [u8_ofNat_toNat _ (by omega), Nat.shiftRight_eq_div_pow]
+      have hnotlt : ¬((UInt8.ofNat ((n &&& 0x7F) ||| 0x80)).toNat < 0x80) := by omega
+      have hne0 : (UInt8.ofNat (n >>> 7) == 0) = false := by
+        apply beq_false_of_ne; intro heq
+        have : (UInt8.ofNat (n >>> 7)).toNat = 0 := by rw [heq]; rfl
+        omega
+      have hb1lt : (UInt8.ofNat (n >>> 7)).toNat < 0x80 := by omega
+      have hmask : ((n % 128) + 128) &&& 0x7F = n % 128 := by
+        rw [Nat.and_two_pow_sub_one_eq_mod _ 7]; omega
+      simp only [h1, h2, ite_false, ite_true, decodeCompactU16, hnotlt, hne0, hb1lt,
+        Bool.false_eq_true, ite_false]
+      rw [hb0, hb1, hmask]
+      have hsum : n % 128 + n / 128 * 128 = n := by omega
+      rw [hsum]
+      simp
+    · have h3 : n < 65536 := hn
+      have hlow : n &&& 0x7F = n % 128 := Nat.and_two_pow_sub_one_eq_mod n 7
+      have hb0v : (n &&& 0x7F) ||| 0x80 = n % 128 + 128 := by
+        rw [hlow]; exact or_128_eq_add _ (Nat.mod_lt _ (by omega))
+      have hb0 : (UInt8.ofNat ((n &&& 0x7F) ||| 0x80)).toNat = n % 128 + 128 := by
+        rw [u8_ofNat_toNat _ (by omega), hb0v]
+      have hm1 : ((n >>> 7) &&& 0x7F) = (n / 128) % 128 := by
+        rw [Nat.shiftRight_eq_div_pow]
+        exact Nat.and_two_pow_sub_one_eq_mod _ 7
+      have hb1v : (((n >>> 7) &&& 0x7F) ||| 0x80) = (n / 128) % 128 + 128 := by
+        rw [hm1]; exact or_128_eq_add _ (Nat.mod_lt _ (by omega))
+      have hb1 : (UInt8.ofNat (((n >>> 7) &&& 0x7F) ||| 0x80)).toNat = (n / 128) % 128 + 128 := by
+        rw [u8_ofNat_toNat _ (by omega), hb1v]
+      have hb2 : (UInt8.ofNat (n >>> 14)).toNat = n / 16384 := by
+        rw [u8_ofNat_toNat _ (by omega), Nat.shiftRight_eq_div_pow]
+      have hnotlt0 : ¬((UInt8.ofNat ((n &&& 0x7F) ||| 0x80)).toNat < 0x80) := by omega
+      have hb1ge : ¬((UInt8.ofNat (((n >>> 7) &&& 0x7F) ||| 0x80)).toNat < 0x80) := by omega
+      have hne2 : (UInt8.ofNat (n >>> 14) == 0) = false := by
+        apply beq_false_of_ne; intro heq
+        have : (UInt8.ofNat (n >>> 14)).toNat = 0 := by rw [heq]; rfl
+        omega
+      have hb2lt : ¬((UInt8.ofNat (n >>> 14)).toNat ≥ 4) := by omega
+      have hmask1 : ((n / 128) % 128 + 128) &&& 0x7F = (n / 128) % 128 := by
+        rw [Nat.and_two_pow_sub_one_eq_mod _ 7]; omega
+      have hmask0 : ((n % 128) + 128) &&& 0x7F = n % 128 := by
+        rw [Nat.and_two_pow_sub_one_eq_mod _ 7]; omega
+      simp only [h1, h2, h3, ite_false, ite_true, decodeCompactU16, hnotlt0, hb1ge, hne2,
+        hb2lt, Bool.false_eq_true, ite_false]
+      rw [hb0, hb1, hb2, hmask0, hmask1]
+      have hsum : n % 128 + (n / 128) % 128 * 128 + n / 16384 * 16384 = n := by omega
+      rw [hsum]
+      simp
 
-/-! ## 4. Invalid Transaction Approval-Lock Safety Proof -/
+theorem compactU16_rejects_overlong_2 :
+    ∀ b0 : UInt8, b0.toNat ≥ 0x80 → decodeCompactU16 [b0, 0x00] = none := by
+  intro b0 hb
+  have hnotlt : ¬(b0.toNat < 0x80) := by omega
+  simp [decodeCompactU16, hnotlt]
 
-theorem invalid_tx_blocks_approval :
-    ∀ joy : UInt8, stepApproval .invalidTx joy ≠ .approved := by
-  intro joy
-  simp [stepApproval]
+theorem compactU16_rejects_overlong_3 :
+    ∀ b0 b1 : UInt8, b0.toNat ≥ 0x80 → b1.toNat ≥ 0x80 →
+      decodeCompactU16 [b0, b1, 0x00] = none := by
+  intro b0 b1 h0 h1
+  have hn0 : ¬(b0.toNat < 0x80) := by omega
+  have hn1 : ¬(b1.toNat < 0x80) := by omega
+  simp [decodeCompactU16, hn0, hn1]
 
-theorem invalid_tx_blocks_approval_trace :
-    ∀ joys : List UInt8, runApproval .invalidTx joys = .invalidTx := by
-  intro joys
-  induction joys with
+theorem compactU16_rejects_gt_65535 :
+    ∀ b0 b1 b2 : UInt8, b0.toNat ≥ 0x80 → b1.toNat ≥ 0x80 → b2.toNat ≥ 4 →
+      decodeCompactU16 [b0, b1, b2] = none := by
+  intro b0 b1 b2 h0 h1 h2
+  have hn0 : ¬(b0.toNat < 0x80) := by omega
+  have hn1 : ¬(b1.toNat < 0x80) := by omega
+  have hb2 : (b2 == 0 || b2.toNat ≥ 4) = true := by
+    simp [h2]
+  simp [decodeCompactU16, hn0, hn1, hb2]
+
+theorem checkedAdvance_rejects_wraparound :
+    ∀ pos len endOff : Nat, pos + len > 65535 → checkedAdvance pos len endOff = none := by
+  intro pos len endOff h
+  have hb : (pos + len ≤ 65535 && pos + len ≤ endOff) = false := by
+    simp; omega
+  simp [checkedAdvance, hb]
+
+
+
+
+
+
+/-! ## 5. Clear-Signer State-Machine Safety Theorems -/
+
+theorem cannot_approve_before_all_pages_viewed (st : ClearSignerState) (hr : st.status = .ready)
+    (h : st.curPage + 1 ≠ st.numIx ∨ st.maxViewedPage + 1 ≠ st.numIx) :
+    (stepClearSigner st .pressA).status ≠ .approved := by
+  simp only [stepClearSigner]
+  have h1 : (st.status != .ready) = false := by rw [hr]; decide
+  simp only [h1, Bool.false_eq_true, ite_false]
+  by_cases hg : (st.txValid && st.walletIsSigner && decide (0 < st.numIx) &&
+      (st.curPage + 1 == st.numIx) && (st.maxViewedPage + 1 == st.numIx)) = true
+  · have hc : (st.curPage + 1 == st.numIx) = true := by
+      have := hg; simp only [Bool.and_eq_true] at this; exact this.1.2
+    have hm : (st.maxViewedPage + 1 == st.numIx) = true := by
+      have := hg; simp only [Bool.and_eq_true] at this; exact this.2
+    rcases h with h | h
+    · exact absurd (beq_iff_eq.mp hc) h
+    · exact absurd (beq_iff_eq.mp hm) h
+  · simp [hg, hr]
+
+theorem cannot_approve_if_not_signer (st : ClearSignerState) (hr : st.status = .ready) (h : st.walletIsSigner = false) :
+    (stepClearSigner st .pressA).status ≠ .approved := by
+  simp only [stepClearSigner]
+  have h1 : (st.status != .ready) = false := by rw [hr]; decide
+  simp only [h1, Bool.false_eq_true, ite_false]
+  by_cases hg : (st.txValid && st.walletIsSigner && decide (0 < st.numIx) &&
+      (st.curPage + 1 == st.numIx) && (st.maxViewedPage + 1 == st.numIx)) = true
+  · simp [h] at hg
+  · simp [hg, hr]
+
+theorem cannot_approve_invalid_tx (st : ClearSignerState) (hr : st.status = .ready) (h : st.txValid = false) :
+    (stepClearSigner st .pressA).status ≠ .approved := by
+  simp only [stepClearSigner]
+  have h1 : (st.status != .ready) = false := by rw [hr]; decide
+  simp only [h1, Bool.false_eq_true, ite_false]
+  by_cases hg : (st.txValid && st.walletIsSigner && decide (0 < st.numIx) &&
+      (st.curPage + 1 == st.numIx) && (st.maxViewedPage + 1 == st.numIx)) = true
+  · simp [h] at hg
+  · simp [hg, hr]
+
+private theorem step_valid_preserved (st : ClearSignerState) (act : ClearAction) :
+    (stepClearSigner st act).txValid = st.txValid := by
+  cases act <;> simp only [stepClearSigner] <;>
+    first
+    | rfl
+    | (split
+       · rfl
+       · rfl)
+    | (split
+       · rfl
+       · split
+         · rfl
+         · rfl)
+
+private theorem step_not_approved_preserved (st : ClearSignerState) (act : ClearAction)
+    (h : st.status ≠ .approved) (hv : st.txValid = false) :
+    (stepClearSigner st act).status ≠ .approved := by
+  cases act with
+  | pressA =>
+    simp only [stepClearSigner]
+    by_cases h1 : (st.status != .ready) = true
+    · simp only [h1, ite_true]; exact h
+    · simp only [h1, Bool.false_eq_true, ite_false]
+      by_cases hg : (st.txValid && st.walletIsSigner && decide (0 < st.numIx) &&
+          (st.curPage + 1 == st.numIx) && (st.maxViewedPage + 1 == st.numIx)) = true
+      · simp [hv] at hg
+      · simp [hg]; exact h
+  | nextPage =>
+    simp only [stepClearSigner]
+    by_cases h1 : (st.status != .ready) = true
+    · simp only [h1, ite_true]; exact h
+    · simp only [h1, Bool.false_eq_true, ite_false]; exact h
+  | prevPage =>
+    simp only [stepClearSigner]
+    by_cases h1 : (st.status != .ready) = true
+    · simp only [h1, ite_true]; exact h
+    · simp only [h1, Bool.false_eq_true, ite_false]; exact h
+  | pressB =>
+    simp only [stepClearSigner]
+    by_cases h1 : (st.status == .ready) = true
+    · simp only [h1, ite_true]
+      intro he; exact h (by simp at he)
+    · simp only [h1, ite_false]; exact h
+
+theorem cannot_approve_invalid_tx_trace (st : ClearSignerState) (h : st.txValid = false) (hs : st.status ≠ .approved)
+    (acts : List ClearAction) :
+    (runClearSigner st acts).status ≠ .approved := by
+  induction acts generalizing st with
+  | nil => exact hs
+  | cons a as ih =>
+    simp only [runClearSigner]
+    refine ih (stepClearSigner st a) ?_ ?_
+    · rw [step_valid_preserved]; exact h
+    · exact step_not_approved_preserved st a hs h
+
+theorem danger_flag_sticky (st : ClearSignerState) (acts : List ClearAction) :
+    (runClearSigner st acts).stickyDanger = st.stickyDanger := by
+  induction acts generalizing st with
   | nil => rfl
-  | cons j js ih => simp [runApproval, stepApproval, ih]
+  | cons a as ih =>
+    simp only [runClearSigner]
+    have := ih (stepClearSigner st a)
+    rw [this]
+    cases a <;> simp only [stepClearSigner] <;> (try split) <;> (try split) <;> rfl
 
 end LeanGB.Proofs

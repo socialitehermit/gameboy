@@ -46,24 +46,31 @@ def parseConfigMask (m0 m1 m2 m3 : UInt8) : Option UInt8 :=
       let b4 := if (m0 &&& 0x10) != 0 then (4 : UInt8) else 0
       some (b0 + b2 + b3 + b4)
 
-/-- Decode a canonical 1- or 2-byte Solana `compact-u16`.
-Rejects overlong encodings (`b0 >= 0x80 && b1 == 0`) and 3-byte values (`b1 >= 0x80`). -/
-def decodeCompactU16 (bytes : List UInt8) : Option (Nat × Nat) :=
-  match bytes with
+/--
+Decode a canonical 1-, 2-, or 3-byte Solana `compact-u16` (`0..65535`).
+Rejects non-canonical encodings: 2-byte with `b1 == 0`, 3-byte with `b2 == 0`
+or `b2 >= 4`, and truncated inputs. Returns `(value, consumedBytes)`.
+-/
+def decodeCompactU16 : List UInt8 → Option (Nat × Nat)
+  | [] => none
   | b0 :: rest =>
     if b0.toNat < 0x80 then
       some (b0.toNat, 1)
     else
       match rest with
-      | b1 :: _ =>
-        if b1 == 0 || b1.toNat >= 0x80 then
-          none
-        else
-          some ((b0.toNat &&& 0x7F) + b1.toNat * 128, 2)
       | [] => none
-  | [] => none
+      | b1 :: rest2 =>
+        if b1.toNat < 0x80 then
+          if b1 == 0 then none
+          else some ((b0.toNat &&& 0x7F) + b1.toNat * 128, 2)
+        else
+          match rest2 with
+          | [] => none
+          | b2 :: _ =>
+            if b2 == 0 || b2.toNat >= 4 then none
+            else some ((b0.toNat &&& 0x7F) + (b1.toNat &&& 0x7F) * 128 + b2.toNat * 16384, 3)
 
-/-- Encode a canonical 1- or 2-byte Solana `compact-u16` for values `< 16384`. -/
+/-- Encode a canonical 1-, 2-, or 3-byte Solana `compact-u16` for values `0..65535`. -/
 def encodeCompactU16 (n : Nat) : Option (List UInt8) :=
   if n < 0x80 then
     some [UInt8.ofNat n]
@@ -71,10 +78,22 @@ def encodeCompactU16 (n : Nat) : Option (List UInt8) :=
     let b0 := UInt8.ofNat ((n &&& 0x7F) ||| 0x80)
     let b1 := UInt8.ofNat (n >>> 7)
     some [b0, b1]
+  else if n < 65536 then
+    let b0 := UInt8.ofNat ((n &&& 0x7F) ||| 0x80)
+    let b1 := UInt8.ofNat (((n >>> 7) &&& 0x7F) ||| 0x80)
+    let b2 := UInt8.ofNat (n >>> 14)
+    some [b0, b1, b2]
   else
     none
 
-/-- Recognized clear-signing program kinds. -/
+/-- Bounds-checked cursor advance: `pos + len` must fit in 16-bit space and within `endOff`. -/
+def checkedAdvance (pos len endOff : Nat) : Option Nat :=
+  if pos + len ≤ 65535 && pos + len ≤ endOff then
+    some (pos + len)
+  else
+    none
+
+/-- Recognized clear-signing program kinds (backward-compatible summary kind). -/
 inductive ProgKind where
   | custom
   | sysTransfer
@@ -86,7 +105,112 @@ def ProgKind.toTag : ProgKind → UInt8
   | .sysTransfer => 1
   | .splTransfer => 2
 
-/-- Clear-signer UI approval state machine. -/
+/-- Risk classification for a single instruction. -/
+inductive IxRisk where
+  | none
+  | warn
+  | danger
+  deriving DecidableEq, Repr, BEq
+
+def IxRisk.toTag : IxRisk → UInt8
+  | .none   => 0
+  | .warn   => 1
+  | .danger => 2
+
+/-- Recognized instruction kinds across System, SPL Token / Token-2022, ComputeBudget, Memo. -/
+inductive IxKind where
+  | sysCreateAccount
+  | sysAssign
+  | sysTransfer
+  | sysAllocate
+  | splTransfer
+  | splApprove
+  | splSetAuthority
+  | splBurn
+  | splCloseAccount
+  | splTransferChecked
+  | splApproveChecked
+  | splBurnChecked
+  | cbHeapFrame
+  | cbSetCULimit
+  | cbSetCUPrice
+  | cbLoadedAcctsLimit
+  | memoV2
+  | memoV1
+  | unknown
+  deriving DecidableEq, Repr, BEq
+
+def IxKind.toTag : IxKind → UInt8
+  | .sysCreateAccount   => 0
+  | .sysAssign          => 1
+  | .sysTransfer        => 2
+  | .sysAllocate        => 3
+  | .splTransfer        => 4
+  | .splApprove         => 5
+  | .splSetAuthority    => 6
+  | .splBurn            => 7
+  | .splCloseAccount    => 8
+  | .splTransferChecked => 9
+  | .splApproveChecked  => 10
+  | .splBurnChecked     => 11
+  | .cbHeapFrame        => 12
+  | .cbSetCULimit       => 13
+  | .cbSetCUPrice       => 14
+  | .cbLoadedAcctsLimit => 15
+  | .memoV2             => 16
+  | .memoV1             => 17
+  | .unknown            => 0xFF
+
+def IxKind.risk : IxKind → IxRisk
+  | .sysAssign          => .danger
+  | .splApprove         => .danger
+  | .splSetAuthority    => .danger
+  | .splCloseAccount    => .danger
+  | .splApproveChecked  => .danger
+  | .splBurn            => .warn
+  | .splBurnChecked     => .warn
+  | .unknown            => .danger
+  | _                   => .none
+
+def IxKind.label : IxKind → String
+  | .sysCreateAccount   => "SYS CREATE ACCT"
+  | .sysAssign          => "SYS ASSIGN!"
+  | .sysTransfer        => "SYS TRANSFER"
+  | .sysAllocate        => "SYS ALLOCATE"
+  | .splTransfer        => "SPL TRANSFER"
+  | .splApprove         => "SPL APPROVE!"
+  | .splSetAuthority    => "SPL SET AUTH!"
+  | .splBurn            => "SPL BURN"
+  | .splCloseAccount    => "SPL CLOSE!"
+  | .splTransferChecked => "SPL XFER CHECKED"
+  | .splApproveChecked  => "SPL APP CHK!"
+  | .splBurnChecked     => "SPL BURN CHECKED"
+  | .cbHeapFrame        => "CB HEAP FRAME"
+  | .cbSetCULimit       => "CB CU LIMIT"
+  | .cbSetCUPrice       => "CB CU PRICE"
+  | .cbLoadedAcctsLimit => "CB ACCT LIMIT"
+  | .memoV2             => "MEMO V2"
+  | .memoV1             => "MEMO V1"
+  | .unknown            => "UNKNOWN PROG"
+
+/-- Per-instruction clear-signing summary shown on the Game Boy pages. -/
+structure IxSummary where
+  ixIndex     : UInt8
+  progIdx     : UInt8
+  kind        : IxKind
+  risk        : IxRisk
+  progId8     : List UInt8
+  numAccounts : UInt8
+  amount      : UInt64
+  acctIdxs    : List UInt8
+  acctFlags   : List UInt8
+  hasSigner   : Bool
+  hasWritable : Bool
+  hasAlt      : Bool
+  dataPreview : List UInt8
+  deriving Repr, BEq
+
+/-- Clear-signer UI approval state machine (backward-compatible). -/
 inductive SignerState where
   | ready
   | approved
@@ -126,6 +250,34 @@ def splTokenProgramId : List UInt8 :=
    0x1c, 0xb4, 0x85, 0xed, 0x5f, 0x5b, 0x37, 0x91,
    0x3a, 0x8c, 0xf5, 0x85, 0x7e, 0xff, 0x00, 0xa9]
 
+/-- Token-2022 Program ID bytes (`TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb`). -/
+def token2022ProgramId : List UInt8 :=
+  [0x06, 0xdd, 0xf6, 0xe1, 0xee, 0x75, 0x8f, 0xde,
+   0x18, 0x42, 0x5d, 0xbc, 0xe4, 0x6c, 0xcd, 0xda,
+   0xb6, 0x1a, 0xfc, 0x4d, 0x83, 0xb9, 0x0d, 0x27,
+   0xfe, 0xbd, 0xf9, 0x28, 0xd8, 0xa1, 0x8b, 0xfc]
+
+/-- ComputeBudget Program ID bytes. -/
+def computeBudgetProgramId : List UInt8 :=
+  [0x03, 0x06, 0x46, 0x6f, 0xe5, 0x21, 0x17, 0x32,
+   0xff, 0xec, 0xad, 0xba, 0x72, 0xc3, 0x9b, 0xe7,
+   0xbc, 0x8c, 0xe5, 0xbb, 0xc5, 0xf7, 0x12, 0x6b,
+   0x2c, 0x43, 0x9b, 0x3a, 0x40, 0x00, 0x00, 0x00]
+
+/-- Memo Program v2 ID bytes. -/
+def memoV2ProgramId : List UInt8 :=
+  [0x05, 0x4a, 0x53, 0x5a, 0x99, 0x29, 0x21, 0x06,
+   0x4d, 0x24, 0xe8, 0x71, 0x60, 0xda, 0x38, 0x7c,
+   0x7c, 0x35, 0xb5, 0xdd, 0xbc, 0x92, 0xbb, 0x81,
+   0xe4, 0x1f, 0xa8, 0x40, 0x41, 0x05, 0x44, 0x8d]
+
+/-- Memo Program v1 ID bytes (`Memo1UhkJRfHyvLMcVucJwxXeuD728EqVDDwQDxFMNo`). -/
+def memoV1ProgramId : List UInt8 :=
+  [0x05, 0x4a, 0x53, 0x50, 0xf8, 0x5d, 0xc8, 0x82,
+   0xd6, 0x14, 0xa5, 0x56, 0x72, 0x78, 0x8a, 0x29,
+   0x6d, 0xdf, 0x1e, 0xab, 0xab, 0xd0, 0xa6, 0x06,
+   0x78, 0x88, 0x49, 0x32, 0xf4, 0xee, 0xf6, 0xa0]
+
 def systemProgramId : List UInt8 := List.replicate 32 (0x00 : UInt8)
 
 structure ParsedTx where
@@ -139,15 +291,98 @@ structure ParsedTx where
   amount         : UInt64
   toAddr8        : List UInt8
   blockhash8     : List UInt8
+  numRoSigned    : UInt8
+  numRoUnsigned  : UInt8
+  walletIsSigner : Bool
+  numStaticKeys  : Nat
+  numAltKeys     : Nat
+  totalKeys      : Nat
+  ixSummaries    : List IxSummary
+  hasDanger      : Bool
+  hasWarn        : Bool
   deriving Repr, BEq
 
-private def readSlice (data : ByteArray) (off len : Nat) : Option (List UInt8) :=
+/-- Multi-page approval actions. -/
+inductive ClearAction where
+  | nextPage
+  | prevPage
+  | pressA
+  | pressB
+  deriving DecidableEq, Repr, BEq
+
+/-- Multi-page approval state with a sticky danger latch. -/
+structure ClearSignerState where
+  status         : SignerState
+  txValid        : Bool
+  walletIsSigner : Bool
+  numIx          : Nat
+  curPage        : Nat
+  maxViewedPage  : Nat
+  stickyDanger   : Bool
+  deriving DecidableEq, Repr, BEq
+
+def initClearSigner (tx : ParsedTx) : ClearSignerState where
+  status := .ready
+  txValid := true
+  walletIsSigner := tx.walletIsSigner
+  numIx := tx.numIx.toNat
+  curPage := 0
+  maxViewedPage := 0
+  stickyDanger := tx.hasDanger
+
+def initClearSignerInvalid (walletIsSigner : Bool) : ClearSignerState where
+  status := .invalidTx
+  txValid := false
+  walletIsSigner := walletIsSigner
+  numIx := 0
+  curPage := 0
+  maxViewedPage := 0
+  stickyDanger := false
+
+/--
+One clear-signer UI step. `pressA` approves only when the transaction is valid,
+the wallet is a required signer, every instruction page has been viewed, and the
+last page is currently displayed. `stickyDanger` is preserved by every action.
+-/
+def stepClearSigner (st : ClearSignerState) (act : ClearAction) : ClearSignerState :=
+  match act with
+  | .nextPage =>
+    if st.status != .ready then st
+    else
+      let last := if st.numIx > 0 then st.numIx - 1 else 0
+      let np := min (st.curPage + 1) last
+      let mp := max st.maxViewedPage np
+      { st with curPage := np, maxViewedPage := mp }
+  | .prevPage =>
+    if st.status != .ready then st
+    else
+      { st with curPage := if st.curPage > 0 then st.curPage - 1 else 0 }
+  | .pressA =>
+    if st.status != .ready then st
+    else if st.txValid && st.walletIsSigner && st.numIx > 0 &&
+            st.curPage + 1 == st.numIx && st.maxViewedPage + 1 == st.numIx then
+      { st with status := .approved }
+    else st
+  | .pressB =>
+    if st.status == .ready then { st with status := .rejected } else st
+
+def runClearSigner (st : ClearSignerState) : List ClearAction → ClearSignerState
+  | [] => st
+  | a :: as => runClearSigner (stepClearSigner st a) as
+
+def readSlice (data : ByteArray) (off len : Nat) : Option (List UInt8) :=
   if off + len ≤ data.size then
     some ((List.range len).map (fun i => data.get! (off + i)))
   else
     none
 
-private def readU32LE (data : ByteArray) (off : Nat) : Option UInt32 :=
+def readSliceEq (data : ByteArray) (off : Nat) (target : ByteArray) : Bool :=
+  if off + target.size ≤ data.size then
+    (List.range target.size).all (fun i => data.get! (off + i) == target.get! i)
+  else
+    false
+
+def readU32LE (data : ByteArray) (off : Nat) : Option UInt32 :=
   if off + 4 ≤ data.size then
     let b0 := (data.get! off).toNat
     let b1 := (data.get! (off + 1)).toNat
@@ -157,7 +392,7 @@ private def readU32LE (data : ByteArray) (off : Nat) : Option UInt32 :=
   else
     none
 
-private def readU64LE (data : ByteArray) (off : Nat) : Option UInt64 :=
+def readU64LE (data : ByteArray) (off : Nat) : Option UInt64 :=
   if off + 8 ≤ data.size then
     let b := fun i => (data.get! (off + i)).toNat
     let val := b 0 + (b 1 <<< 8) + (b 2 <<< 16) + (b 3 <<< 24)
@@ -166,126 +401,323 @@ private def readU64LE (data : ByteArray) (off : Nat) : Option UInt64 :=
   else
     none
 
-private def readU16LE (data : ByteArray) (off : Nat) : Option Nat :=
+def readU16LE (data : ByteArray) (off : Nat) : Option Nat :=
   if off + 2 ≤ data.size then
     some ((data.get! off).toNat + ((data.get! (off + 1)).toNat <<< 8))
   else
     none
 
-private def readCompactAt (data : ByteArray) (off : Nat) : Option (Nat × Nat) :=
+def readCompactAt (data : ByteArray) (off : Nat) : Option (Nat × Nat) :=
   if off < data.size then
-    let bytes := if off + 1 < data.size
-      then [data.get! off, data.get! (off + 1)]
-      else [data.get! off]
+    let avail := min 3 (data.size - off)
+    let bytes := (List.range avail).map (fun i => data.get! (off + i))
     decodeCompactU16 bytes
   else
     none
 
-private def recognizeIx (data : ByteArray) (keysOff numKeys : Nat)
-    (progIdx nAccts dataOff dataLen acctsOff : Nat) : Option (ProgKind × UInt64 × List UInt8) := do
-  if progIdx ≥ numKeys then none
-  if acctsOff + nAccts > data.size then none
-  if dataOff + dataLen > data.size then none
-  let progId ← readSlice data (keysOff + progIdx * 32) 32
-  if progId == systemProgramId && nAccts ≥ 2 && dataLen == 12 then
-    let tag ← readU32LE data dataOff
-    if tag == 2 then
-      let amt ← readU64LE data (dataOff + 4)
-      let toIdx := (data.get! (acctsOff + 1)).toNat
-      if toIdx ≥ numKeys then none
-      let to8 ← readSlice data (keysOff + toIdx * 32) 8
-      return (.sysTransfer, amt, to8)
-  if progId == splTokenProgramId && nAccts ≥ 3 && dataLen == 9 then
-    if data.get! dataOff == 3 then
-      let amt ← readU64LE data (dataOff + 1)
-      let toIdx := (data.get! (acctsOff + 1)).toNat
-      if toIdx ≥ numKeys then none
-      let to8 ← readSlice data (keysOff + toIdx * 32) 8
-      return (.splTransfer, amt, to8)
-  let fallback8 ←
-    if nAccts ≥ 2 then
-      let toIdx := (data.get! (acctsOff + 1)).toNat
-      if toIdx < numKeys then readSlice data (keysOff + toIdx * 32) 8
-      else readSlice data (keysOff + progIdx * 32) 8
+def classifyIxKind (progId : List UInt8) (data : ByteArray)
+    (dataOff dLen : Nat) : IxKind :=
+  if progId == systemProgramId then
+    if dLen < 4 then .unknown
     else
-      readSlice data (keysOff + progIdx * 32) 8
-  return (.custom, 0, fallback8)
+      match readU32LE data dataOff with
+      | some tag =>
+        match tag.toNat with
+        | 0 => .sysCreateAccount
+        | 1 => .sysAssign
+        | 2 => .sysTransfer
+        | 8 => .sysAllocate
+        | _ => .unknown
+      | none => .unknown
+  else if progId == splTokenProgramId || progId == token2022ProgramId then
+    if dLen ≥ 1 && dataOff < data.size then
+      match (data.get! dataOff).toNat with
+      | 3  => .splTransfer
+      | 4  => .splApprove
+      | 6  => .splSetAuthority
+      | 8  => .splBurn
+      | 9  => .splCloseAccount
+      | 12 => .splTransferChecked
+      | 13 => .splApproveChecked
+      | 15 => .splBurnChecked
+      | _  => .unknown
+    else .unknown
+  else if progId == computeBudgetProgramId then
+    if dLen ≥ 1 && dataOff < data.size then
+      match (data.get! dataOff).toNat with
+      | 1 => .cbHeapFrame
+      | 2 => .cbSetCULimit
+      | 3 => .cbSetCUPrice
+      | 4 => .cbLoadedAcctsLimit
+      | _ => .unknown
+    else .unknown
+  else if progId == memoV2ProgramId then .memoV2
+  else if progId == memoV1ProgramId then .memoV1
+  else .unknown
 
-/-- Reference Lean 4 parser for Legacy, V0, V1, and Post-Quantum V2 (SIMD-0759) messages. -/
-def parseTxMessage (data : ByteArray) : Option ParsedTx := do
+def ixAmount (kind : IxKind) (data : ByteArray) (dataOff dLen : Nat) : UInt64 :=
+  match kind with
+  | .sysTransfer =>
+    if dLen ≥ 12 then (readU64LE data (dataOff + 4)).getD 0 else 0
+  | .splTransfer | .splApprove | .splBurn
+  | .splTransferChecked | .splApproveChecked | .splBurnChecked =>
+    if dLen ≥ 9 then (readU64LE data (dataOff + 1)).getD 0 else 0
+  | _ => 0
+
+def acctFlag (idx : Nat) (numReqSigs numRoSigned numRoUnsigned numStaticKeys : Nat) : UInt8 :=
+  let isSigner := idx < numReqSigs
+  let isWritable :=
+    if idx < numReqSigs then idx < numReqSigs - numRoSigned
+    else if idx < numStaticKeys then idx < numStaticKeys - numRoUnsigned
+    else false
+  let isAlt := idx ≥ numStaticKeys
+  let s := if isSigner then (1 : UInt8) else 0
+  let w := if isWritable then (2 : UInt8) else 0
+  let a := if isAlt then (4 : UInt8) else 0
+  s ||| w ||| a
+
+def summarizeIx (ixIndex : UInt8) (progIdx : UInt8) (progId : List UInt8)
+    (acctIdxs : List UInt8) (data : ByteArray) (dataOff dLen : Nat)
+    (numReqSigs numRoSigned numRoUnsigned numStaticKeys : Nat) : IxSummary :=
+  let kind := classifyIxKind progId data dataOff dLen
+  let flags := acctIdxs.map (fun a => acctFlag a.toNat numReqSigs numRoSigned numRoUnsigned numStaticKeys)
+  let preview := (List.range (min dLen 8)).map (fun j =>
+    if dataOff + j < data.size then data.get! (dataOff + j) else 0)
+  { ixIndex := ixIndex
+    progIdx := progIdx
+    kind := kind
+    risk := kind.risk
+    progId8 := progId.take 8
+    numAccounts := UInt8.ofNat (min acctIdxs.length 255)
+    amount := ixAmount kind data dataOff dLen
+    acctIdxs := acctIdxs
+    acctFlags := flags
+    hasSigner := flags.any (fun f => (f &&& 1) != 0)
+    hasWritable := flags.any (fun f => (f &&& 2) != 0)
+    hasAlt := flags.any (fun f => (f &&& 4) != 0)
+    dataPreview := preview }
+
+def ixProgKind (k : IxKind) : ProgKind :=
+  match k with
+  | .sysTransfer => .sysTransfer
+  | .splTransfer | .splTransferChecked => .splTransfer
+  | _ => .custom
+
+def ixToAddr8 (data : ByteArray) (keysOff numStaticKeys : Nat) (s : IxSummary) : List UInt8 :=
+  match s.acctIdxs with
+  | _ :: toIdx :: _ =>
+    if toIdx.toNat < numStaticKeys then
+      (readSlice data (keysOff + toIdx.toNat * 32) 8).getD s.progId8
+    else s.progId8
+  | _ => s.progId8
+
+def allAcctIdxsValid (ixs : List IxSummary) (totalKeys : Nat) : Bool :=
+  ixs.all (fun s => s.acctIdxs.all (fun a => a.toNat < totalKeys))
+
+def buildParsedTx (ver : TxVersion) (numReqSigs numRoSigned numRoUnsigned : UInt8)
+    (numStaticKeys numAltKeys : Nat) (m0 cfgLen : UInt8) (bh8 : List UInt8)
+    (ixSummaries : List IxSummary) (keysOff : Nat) (data : ByteArray) : ParsedTx :=
+  let first? := ixSummaries.head?
+  let progKind := match first? with | some s => ixProgKind s.kind | none => .custom
+  let amount := match first? with | some s => s.amount | none => 0
+  let toAddr8 := match first? with
+    | some s => ixToAddr8 data keysOff numStaticKeys s
+    | none => List.replicate 8 (0 : UInt8)
+  let hasDanger := ixSummaries.any (fun s => s.risk == .danger)
+  let hasWarn := ixSummaries.any (fun s => s.risk == .warn)
+  { version := ver
+    numSigs := numReqSigs
+    numKeys := UInt8.ofNat (min numStaticKeys 255)
+    numIx := UInt8.ofNat ixSummaries.length
+    configMaskLow := m0
+    configBytesLen := cfgLen
+    progKind := progKind
+    amount := amount
+    toAddr8 := toAddr8
+    blockhash8 := bh8
+    numRoSigned := numRoSigned
+    numRoUnsigned := numRoUnsigned
+    walletIsSigner := true
+    numStaticKeys := numStaticKeys
+    numAltKeys := numAltKeys
+    totalKeys := numStaticKeys + numAltKeys
+    ixSummaries := ixSummaries
+    hasDanger := hasDanger
+    hasWarn := hasWarn }
+
+def parseIxLoop (data : ByteArray) (keysOff numStaticKeys : Nat)
+    (numReqSigs numRoSigned numRoUnsigned : Nat)
+    (cur : Nat) (remaining : Nat) (ixIndex : Nat) (acc : List IxSummary) :
+    Option (Nat × List IxSummary) :=
+  match remaining with
+  | 0 => some (cur, acc.reverse)
+  | n + 1 => do
+    let _ ← checkedAdvance cur 1 data.size
+    let progIdx := (data.get! cur).toNat
+    if progIdx ≥ numStaticKeys then none
+    let cur1 := cur + 1
+    let (nAccts, naLen) ← readCompactAt data cur1
+    let _ ← checkedAdvance cur1 naLen data.size
+    let cur2 := cur1 + naLen
+    let _ ← checkedAdvance cur2 nAccts data.size
+    let acctsOff := cur2
+    let acctIdxs := (List.range nAccts).map (fun j => data.get! (acctsOff + j))
+    let cur3 := acctsOff + nAccts
+    let (dLen, dlLen) ← readCompactAt data cur3
+    let _ ← checkedAdvance cur3 dlLen data.size
+    let cur4 := cur3 + dlLen
+    let _ ← checkedAdvance cur4 dLen data.size
+    let dataOff := cur4
+    let cur5 := dataOff + dLen
+    let progId ← readSlice data (keysOff + progIdx * 32) 32
+    let summary := summarizeIx (UInt8.ofNat ixIndex) (UInt8.ofNat progIdx) progId
+      acctIdxs data dataOff dLen numReqSigs numRoSigned numRoUnsigned numStaticKeys
+    parseIxLoop data keysOff numStaticKeys numReqSigs numRoSigned numRoUnsigned
+      cur5 n (ixIndex + 1) (summary :: acc)
+
+def parseAltLoop (data : ByteArray) (cur : Nat) (remaining : Nat)
+    (altCount numStaticKeys : Nat) : Option (Nat × Nat) :=
+  match remaining with
+  | 0 => some (cur, altCount)
+  | n + 1 => do
+    let _ ← checkedAdvance cur 32 data.size
+    let cur1 := cur + 32
+    let (nW, nwLen) ← readCompactAt data cur1
+    let _ ← checkedAdvance cur1 nwLen data.size
+    let cur2 := cur1 + nwLen
+    let _ ← checkedAdvance cur2 nW data.size
+    let cur3 := cur2 + nW
+    let (nR, nrLen) ← readCompactAt data cur3
+    let _ ← checkedAdvance cur3 nrLen data.size
+    let cur4 := cur3 + nrLen
+    let _ ← checkedAdvance cur4 nR data.size
+    let cur5 := cur4 + nR
+    let altCount' := altCount + nW + nR
+    if numStaticKeys + altCount' > 256 then none
+    parseAltLoop data cur5 n altCount' numStaticKeys
+
+def parseLegacyOrV0 (data walletPubkey : ByteArray) (ver : TxVersion) :
+    Option ParsedTx := do
+  if walletPubkey.size != 32 then none
+  let hdrOff := if ver == .v0 then 1 else 0
+  let _ ← checkedAdvance hdrOff 3 data.size
+  let numReqSigs := data.get! hdrOff
+  let numRoSigned := data.get! (hdrOff + 1)
+  let numRoUnsigned := data.get! (hdrOff + 2)
+  if numReqSigs == 0 then none
+  if numRoSigned > numReqSigs then none
+  let mut cur := hdrOff + 3
+  let (numStaticKeys, nkLen) ← readCompactAt data cur
+  let _ ← checkedAdvance cur nkLen data.size
+  cur := cur + nkLen
+  if numStaticKeys == 0 || numStaticKeys > 256 then none
+  if numReqSigs.toNat + numRoUnsigned.toNat > numStaticKeys then none
+  let keysOff := cur
+  let _ ← checkedAdvance keysOff (numStaticKeys * 32) data.size
+  cur := keysOff + numStaticKeys * 32
+  let _ ← checkedAdvance cur 32 data.size
+  let bh8 ← readSlice data cur 8
+  cur := cur + 32
+  let (numIx, niLen) ← readCompactAt data cur
+  let _ ← checkedAdvance cur niLen data.size
+  cur := cur + niLen
+  if numIx < 1 || numIx > 16 then none
+  let walletIsSigner :=
+    (List.range numReqSigs.toNat).any (fun i =>
+      readSliceEq data (keysOff + i * 32) walletPubkey)
+  if !walletIsSigner then none
+  let (curAfterIx, ixs) ← parseIxLoop data keysOff numStaticKeys
+    numReqSigs.toNat numRoSigned.toNat numRoUnsigned.toNat cur numIx 0 []
+  let mut cur2 := curAfterIx
+  let mut numAltKeys := 0
+  if ver == .v0 then
+    let (numAlts, nalLen) ← readCompactAt data cur2
+    let _ ← checkedAdvance cur2 nalLen data.size
+    cur2 := cur2 + nalLen
+    if numAlts > 256 then none
+    let (curAfterAlt, altKeys) ← parseAltLoop data cur2 numAlts 0 numStaticKeys
+    cur2 := curAfterAlt
+    numAltKeys := altKeys
+  let totalKeys := numStaticKeys + numAltKeys
+  if totalKeys > 256 then none
+  if cur2 != data.size then none
+  if !allAcctIdxsValid ixs totalKeys then none
+  return buildParsedTx ver numReqSigs numRoSigned numRoUnsigned
+    numStaticKeys numAltKeys 0 0 bh8 ixs keysOff data
+
+def parseV1V2IxLoop (data : ByteArray) (keysOff hdrBase : Nat)
+    (numKeysN numReqSigs numRoSigned numRoUnsigned : Nat)
+    (remaining : Nat) (ixIndex : Nat) (cur : Nat) (acc : List IxSummary) :
+    Option (Nat × List IxSummary) :=
+  match remaining with
+  | 0 => some (cur, acc.reverse)
+  | n + 1 => do
+    let hdrOff := hdrBase + ixIndex * 4
+    let progIdx := (data.get! hdrOff).toNat
+    let nAccts := (data.get! (hdrOff + 1)).toNat
+    let dLen ← readU16LE data (hdrOff + 2)
+    if progIdx ≥ numKeysN then none
+    let _ ← checkedAdvance cur nAccts data.size
+    let acctsOff := cur
+    let acctIdxs := (List.range nAccts).map (fun j => data.get! (acctsOff + j))
+    let cur1 := acctsOff + nAccts
+    let _ ← checkedAdvance cur1 dLen data.size
+    let dataOff := cur1
+    let cur2 := dataOff + dLen
+    let progId ← readSlice data (keysOff + progIdx * 32) 32
+    let summary := summarizeIx (UInt8.ofNat ixIndex) (UInt8.ofNat progIdx) progId
+      acctIdxs data dataOff dLen numReqSigs numRoSigned numRoUnsigned numKeysN
+    parseV1V2IxLoop data keysOff hdrBase numKeysN numReqSigs numRoSigned numRoUnsigned
+      n (ixIndex + 1) cur2 (summary :: acc)
+
+def parseV1V2 (data walletPubkey : ByteArray) (ver : TxVersion) : Option ParsedTx := do
+  if walletPubkey.size != 32 then none
+  if data.size < 42 then none
+  let numReqSigs := data.get! 1
+  let numRoSigned := data.get! 2
+  let numRoUnsigned := data.get! 3
+  let m0 := data.get! 4
+  let m1 := data.get! 5
+  let m2 := data.get! 6
+  let m3 := data.get! 7
+  let cfgLen ← parseConfigMask m0 m1 m2 m3
+  if numReqSigs == 0 then none
+  if numRoSigned > numReqSigs then none
+  let bh8 ← readSlice data 8 8
+  let numIxN := (data.get! 40).toNat
+  let numKeysN := (data.get! 41).toNat
+  if numIxN < 1 || numIxN > 16 then none
+  if numKeysN == 0 || numKeysN > 256 then none
+  if numReqSigs.toNat + numRoUnsigned.toNat > numKeysN then none
+  let keysOff := 42
+  let _ ← checkedAdvance keysOff (numKeysN * 32) data.size
+  let cfgOff := keysOff + numKeysN * 32
+  let _ ← checkedAdvance cfgOff cfgLen.toNat data.size
+  let hdrBase := cfgOff + cfgLen.toNat
+  let _ ← checkedAdvance hdrBase (numIxN * 4) data.size
+  let payloadStart := hdrBase + numIxN * 4
+  let walletIsSigner :=
+    (List.range numReqSigs.toNat).any (fun i =>
+      readSliceEq data (keysOff + i * 32) walletPubkey)
+  if !walletIsSigner then none
+  let (cur, ixs) ← parseV1V2IxLoop data keysOff hdrBase numKeysN
+    numReqSigs.toNat numRoSigned.toNat numRoUnsigned.toNat numIxN 0 payloadStart []
+  if cur != data.size then none
+  if !allAcctIdxsValid ixs numKeysN then none
+  return buildParsedTx ver numReqSigs numRoSigned numRoUnsigned
+    numKeysN 0 m0 cfgLen bh8 ixs keysOff data
+
+/-- Strict reference Lean 4 parser for Legacy, V0 (with ALT), V1, and Post-Quantum
+V2 (SIMD-0759) messages. Enforces canonical compact-u16 lengths, bounds, header
+invariants, `1 <= numIx <= 16`, wallet-is-signer, and exact end-of-message with
+zero trailing bytes. -/
+def parseTxMessage (data walletPubkey : ByteArray) : Option ParsedTx :=
   if data.size < 4 then none
-  let b0 := data.get! 0
-  let ver := classifyVersion b0
-  match ver with
-  | .invalid => none
-  | .legacy | .v0 =>
-    let hdrOff := if ver == .v0 then 1 else 0
-    if hdrOff + 3 > data.size then none
-    let numSigs := data.get! hdrOff
-    let (numKeys, nkLen) ← readCompactAt data (hdrOff + 3)
-    if numKeys == 0 || numKeys > 255 then none
-    let keysOff := hdrOff + 3 + nkLen
-    let bhOff := keysOff + numKeys * 32
-    let bh8 ← readSlice data bhOff 8
-    if bhOff + 32 > data.size then none
-    let numIxOff := bhOff + 32
-    let (numIx, niLen) ← readCompactAt data numIxOff
-    if numIx == 0 || numIx > 255 then none
-    let ix0Off := numIxOff + niLen
-    if ix0Off ≥ data.size then none
-    let progIdx := (data.get! ix0Off).toNat
-    let (nAccts, naLen) ← readCompactAt data (ix0Off + 1)
-    let acctsOff := ix0Off + 1 + naLen
-    let dlenOff := acctsOff + nAccts
-    let (dLen, dlLen) ← readCompactAt data dlenOff
-    let dataOff := dlenOff + dlLen
-    let (kind, amt, to8) ← recognizeIx data keysOff numKeys progIdx nAccts dataOff dLen acctsOff
-    return {
-      version := ver
-      numSigs := numSigs
-      numKeys := UInt8.ofNat numKeys
-      numIx := UInt8.ofNat numIx
-      configMaskLow := 0
-      configBytesLen := 0
-      progKind := kind
-      amount := amt
-      toAddr8 := to8
-      blockhash8 := bh8
-    }
-  | .v1 | .v2 =>
-    if data.size < 42 then none
-    let numSigs := data.get! 1
-    let m0 := data.get! 4
-    let m1 := data.get! 5
-    let m2 := data.get! 6
-    let m3 := data.get! 7
-    let cfgLen ← parseConfigMask m0 m1 m2 m3
-    let bh8 ← readSlice data 8 8
-    let numIx := data.get! 40
-    let numKeys := data.get! 41
-    if numIx == 0 || numKeys == 0 then none
-    let keysOff := 42
-    let cfgOff := keysOff + numKeys.toNat * 32
-    let ixHdrOff := cfgOff + cfgLen.toNat
-    let ixPayOff := ixHdrOff + numIx.toNat * 4
-    if ixPayOff > data.size then none
-    let progIdx := (data.get! ixHdrOff).toNat
-    let nAccts := (data.get! (ixHdrOff + 1)).toNat
-    let dLen ← readU16LE data (ixHdrOff + 2)
-    let acctsOff := ixPayOff
-    let dataOff := acctsOff + nAccts
-    let (kind, amt, to8) ← recognizeIx data keysOff numKeys.toNat progIdx nAccts dataOff dLen acctsOff
-    return {
-      version := ver
-      numSigs := numSigs
-      numKeys := numKeys
-      numIx := numIx
-      configMaskLow := m0
-      configBytesLen := cfgLen
-      progKind := kind
-      amount := amt
-      toAddr8 := to8
-      blockhash8 := bh8
-    }
+  else
+    let ver := classifyVersion (data.get! 0)
+    match ver with
+    | .invalid => none
+    | .legacy | .v0 => parseLegacyOrV0 data walletPubkey ver
+    | .v1 | .v2 => parseV1V2 data walletPubkey ver
 
 end LeanGB.SolanaTx
