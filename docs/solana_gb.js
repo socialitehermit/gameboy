@@ -499,13 +499,19 @@ export class SolanaRpc {
     return this.call('getMinimumBalanceForRentExemption', [space]);
   }
 
-  async getLatestBlockhash() {
+  async getLatestBlockhash(reuse = false) {
+    const now = Date.now();
+    if (reuse && this._cachedBh && now - this._cachedBhAt < 15000) {
+      return this._cachedBh;
+    }
     const r = await this.call('getLatestBlockhash', [{ commitment: 'confirmed' }]);
-    return r.value.blockhash;
+    this._cachedBh = r.value.blockhash;
+    this._cachedBhAt = now;
+    return this._cachedBh;
   }
 
-  async getAccountBytes(pubkey) {
-    const r = await this.call('getAccountInfo', [pubkey, { encoding: 'base64', commitment: 'confirmed' }]);
+  async getAccountBytes(pubkey, commitment = 'confirmed') {
+    const r = await this.call('getAccountInfo', [pubkey, { encoding: 'base64', commitment }]);
     if (!r || !r.value) return null;
     return fromBase64(r.value.data[0]);
   }
@@ -541,33 +547,42 @@ export class SolanaRpc {
     };
   }
 
-  async sendAndConfirm(feePayerKp, extraSigners, instructions, { cuLimit = 400_000, skipPreflight = false } = {}) {
-    const bh = await this.getLatestBlockhash();
+  async sendAndConfirm(
+    feePayerKp,
+    extraSigners,
+    instructions,
+    { cuLimit = 400_000, skipPreflight = false, commitment = 'confirmed', reuseBlockhash = false } = {},
+  ) {
+    const bh = await this.getLatestBlockhash(reuseBlockhash);
     const ixs = cuLimit ? [setComputeUnitLimitIx(cuLimit), ...instructions] : instructions;
     const { b64, signature } = await signLegacyTx(feePayerKp, extraSigners, bh, ixs);
     const sig = await this.call('sendTransaction', [
       b64,
-      { encoding: 'base64', skipPreflight, preflightCommitment: 'confirmed' },
+      { encoding: 'base64', skipPreflight, preflightCommitment: commitment },
     ]);
-    await this.confirmSignatures([sig]);
+    await this.confirmSignatures([sig], 45000, commitment);
     return sig || signature;
   }
 
-  async confirmSignatures(sigs, timeoutMs = 45000) {
+  async confirmSignatures(sigs, timeoutMs = 45000, commitment = 'confirmed') {
     const start = Date.now();
+    const pollMs = commitment === 'processed' ? 180 : 400;
+    const okStatuses = commitment === 'processed'
+      ? new Set(['processed', 'confirmed', 'finalized'])
+      : new Set(['confirmed', 'finalized']);
     while (Date.now() - start < timeoutMs) {
       const r = await this.call('getSignatureStatuses', [sigs]);
       let allDone = true;
       for (let i = 0; i < sigs.length; i++) {
         const v = r.value[i];
-        if (!v || (v.confirmationStatus !== 'confirmed' && v.confirmationStatus !== 'finalized')) {
+        if (!v || !okStatuses.has(v.confirmationStatus)) {
           allDone = false;
           break;
         }
         if (v.err) throw new Error(`Tx ${sigs[i]} failed: ${JSON.stringify(v.err)}`);
       }
       if (allDone) return;
-      await new Promise((res) => setTimeout(res, 400));
+      await new Promise((res) => setTimeout(res, pollMs));
     }
     throw new Error('Timed out waiting for Solana confirmation');
   }

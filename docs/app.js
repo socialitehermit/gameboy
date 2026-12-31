@@ -6,7 +6,7 @@ import {
   parseStateAccount, renderFbToRgba,
   generateKeypair, importKeypairFromJwk, signLegacyTx, detectBrowserWallet,
   setComputeUnitLimitIx,
-} from './solana_gb.js?v=8';
+} from './solana_gb.js?v=9';
 
 const REPO = 'https://github.com/socialitehermit/gameboy/blob/main/';
 const STORAGE_KP_KEY = 'leangb_solana_session_jwk_v1';
@@ -134,7 +134,8 @@ const GAME_HOLD_KEYS = new Set(['left', 'right', 'up', 'down', 'a']);
 const SIM_GAME_FRAMES_PER_TICK = 3;
 const SIM_GAME_MAX_FRAMES = 30;
 const SIM_GAME_CEILING_CU = 1_320_000;
-const SIM_GAME_TICK_MS = 300;
+const SIM_GAME_TICK_MS = 0;
+const ONCHAIN_GAME_FRAMES_PER_TX = 6;
 
 // Live On-Chain Session state
 let sessionKp = null;
@@ -935,7 +936,7 @@ async function runSimGameLoop(epoch) {
       finishSimBurst(`${res.unitsConsumed.toLocaleString()} CU · ${res.state.frameCount} frames`);
       return;
     }
-    await new Promise((r) => setTimeout(r, SIM_GAME_TICK_MS));
+    if (SIM_GAME_TICK_MS > 0) await new Promise((r) => setTimeout(r, SIM_GAME_TICK_MS));
   }
 }
 
@@ -952,19 +953,26 @@ async function runOnChainGameLoop(epoch) {
       addr: rom,
     });
   }
+  let tickNonce = 0;
   while (epoch === gameLoopEpoch && gameLoopActive && !gamePaused) {
     const mask = heldGameMask | tapGameMask;
     tapGameMask = 0;
-    const ixs = [
-      stepFrameIx(prog, rom, stateKp.pubkey, mask, 15000, 0),
-      stepFrameIx(prog, rom, stateKp.pubkey, mask, 15000, 0),
-      stepFrameIx(prog, rom, stateKp.pubkey, mask, 15000, 1),
-    ];
-    const sig = await rpc.sendAndConfirm(sessionKp, [], ixs, { cuLimit: 400_000 });
+    const ixs = [];
+    const nonce = tickNonce++ & 0xff;
+    for (let i = 0; i < ONCHAIN_GAME_FRAMES_PER_TX; i++) {
+      const isLast = i === ONCHAIN_GAME_FRAMES_PER_TX - 1;
+      ixs.push(stepFrameIx(prog, rom, stateKp.pubkey, mask, 15000 + (i === 0 ? nonce : 0), isLast ? 1 : 0));
+    }
+    const sig = await rpc.sendAndConfirm(sessionKp, [], ixs, {
+      cuLimit: 800_000,
+      skipPreflight: true,
+      commitment: 'processed',
+      reuseBlockhash: true,
+    });
     if (epoch !== gameLoopEpoch) {
       return;
     }
-    const st = parseStateAccount(await rpc.getAccountBytes(stateKp.pubkey));
+    const st = parseStateAccount(await rpc.getAccountBytes(stateKp.pubkey, 'processed'));
     if (epoch !== gameLoopEpoch) {
       return;
     }
@@ -973,7 +981,7 @@ async function runOnChainGameLoop(epoch) {
       title: `${title} · Frame ${st.frameCount}`,
       tag: 'LIVE',
       tagCls: 'tag-game',
-      meta: `${st.lastInsns.toLocaleString()} insns · 3 frames/tx`,
+      meta: `${st.lastInsns.toLocaleString()} insns · ${ONCHAIN_GAME_FRAMES_PER_TX} frames/tx`,
       txSig: sig,
     });
   }
