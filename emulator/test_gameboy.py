@@ -18,7 +18,7 @@ from constants import (
     OFF_FRAME_COUNT, OFF_TOTAL_INSNS, OFF_TOTAL_CYCLES, OFF_LAST_INSNS, OFF_LAST_HALT_FF,
     OFF_VRAM, OFF_WRAM, OFF_OAM, OFF_HRAM, OFF_FB,
     FB_WIDTH, FB_HEIGHT, FB_PIXELS, FB_SIZE,
-    IX_INIT, IX_WRITE_ROM_CHUNK, IX_STEP_FRAME,
+    IX_INIT, IX_WRITE_ROM_CHUNK, IX_STEP_FRAME, IX_CLOSE_ACCT,
     ERR_BAD_IX, ERR_BAD_ACCT, ERR_BAD_ROM, ERR_UNINIT, ERR_ILLEGAL_OP,
     BTN_RIGHT, BTN_LEFT, BTN_UP, BTN_DOWN, BTN_A, BTN_B,
     calc_header_checksum, calc_global_checksum,
@@ -52,18 +52,20 @@ def extract_account_data(inp_buf: bytearray, acct_index: int) -> bytes:
         idx += 1
 
 
-def build_input_custom(accounts: list[tuple[bytes, int, bytes, bool, bool]], ix_data: bytes) -> bytearray:
-    """Build Solana entrypoint buffer supporting readonly/duplicate account flags for adversarial tests."""
+def build_input_custom(accounts: list[tuple], ix_data: bytes) -> bytearray:
+    """Build Solana entrypoint buffer supporting readonly/duplicate/signer account flags for adversarial tests."""
     prog = b"\x11" * 32
     buf = bytearray()
     buf.extend(struct.pack("<Q", len(accounts)))
-    for pk, lamports, data, is_writable, is_dup in accounts:
+    for acct in accounts:
+        pk, lamports, data, is_writable, is_dup = acct[:5]
+        is_signer = acct[5] if len(acct) > 5 else False
         if is_dup:
             buf.append(0)  # dup of acct 0
             buf.extend(b"\x00" * 7)
             continue
         buf.append(0xFF)
-        buf.append(0)
+        buf.append(1 if is_signer else 0)
         buf.append(1 if is_writable else 0)
         buf.append(0)
         buf.extend(b"\x00" * 4)
@@ -90,7 +92,7 @@ def vm_init(vm: SbpfVM, rom: bytes, state: bytes) -> tuple[int, int, bytes]:
 
 def vm_write_rom_chunk(vm: SbpfVM, rom: bytes, offset: int, chunk: bytes) -> tuple[int, int, bytes]:
     ix = struct.pack("<BI", IX_WRITE_ROM_CHUNK, offset) + chunk
-    inp = vm.build_input([(PK_ROM, 1_000_000, rom)], ix)
+    inp = build_input_custom([(PK_ROM, 1_000_000, rom, True, False, True)], ix)
     res = vm.run(inp)
     return res["ret"], res["total_cu"], extract_account_data(inp, 0)
 
@@ -483,11 +485,15 @@ def run_adversarial_suite(vm: SbpfVM) -> tuple[int, int, list[tuple[str, int, in
 
     # 4. OOB WriteRomChunk (offset + len > 32768)
     ix_oob1 = struct.pack("<BI", IX_WRITE_ROM_CHUNK, ROM_SIZE - 4) + b"\x00" * 8
-    check("oob_write_rom_chunk", vm.build_input([(PK_ROM, 1_000_000, bytes(valid_rom))], ix_oob1), ERR_BAD_IX)
+    check("oob_write_rom_chunk", build_input_custom([(PK_ROM, 1_000_000, bytes(valid_rom), True, False, True)], ix_oob1), ERR_BAD_IX)
 
     # 5. OOB WriteRomChunk (huge u32 offset)
     ix_oob2 = struct.pack("<BI", IX_WRITE_ROM_CHUNK, 0xFFFFF000) + b"\x00" * 4
-    check("oob_write_rom_huge_off", vm.build_input([(PK_ROM, 1_000_000, bytes(valid_rom))], ix_oob2), ERR_BAD_IX)
+    check("oob_write_rom_huge_off", build_input_custom([(PK_ROM, 1_000_000, bytes(valid_rom), True, False, True)], ix_oob2), ERR_BAD_IX)
+
+    # 5b. Non-signer WriteRomChunk rejected (prevents ROM griefing on mainnet/devnet)
+    ix_w_ok = struct.pack("<BI", IX_WRITE_ROM_CHUNK, 0) + b"\xAA\xBB"
+    check("unsigned_write_rom_chunk", build_input_custom([(PK_ROM, 1_000_000, bytes(valid_rom), True, False, False)], ix_w_ok), ERR_BAD_ACCT)
 
     # 6. Unknown instruction opcode
     check("unknown_ix_op", vm.build_input([(PK_ROM, 1_000_000, bytes(valid_rom)), (PK_STATE, 1_000_000, init_state)], bytes([0x99])), ERR_BAD_IX)
@@ -520,6 +526,38 @@ def run_adversarial_suite(vm: SbpfVM) -> tuple[int, int, list[tuple[str, int, in
         (PK_STATE, 1_000_000, bytes(STATE_SIZE), False, False),
     ], bytes([IX_INIT]))
     check("readonly_state_acct", inp_ro, ERR_BAD_ACCT)
+
+    # 12. CloseAccount: non-signer rejected
+    inp_close_unsig = build_input_custom([
+        (PK_STATE, 158_000_000, init_state, True, False, False),
+        (PK_ROM, 10_000, b"", True, False, False),
+    ], bytes([IX_CLOSE_ACCT]))
+    check("close_acct_unsigned", inp_close_unsig, ERR_BAD_ACCT)
+
+    # 13. CloseAccount: duplicate self-close rejected (prevents lamport inflation)
+    inp_close_dup = build_input_custom([
+        (PK_STATE, 158_000_000, init_state, True, False, True),
+        (PK_STATE, 0, b"", True, True, True),
+    ], bytes([IX_CLOSE_ACCT]))
+    check("close_acct_duplicate", inp_close_dup, ERR_BAD_ACCT)
+
+    # 14. CloseAccount: valid signed close drains lamports to dest & zeroes data_len
+    inp_close_ok = build_input_custom([
+        (PK_STATE, 158_000_000, init_state, True, False, True),
+        (PK_ROM, 10_000, b"", True, False, False),
+    ], bytes([IX_CLOSE_ACCT]))
+    res_close = vm.run(inp_close_ok)
+    assert res_close["ret"] == 0, f"close_acct_ok failed: {res_close}"
+    a0_lamp = struct.unpack_from("<Q", inp_close_ok, 8 + 72)[0]
+    a0_dlen = struct.unpack_from("<Q", inp_close_ok, 8 + 80)[0]
+    a0_magic = struct.unpack_from("<Q", inp_close_ok, 8 + 88)[0]
+    a1_off = 8 + 88 + len(init_state) + 10240
+    a1_off = ((a1_off + 7) & ~7) + 8
+    a1_lamp = struct.unpack_from("<Q", inp_close_ok, a1_off + 72)[0]
+    assert a0_lamp == 0 and a0_dlen == 0 and a0_magic == 0 and a1_lamp == 158_010_000, (
+        f"close_acct_ok bad state: a0_lamp={a0_lamp} a0_dlen={a0_dlen} a0_magic={a0_magic} a1_lamp={a1_lamp}"
+    )
+    cases.append(("close_acct_ok", 0, 0))
 
     return len(cases), len(cases), cases
 

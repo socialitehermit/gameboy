@@ -82,6 +82,7 @@ STATE_SIZE = OFF_FB   + FB_SIZE            # 22,560
 IX_INIT            = 0
 IX_WRITE_ROM_CHUNK = 1
 IX_STEP_FRAME      = 2
+IX_CLOSE_ACCT      = 3
 
 # Error codes
 ERR_BAD_IX     = 1

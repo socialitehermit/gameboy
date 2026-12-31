@@ -1,0 +1,67 @@
+{
+  "cluster": "devnet",
+  "rpcUrl": "https://api.devnet.solana.com",
+  "explorerCluster": "?cluster=devnet",
+  "deployedAt": "2026-12-31T16:49:58.139Z",
+  "programId": "ySxmtB3MF4hf6fsoPqd1A8K5JP1naVPKDQ4koENiVJ8",
+  "elfBytes": 20752,
+  "templateStateAcct": "AqZXJpZzZRYP7T4Gf4a1eVNukJC6n8vgEz4BT31offc2",
+  "roms": {
+    "v2_pq": {
+      "pubkey": "N4SYh8NJfL6BiyN7K6RGZiyDyBcPmipbTUwKjhyPaEA",
+      "file": "signer_v2_pq.gb",
+      "size": 32768,
+      "sha256": "42146b44fea0530879f77cdde4909836aacfb1b028ee409a9b7afc20347ebc1e",
+      "bootCu": 449839
+    },
+    "legacy_multi_danger": {
+      "pubkey": "7wu97mK3xDDx4XufNmSZ3PJDUwBvSuwDNbaFuiKZAsfV",
+      "file": "signer_legacy_multi_danger.gb",
+      "size": 32768,
+      "sha256": "8cd82a304ee050cf482bdd222ead040373a194a03b728e6e03c6f4f4bddcb878",
+      "bootCu": 459296
+    },
+    "v0_alt": {
+      "pubkey": "Bms3836FbAGLumQKLHCbZK9wcrBnwNSwFwR3WFQL9Z4f",
+      "file": "signer_v0_alt.gb",
+      "size": 32768,
+      "sha256": "4dca1e64549e16098efd37782678f96faad409e83c9f32c4af55577d4cbcf243",
+      "bootCu": 437515
+    },
+    "v1": {
+      "pubkey": "3uQEDKg8DnqrUWBswuxaiY9bwG5ZbjJBEeMk45TK8Ddj",
+      "file": "signer_v1.gb",
+      "size": 32768,
+      "sha256": "2f7d35e532dde8a4c3243295a92924086e8587184c5a001c2855636b99a30679",
+      "bootCu": 454604
+    },
+    "attack_notsigner": {
+      "pubkey": "CyVswCPXJEdETEk2VmNmipe8Y6kc1K1TDgLo6yW9HNcd",
+      "file": "signer_attack_notsigner.gb",
+      "size": 32768,
+      "sha256": "5f91a4236d5dade751976929477fb607a11580054168ec53b5345c46552554a5",
+      "bootCu": 368279
+    },
+    "attack_trailing": {
+      "pubkey": "8d7YwXfBdF3BJ3G16Aj9Ed4pMLN7KNvjXrU71QNyTSYe",
+      "file": "signer_attack_trailing.gb",
+      "size": 32768,
+      "sha256": "4a6d2baceb2f6f6af42b84840af6a2715a87ae32fad6c3513901a5827a81726f",
+      "bootCu": 367181
+    },
+    "attack_badmask": {
+      "pubkey": "HjmLQHkkKPjtYHrNDoua4UXTZftnruD8tn4H1ychGbc4",
+      "file": "signer_attack_badmask.gb",
+      "size": 32768,
+      "sha256": "f958859d4aaf7b09006755c2d489446a914a74fd3e179816d76abe0a195ae195",
+      "bootCu": 323340
+    },
+    "invaders": {
+      "pubkey": "AGqMKhdify8mgSPTA5WL6QxqgfaTKpDqCEQq9HLtmSXv",
+      "file": "gb_invaders.gb",
+      "size": 32768,
+      "sha256": "bf3c06eada64941cccffebef71ceb54ba944a967fcaf46e658142832c37236ac",
+      "bootCu": 703254
+    }
+  }
+}

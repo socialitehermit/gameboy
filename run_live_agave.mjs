@@ -81,10 +81,10 @@ function createAccountIx(payerSigner, newAcctSigner, lamports, space, ownerAddr)
     data: concat(u32le(0), u64le(lamports), u64le(space), addrEnc.encode(ownerAddr)),
   };
 }
-function writeRomChunkIx(progAddr, romAddr, offset, bytes) {
+function writeRomChunkIx(progAddr, romSigner, offset, bytes) {
   return {
     programAddress: progAddr,
-    accounts: [{ address: romAddr, role: AccountRole.WRITABLE }],
+    accounts: [{ address: romSigner.address, role: AccountRole.WRITABLE_SIGNER, signer: romSigner }],
     data: concat(new Uint8Array([IX_WRITE_ROM_CHUNK]), u32le(offset), bytes),
   };
 }
@@ -184,11 +184,11 @@ function extractProgCU(logs, progAddr) {
   return matches.length ? matches[matches.length - 1] : -1;
 }
 
-async function uploadRom(progAddr, romAddr, romBytes) {
+async function uploadRom(progAddr, romSigner, romBytes) {
   const chunkSize = 3200;
   for (let off = 0; off < romBytes.length; off += chunkSize) {
     const slice = romBytes.subarray(off, Math.min(romBytes.length, off + chunkSize));
-    await sendTx([writeRomChunkIx(progAddr, romAddr, off, slice)], { cuLimit: 50_000, getLogs: false });
+    await sendTx([writeRomChunkIx(progAddr, romSigner, off, slice)], { cuLimit: 50_000, getLogs: false });
   }
 }
 
@@ -257,7 +257,7 @@ for (const c of meta.cases) {
   if (!ref) throw new Error(`No reference vectors for case ${c.name}`);
   const rom = new Uint8Array(fs.readFileSync(`${BUILD}/${c.romFile}`));
   const msgHex = fs.readFileSync(`${BUILD}/${c.hexFile}`, 'utf8').trim();
-  await uploadRom(progAddr, romAcct.address, rom);
+  await uploadRom(progAddr, romAcct, rom);
 
   const initRes = await sendTx([initIx(progAddr, romAcct.address, stateAcct.address)], { cuLimit: 50_000 });
   const initCu = extractProgCU(initRes.logs, progAddr);

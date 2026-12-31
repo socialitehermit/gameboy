@@ -26,7 +26,7 @@ from constants import (
     OFF_LAST_INSNS, OFF_LAST_HALT_FF, OFF_INITIALIZED,
     OFF_VRAM, OFF_WRAM, OFF_OAM, OFF_HRAM, OFF_FB,
     FB_WIDTH, FB_HEIGHT, FB_STRIDE, FB_SIZE,
-    IX_INIT, IX_WRITE_ROM_CHUNK, IX_STEP_FRAME,
+    IX_INIT, IX_WRITE_ROM_CHUNK, IX_STEP_FRAME, IX_CLOSE_ACCT,
     ERR_BAD_IX, ERR_BAD_ACCT, ERR_BAD_ROM, ERR_UNINIT, ERR_ILLEGAL_OP,
     NINTENDO_LOGO,
     DMG_INIT_AF, DMG_INIT_BC, DMG_INIT_DE, DMG_INIT_HL, DMG_INIT_SP, DMG_INIT_PC,
@@ -59,6 +59,7 @@ STK_IX_LEN   = -72
 STK_TMP0     = -80
 STK_TMP1     = -88
 STK_TMP2     = -96
+STK_A0_SIGNER = -104
 
 
 def build_interleave_luts() -> tuple[bytes, bytes, bytes, bytes]:
@@ -167,6 +168,7 @@ def build_gameboy_elf() -> bytes:
 
     # Account 0 (RomAcct) at r6 + 8
     a.ldxb(0, 6, 8); a.jne_i(0, 0xFF, "err_bad_acct")
+    a.ldxb(0, 6, 9); a.stxdw(10, STK_A0_SIGNER, 0)
     a.ldxb(0, 6, 10); a.stxdw(10, STK_A0_WR, 0)
     a.ldxdw(8, 6, 88); a.stxdw(10, STK_A0_LEN, 8)
     a.mov64_r(9, 6); a.add64_i(9, 96)
@@ -207,6 +209,7 @@ def build_gameboy_elf() -> bytes:
     a.jeq_i(0, IX_STEP_FRAME, "ix_step_frame")
     a.jeq_i(0, IX_WRITE_ROM_CHUNK, "ix_write_rom")
     a.jeq_i(0, IX_INIT, "ix_init")
+    a.jeq_i(0, IX_CLOSE_ACCT, "ix_close_acct")
     a.ja("err_bad_ix")
 
     # Error exits
@@ -217,10 +220,11 @@ def build_gameboy_elf() -> bytes:
     a.label("err_illegal_op"); a.mov64_i(0, ERR_ILLEGAL_OP); a.exit()
 
     # =========================================================================
-    # Op 1: WriteRomChunk(offset: u32, bytes...)
+    # Op 1: WriteRomChunk(offset: u32, bytes...) — requires RomAcct signer!
     # =========================================================================
     a.label("ix_write_rom")
     a.ldxdw(0, 10, STK_A0_WR); a.jeq_i(0, 0, "err_bad_acct")
+    a.ldxdw(0, 10, STK_A0_SIGNER); a.jeq_i(0, 0, "err_bad_acct")
     a.ldxdw(0, 10, STK_A0_LEN); a.jlt_i(0, ROM_SIZE, "err_bad_acct")
     a.jgt_i(0, MAX_ROM_SIZE, "wrom_cap")
     a.ja("wrom_limit_ok")
@@ -238,6 +242,30 @@ def build_gameboy_elf() -> bytes:
     a.add64_i(2, 5)
     a.syscall("sol_memcpy_")
     a.label("wrom_done")
+    a.mov64_i(0, 0); a.exit()
+
+    # =========================================================================
+    # Op 3: CloseAccount(acct0: target [writable, signer], acct1: dest [writable])
+    # =========================================================================
+    a.label("ix_close_acct")
+    a.ldxdw(0, 10, STK_NUM_ACCT); a.jlt_i(0, 2, "err_bad_acct")
+    a.ldxdw(0, 10, STK_A0_WR); a.jeq_i(0, 0, "err_bad_acct")
+    a.ldxdw(0, 10, STK_A0_SIGNER); a.jeq_i(0, 0, "err_bad_acct")
+    a.ldxdw(0, 10, STK_A1_PTR); a.jeq_i(0, 0, "err_bad_acct")
+    a.ldxdw(0, 10, STK_A1_WR); a.jeq_i(0, 0, "err_bad_acct")
+    a.ldxdw(1, 10, STK_A0_PTR)
+    a.ldxdw(2, 1, -16)                             # r2 = a0.lamports
+    a.ldxdw(3, 10, STK_A1_PTR)
+    a.ldxdw(4, 3, -16)                             # r4 = a1.lamports
+    a.mov64_r(5, 4); a.add64_r(5, 2)               # r5 = a1.lamports + a0.lamports
+    a.jlt_r(5, 4, "err_bad_acct")                  # reject u64 overflow
+    a.stdw(1, -16, 0)                              # a0.lamports = 0
+    a.stxdw(3, -16, 5)                             # a1.lamports = sum
+    a.ldxdw(0, 10, STK_A0_LEN)
+    a.jlt_i(0, 8, "close_skip_zero")
+    a.stdw(1, 0, 0)                                # clear MAGIC_U64 header
+    a.label("close_skip_zero")
+    a.stdw(1, -8, 0)                               # a0.data_len = 0
     a.mov64_i(0, 0); a.exit()
 
     # =========================================================================

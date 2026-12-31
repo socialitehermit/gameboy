@@ -88,23 +88,259 @@ a:hover { color: var(--btn-maroon); }
   margin: 0 auto;
   padding: 26px 24px 56px;
   display: grid;
-  grid-template-columns: 390px minmax(0, 1fr);
+  grid-template-columns: 420px minmax(0, 1fr);
   gap: 34px;
   align-items: start;
 }
 
-/* --- Left column: Sculpted 1989 Nintendo Game Boy DMG-01 --- */
+/* --- Left column: interactive 3D ModRetro Chromatic stage --- */
 .handheld-col {
+  width: 100%;
+  max-width: 420px;
+  justify-self: center;
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 14px;
-  position: sticky;
-  top: 20px;
 }
 
+.handheld-col.mode-2d { max-width: 376px; }
+
+.stage-3d {
+  position: relative;
+  width: 100%;
+  height: 540px;
+  border-radius: 14px;
+  border: 1px solid var(--rule);
+  background: radial-gradient(ellipse 72% 58% at 50% 55%, #f4f2ec 0%, #edeae2 48%, var(--bg-desk) 100%);
+  overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.stage-3d[hidden],
+.dmg-shell[hidden] { display: none; }
+
+.stage3d-mount {
+  position: absolute;
+  inset: 0;
+}
+
+.stage3d-mount canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  touch-action: none;
+  cursor: grab;
+}
+
+.stage3d-status {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  text-align: center;
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  letter-spacing: 0.04em;
+  color: var(--ink-muted);
+  pointer-events: none;
+}
+
+.stage-3d.ready .stage3d-status { display: none; }
+
+.stage3d-hint {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 12px;
+  text-align: center;
+  font-family: var(--font-mono);
+  font-size: 0.66rem;
+  letter-spacing: 0.03em;
+  color: var(--ink-muted);
+  opacity: 0;
+  transition: opacity 0.25s ease;
+  pointer-events: none;
+}
+
+.stage-3d.ready .stage3d-hint { opacity: 0.85; }
+
+/* --- ModRetro finish swatches, view controls, tactile button bar --- */
+.viewer-toolbar {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--rule);
+  background: var(--bg-panel);
+}
+
+.swatches {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.swatch {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid rgba(25, 28, 32, 0.32);
+  cursor: pointer;
+  box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.35), 0 1px 2px rgba(25, 28, 32, 0.18);
+  transition: transform 0.12s ease, box-shadow 0.12s ease;
+}
+
+.swatch:hover { transform: translateY(-1px); }
+
+.swatch.active {
+  box-shadow:
+    0 0 0 2px var(--bg-panel),
+    0 0 0 3.5px var(--ink),
+    inset 0 1px 1px rgba(255, 255, 255, 0.35);
+}
+
+.swatch:focus-visible,
+.chip-btn:focus-visible,
+.mode-btn:focus-visible,
+.bar-btn:focus-visible {
+  outline: 2px solid var(--stripe-nav);
+  outline-offset: 2px;
+}
+
+.viewer-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.chip-btn {
+  font-family: var(--font-sans);
+  font-size: 0.78rem;
+  font-weight: 600;
+  padding: 5px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--rule);
+  background: #ffffff;
+  color: var(--ink);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.chip-btn:hover { border-color: #7e7a6d; }
+
+.mode-toggle {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--bg-inset);
+  border: 1px solid var(--rule);
+}
+
+.mode-btn {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  padding: 4px 8px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--ink-muted);
+  cursor: pointer;
+}
+
+.mode-btn:hover:not(:disabled) { color: var(--ink); }
+
+.mode-btn.active {
+  background: var(--ink);
+  color: #f4f2ec;
+}
+
+.mode-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.handheld-col.mode-2d .viewer-toolbar { justify-content: center; }
+.handheld-col.mode-2d .swatches,
+.handheld-col.mode-2d #resetViewBtn { display: none; }
+.handheld-col.mode-2d .viewer-tools { margin-left: 0; }
+.handheld-col.no-3d .viewer-toolbar { display: none; }
+
+.button-bar {
+  width: 100%;
+  display: grid;
+  grid-template-columns: 1fr 1fr 1.35fr 1.35fr;
+  gap: 8px;
+}
+
+.bar-btn {
+  font-family: var(--font-sans);
+  font-size: 0.82rem;
+  font-weight: 600;
+  height: 40px;
+  padding: 0 8px;
+  border-radius: 8px;
+  border: 1px solid #a9a598;
+  background: var(--bg-panel);
+  color: var(--ink);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  box-shadow: 0 2px 0 #b9b5a8;
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.bar-btn:hover { background: #ffffff; border-color: #7e7a6d; }
+
+.bar-btn:active,
+.bar-btn.pressed {
+  transform: translateY(1px);
+  box-shadow: 0 1px 0 #b9b5a8;
+  background: #e3e0d6;
+}
+
+.bar-btn.bar-sign {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: #f4f2ec;
+  box-shadow: 0 2px 0 #06080a;
+}
+
+.bar-btn.bar-sign:hover { background: #2f343c; border-color: #2f343c; }
+
+.bar-btn.bar-sign:active,
+.bar-btn.bar-sign.pressed { background: #2f343c; }
+
+.bar-key {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(25, 28, 32, 0.1);
+  color: inherit;
+}
+
+.bar-btn.bar-sign .bar-key { background: rgba(244, 242, 236, 0.18); }
+
+/* --- 2D fallback: Sculpted 1989 Nintendo Game Boy DMG-01 --- */
 .dmg-shell {
-  width: 376px;
+  width: 100%;
   background: linear-gradient(155deg, var(--shell-hi) 0%, var(--shell-dmg) 42%, #c2bfb5 100%);
   border-radius: 16px 16px 56px 16px;
   padding: 20px 22px 26px;
@@ -388,6 +624,7 @@ a:hover { color: var(--btn-maroon); }
   font-size: 0.78rem;
   color: var(--ink-muted);
   text-align: center;
+  text-wrap: balance;
 }
 
 .key-hint kbd {
@@ -401,7 +638,7 @@ a:hover { color: var(--btn-maroon); }
 }
 
 .handheld-actions {
-  width: 376px;
+  width: 100%;
   display: flex;
   gap: 10px;
 }
@@ -740,10 +977,172 @@ table.spec-table code {
   display: block;
 }
 
+/* --- Live Solana Cluster & Session Control Bar --- */
+.chain-bar {
+  background: var(--bg-panel);
+  border: 1px solid var(--rule);
+  border-radius: 8px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.chain-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+}
+
+.chain-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 0.9rem;
+}
+
+.chain-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: #b6b1a3;
+  flex: 0 0 auto;
+}
+
+.chain-dot.live {
+  background: var(--ok);
+  box-shadow: 0 0 0 3px rgba(31, 107, 59, 0.16);
+}
+
+.chain-dot.busy {
+  background: var(--warn);
+  box-shadow: 0 0 0 3px rgba(148, 90, 12, 0.2);
+}
+
+.chain-dot.err {
+  background: var(--danger);
+}
+
+.chain-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.chip-btn.chip-primary {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: #f4f2ec;
+}
+
+.chip-btn.chip-primary:hover {
+  background: #2f343c;
+  border-color: #2f343c;
+}
+
+.chain-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  font-size: 0.77rem;
+  color: var(--ink-muted);
+}
+
+.chain-meta code {
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+}
+
+.session-drawer {
+  border-top: 1px solid var(--rule);
+  padding-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.session-drawer[hidden] { display: none; }
+
+.session-key-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 0.8rem;
+}
+
+.session-key-row code {
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  background: #ffffff;
+  border: 1px solid var(--rule);
+  border-radius: 4px;
+  padding: 2px 6px;
+  word-break: break-all;
+}
+
+.session-btns {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.rpc-label {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 0.78rem;
+  color: var(--ink-muted);
+}
+
+.rpc-row {
+  display: flex;
+  gap: 6px;
+}
+
+.rpc-row input {
+  flex: 1;
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  padding: 6px 9px;
+  border-radius: 5px;
+  border: 1px solid var(--rule);
+  background: #ffffff;
+  color: var(--ink);
+}
+
+.receipt-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 6px 9px;
+  border-radius: 5px;
+  background: #eae7df;
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  color: var(--ink-muted);
+}
+
+.receipt-row a {
+  font-weight: 600;
+  white-space: nowrap;
+}
+
 .note {
   font-size: 0.85rem;
   color: var(--ink-muted);
   margin: 0;
+}
+
+@media (min-width: 921px) and (min-height: 840px) {
+  .handheld-col { position: sticky; top: 20px; }
 }
 
 @media (max-width: 920px) {
@@ -751,12 +1150,14 @@ table.spec-table code {
     grid-template-columns: 1fr;
     gap: 24px;
   }
-  .handheld-col { position: static; }
+  .handheld-col { max-width: 420px; }
+  .handheld-col.mode-2d { max-width: 376px; }
   .telemetry-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
 @media (max-width: 520px) {
-  .dmg-shell { width: 100%; max-width: 360px; }
-  .handheld-actions { width: 100%; max-width: 360px; }
+  .handheld-col,
+  .handheld-col.mode-2d { max-width: 360px; }
+  .stage-3d { height: 440px; }
   .cart-grid { grid-template-columns: 1fr; }
 }

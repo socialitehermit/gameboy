@@ -1,0 +1,599 @@
+{
+  "model": "ModRetro Chromatic",
+  "assets": {
+    "glb": "docs/assets/modretro.glb",
+    "glb_bytes": 2317704,
+    "meta": "docs/assets/modretro_meta.json"
+  },
+  "coordinate_system": {
+    "up": "+Y",
+    "right": "+X",
+    "front": "+Z",
+    "model_height_units": 2.0,
+    "note": "CaseShell bbox center at origin, uniform scale so case height Y spans [-1, +1]; front faces +Z."
+  },
+  "normalization": {
+    "source_units": "mm",
+    "cad_center_mm": [
+      -3.814697265625e-06,
+      0.0,
+      -3.3403587341308594
+    ],
+    "scale_units_per_mm": 0.015038085691342695,
+    "case_bbox_mm": [
+      -38.498680114746094,
+      -66.4978256225586,
+      -17.68071746826172,
+      38.49867248535156,
+      66.4978256225586,
+      11.0
+    ]
+  },
+  "building": {
+    "weld_grid_mm": 0.02,
+    "normal_split_angle_deg": 40.0,
+    "uv_convention": "standard glTF (u right, v down) for embedded textures; ScreenLCD UVs are authored for THREE.CanvasTexture with flipY=true: v=0 at Y_min (bottom), v=1 at Y_max (top)",
+    "glb_standard": "glTF 2.0 binary, no extensions required"
+  },
+  "nodes": [
+    {
+      "name": "CaseShell",
+      "mesh": "CaseShell",
+      "material": "CaseShell",
+      "vertices": 42869,
+      "triangles": 75118,
+      "index_type": "uint16",
+      "has_uv": false,
+      "bbox_min": [
+        -0.5789464116096497,
+        -1.0,
+        -0.21565154194831848
+      ],
+      "bbox_max": [
+        0.5789464116096497,
+        1.0,
+        0.21565154194831848
+      ]
+    },
+    {
+      "name": "ButtonDpad",
+      "mesh": "ButtonDpad",
+      "material": "ButtonDpad",
+      "vertices": 6989,
+      "triangles": 13974,
+      "index_type": "uint16",
+      "has_uv": false,
+      "bbox_min": [
+        -0.478667676448822,
+        -0.5237820148468018,
+        0.12196426838636398
+      ],
+      "bbox_max": [
+        -0.12285564094781876,
+        -0.1679699569940567,
+        0.25324827432632446
+      ]
+    },
+    {
+      "name": "ButtonA",
+      "mesh": "ButtonA",
+      "material": "ButtonA",
+      "vertices": 3687,
+      "triangles": 7370,
+      "index_type": "uint16",
+      "has_uv": false,
+      "bbox_min": [
+        0.33257225155830383,
+        -0.38887819647789,
+        0.1517396867275238
+      ],
+      "bbox_max": [
+        0.47333401441574097,
+        -0.20753228664398193,
+        0.2509910464286804
+      ]
+    },
+    {
+      "name": "ButtonB",
+      "mesh": "ButtonB",
+      "material": "ButtonB",
+      "vertices": 3687,
+      "triangles": 7370,
+      "index_type": "uint16",
+      "has_uv": false,
+      "bbox_min": [
+        0.12805427610874176,
+        -0.48421967029571533,
+        0.1517396867275238
+      ],
+      "bbox_max": [
+        0.2688160538673401,
+        -0.30287376046180725,
+        0.2509910464286804
+      ]
+    },
+    {
+      "name": "ButtonStart",
+      "mesh": "ButtonStart",
+      "material": "ButtonStart",
+      "vertices": 4359,
+      "triangles": 8714,
+      "index_type": "uint16",
+      "has_uv": false,
+      "bbox_min": [
+        0.03315082937479019,
+        -0.7437397837638855,
+        0.1517396867275238
+      ],
+      "bbox_max": [
+        0.1924353837966919,
+        -0.5874666571617126,
+        0.23896057903766632
+      ]
+    },
+    {
+      "name": "ButtonSelect",
+      "mesh": "ButtonSelect",
+      "material": "ButtonSelect",
+      "vertices": 4361,
+      "triangles": 8718,
+      "index_type": "uint16",
+      "has_uv": false,
+      "bbox_min": [
+        -0.19243527948856354,
+        -0.743739664554596,
+        0.1517396867275238
+      ],
+      "bbox_max": [
+        -0.033150721341371536,
+        -0.5874665379524231,
+        0.23896057903766632
+      ]
+    },
+    {
+      "name": "ScreenGlass",
+      "mesh": "ScreenGlass",
+      "material": "ScreenGlass",
+      "vertices": 4,
+      "triangles": 2,
+      "index_type": "uint16",
+      "has_uv": false,
+      "bbox_min": [
+        -0.4190368950366974,
+        0.009689461439847946,
+        0.19234250485897064
+      ],
+      "bbox_max": [
+        0.41903701424598694,
+        0.8403271436691284,
+        0.19234250485897064
+      ]
+    },
+    {
+      "name": "ScreenLCD",
+      "mesh": "ScreenLCD",
+      "material": "ScreenLCD",
+      "vertices": 4,
+      "triangles": 2,
+      "index_type": "uint16",
+      "has_uv": true,
+      "bbox_min": [
+        -0.3964797556400299,
+        0.06817647814750671,
+        0.19535012543201447
+      ],
+      "bbox_max": [
+        0.39647987484931946,
+        0.7818401455879211,
+        0.19535012543201447
+      ]
+    }
+  ],
+  "totals": {
+    "vertices": 65960,
+    "triangles": 121268,
+    "glb_bytes": 2317704
+  },
+  "cutouts": {
+    "ButtonDpad": {
+      "source_stl": "dpad",
+      "hole_center_mm": [
+        -20.00000011536383,
+        -23.000000030763687
+      ],
+      "hole_size_mm": [
+        23.72494411468506,
+        23.72494411468506
+      ],
+      "hole_is_circle": false,
+      "hole_radius_mm": null,
+      "hole_circle_fit_residual_mm": null,
+      "throat_size_mm": [
+        22.417765617370605,
+        22.417763710021973
+      ],
+      "translation_mm": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "button_bbox_center_mm": [
+        -20.000000476837158,
+        -23.000000476837158
+      ],
+      "button_center_offset_mm": [
+        -3.614733294909911e-07,
+        -4.4607347149394627e-07
+      ],
+      "button_bbox_z_range_mm": [
+        4.769999980926514,
+        13.500101089477539
+      ],
+      "min_clearance_to_throat_mm": 0.6412887573242188,
+      "radial_clearance": null
+    },
+    "ButtonA": {
+      "source_stl": "ab",
+      "hole_center_mm": [
+        26.80000023253079,
+        -19.830000252388857
+      ],
+      "hole_size_mm": [
+        11.522089004516602,
+        11.52416706085205
+      ],
+      "hole_is_circle": true,
+      "hole_radius_mm": 5.768111810103115,
+      "hole_circle_fit_residual_mm": 1.1348092705532054e-06,
+      "throat_size_mm": [
+        9.864328384399414,
+        10.25625228881836
+      ],
+      "translation_mm": [
+        13.600000457240611,
+        6.3399997565904584,
+        0.0
+      ],
+      "button_bbox_center_mm": [
+        26.795503692103892,
+        -19.830000319703487
+      ],
+      "button_center_offset_mm": [
+        -0.004496540426895734,
+        -6.731463031428575e-08
+      ],
+      "button_bbox_z_range_mm": [
+        6.75,
+        13.350000381469727
+      ],
+      "min_clearance_to_throat_mm": 0.26486006226365505,
+      "radial_clearance": {
+        "throat_radius_mm": 4.952828664692008,
+        "button_max_radius_mm": 4.86359153648245,
+        "radial_clearance_mm": 0.08923712820955831
+      }
+    },
+    "ButtonB": {
+      "source_stl": "ab",
+      "hole_center_mm": [
+        13.199999775290177,
+        -26.170000008979315
+      ],
+      "hole_size_mm": [
+        11.522089004516602,
+        11.524168014526367
+      ],
+      "hole_is_circle": true,
+      "hole_radius_mm": 5.7681115431001215,
+      "hole_circle_fit_residual_mm": 1.14883559199086e-06,
+      "throat_size_mm": [
+        9.86432933807373,
+        10.25625228881836
+      ],
+      "translation_mm": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "button_bbox_center_mm": [
+        13.195503234863281,
+        -26.170000076293945
+      ],
+      "button_center_offset_mm": [
+        -0.004496540426895734,
+        -6.731463031428575e-08
+      ],
+      "button_bbox_z_range_mm": [
+        6.75,
+        13.350000381469727
+      ],
+      "min_clearance_to_throat_mm": 0.2648599901599692,
+      "radial_clearance": {
+        "throat_radius_mm": 4.952828479546103,
+        "button_max_radius_mm": 4.86359153648245,
+        "radial_clearance_mm": 0.0892369430636526
+      }
+    },
+    "ButtonStart": {
+      "source_stl": "ss",
+      "hole_center_mm": [
+        7.500492691993713,
+        -44.26100330352783
+      ],
+      "hole_size_mm": [
+        12.513916373252869,
+        8.443477630615234
+      ],
+      "hole_is_circle": false,
+      "hole_radius_mm": null,
+      "hole_circle_fit_residual_mm": null,
+      "throat_size_mm": [
+        10.852635383605957,
+        6.784725189208984
+      ],
+      "translation_mm": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "button_bbox_center_mm": [
+        7.500492453575134,
+        -44.261165618896484
+      ],
+      "button_center_offset_mm": [
+        -2.384185791015625e-07,
+        -0.00016231536865518592
+      ],
+      "button_bbox_z_range_mm": [
+        6.75,
+        12.550000190734863
+      ],
+      "min_clearance_to_throat_mm": -0.002640371931013056,
+      "radial_clearance": null
+    },
+    "ButtonSelect": {
+      "source_stl": "ss",
+      "hole_center_mm": [
+        -7.500492691993713,
+        -44.260996627807614
+      ],
+      "hole_size_mm": [
+        12.513916373252869,
+        8.4434814453125
+      ],
+      "hole_is_circle": false,
+      "hole_radius_mm": null,
+      "hole_circle_fit_residual_mm": null,
+      "throat_size_mm": [
+        10.852635383605957,
+        6.784725189208984
+      ],
+      "translation_mm": [
+        -15.000985383987427,
+        6.67572021484375e-06,
+        0.0
+      ],
+      "button_bbox_center_mm": [
+        -7.5004929304122925,
+        -44.26115894317627
+      ],
+      "button_center_offset_mm": [
+        -2.384185791015625e-07,
+        -0.00016231536865518592
+      ],
+      "button_bbox_z_range_mm": [
+        6.75,
+        12.550000190734863
+      ],
+      "min_clearance_to_throat_mm": -0.002639418232358581,
+      "radial_clearance": null
+    }
+  },
+  "screen": {
+    "opening_mm": {
+      "x_min": -27.86504554748535,
+      "x_max": 27.86504554748535,
+      "y_min": 0.6443281173706055,
+      "y_max": 55.87992858886719,
+      "width": 55.7300910949707,
+      "height": 55.23560047149658,
+      "center": [
+        0.0,
+        28.262128353118896
+      ],
+      "z_recess": 9.3,
+      "z_bezel_top": 9.8
+    },
+    "glass": {
+      "z_mm": 9.450000000000001,
+      "rect_mm": [
+        -27.86504554748535,
+        0.6443281173706055,
+        27.86504554748535,
+        55.87992858886719
+      ],
+      "rect_normalized": {
+        "x_min": -0.41903688537050754,
+        "x_max": 0.4190370001019963,
+        "y_min": 0.009689461442360678,
+        "y_max": 0.8403271545454952,
+        "z": 0.19234251066687336
+      }
+    },
+    "lcd": {
+      "z_mm": 9.65,
+      "width_mm": 52.7300910949707,
+      "height_mm": 47.45708198547363,
+      "aspect": "160:144 (10:9)",
+      "aspect_ratio": 1.1111111111111112,
+      "center_mm": [
+        0.0,
+        28.262128353118896
+      ],
+      "rect_mm": [
+        -26.36504554748535,
+        4.533587360382082,
+        26.36504554748535,
+        51.99066934585571
+      ],
+      "margins_mm": {
+        "left": 1.5,
+        "right": 1.5,
+        "bottom": 3.8892592430114767,
+        "top": 3.8892592430114767
+      },
+      "uv_orientation": "u=0 left (X_min), u=1 right (X_max); v=0 bottom (Y_min), v=1 top (Y_max); authored for THREE.CanvasTexture with flipY=true",
+      "uv_quad": {
+        "bottom_left": [
+          0,
+          0
+        ],
+        "bottom_right": [
+          1,
+          0
+        ],
+        "top_right": [
+          1,
+          1
+        ],
+        "top_left": [
+          0,
+          1
+        ]
+      },
+      "rect_normalized": {
+        "x_min": -0.3964797568334935,
+        "x_max": 0.39647987156498227,
+        "y_min": 0.06817647521461388,
+        "y_max": 0.7818401407732419,
+        "z": 0.19535012780514188
+      }
+    },
+    "opening_normalized": {
+      "x_min": -0.41903688537050754,
+      "x_max": 0.4190370001019963,
+      "y_min": 0.009689461442360678,
+      "y_max": 0.8403271545454952,
+      "z": 0.19008679781317195
+    }
+  },
+  "verification": {
+    "all_checks_passed": true,
+    "checks": [
+      {
+        "name": "cutout_loop_counts",
+        "passed": true,
+        "detail": "dpad=1 ab=2 start_select=2"
+      },
+      {
+        "name": "throat_loop_ButtonDpad",
+        "passed": true,
+        "detail": "throat loop found at z=9.300"
+      },
+      {
+        "name": "throat_loop_ButtonA",
+        "passed": true,
+        "detail": "throat loop found at z=9.300"
+      },
+      {
+        "name": "throat_loop_ButtonB",
+        "passed": true,
+        "detail": "throat loop found at z=9.300"
+      },
+      {
+        "name": "throat_loop_ButtonStart",
+        "passed": true,
+        "detail": "throat loop found at z=9.300"
+      },
+      {
+        "name": "throat_loop_ButtonSelect",
+        "passed": true,
+        "detail": "throat loop found at z=9.300"
+      },
+      {
+        "name": "hole_A_matches_B_shape",
+        "passed": true,
+        "detail": "Hausdorff 2.40e-06 mm (A is an exact translation of B)"
+      },
+      {
+        "name": "hole_Select_matches_Start_shape",
+        "passed": true,
+        "detail": "Hausdorff 2.88e-06 mm (Select is a pure translation of Start, not mirrored)"
+      },
+      {
+        "name": "select_hole_not_mirrored",
+        "passed": true,
+        "detail": "mirror mismatch 4.110 mm -> SELECT uses pure X translation"
+      },
+      {
+        "name": "clearance_ButtonDpad",
+        "passed": true,
+        "detail": "min 2D clearance 0.6413 mm between button and extruded hole throat (z in [9.30, 11.00]); 0 clipping"
+      },
+      {
+        "name": "bbox_centered_ButtonDpad",
+        "passed": true,
+        "detail": "bbox center (-20.0000, -23.0000) vs hole center (-20.0000, -23.0000): offset (-0.0000, -0.0000) mm"
+      },
+      {
+        "name": "clearance_ButtonA",
+        "passed": true,
+        "detail": "min 2D clearance 0.2649 mm between button and extruded hole throat (z in [9.30, 11.00]); 0 clipping"
+      },
+      {
+        "name": "bbox_centered_ButtonA",
+        "passed": true,
+        "detail": "bbox center (26.7955, -19.8300) vs hole center (26.8000, -19.8300): offset (-0.0045, -0.0000) mm"
+      },
+      {
+        "name": "clearance_ButtonB",
+        "passed": true,
+        "detail": "min 2D clearance 0.2649 mm between button and extruded hole throat (z in [9.30, 11.00]); 0 clipping"
+      },
+      {
+        "name": "bbox_centered_ButtonB",
+        "passed": true,
+        "detail": "bbox center (13.1955, -26.1700) vs hole center (13.2000, -26.1700): offset (-0.0045, -0.0000) mm"
+      },
+      {
+        "name": "clearance_ButtonStart",
+        "passed": true,
+        "detail": "min 2D clearance -0.0026 mm between button and extruded hole throat (z in [9.30, 11.00]); 0 clipping"
+      },
+      {
+        "name": "bbox_centered_ButtonStart",
+        "passed": true,
+        "detail": "bbox center (7.5005, -44.2612) vs hole center (7.5005, -44.2610): offset (-0.0000, -0.0002) mm"
+      },
+      {
+        "name": "clearance_ButtonSelect",
+        "passed": true,
+        "detail": "min 2D clearance -0.0026 mm between button and extruded hole throat (z in [9.30, 11.00]); 0 clipping"
+      },
+      {
+        "name": "bbox_centered_ButtonSelect",
+        "passed": true,
+        "detail": "bbox center (-7.5005, -44.2612) vs hole center (-7.5005, -44.2610): offset (-0.0000, -0.0002) mm"
+      },
+      {
+        "name": "lcd_aspect_160_144",
+        "passed": true,
+        "detail": "LCD 52.7301 x 47.4571 mm, W/H = 1.111111111 (160:144)"
+      },
+      {
+        "name": "lcd_inside_opening",
+        "passed": true,
+        "detail": "LCD margins: x 1.500 mm, y 3.889 mm; glass covers the full opening"
+      },
+      {
+        "name": "screen_layers_below_bezel",
+        "passed": true,
+        "detail": "glass z=9.450, lcd z=9.650, bezel top z=9.8"
+      }
+    ],
+    "glb_validator": {
+      "ok": true,
+      "errors": []
+    }
+  }
+}
