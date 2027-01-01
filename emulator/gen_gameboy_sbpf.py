@@ -71,6 +71,9 @@ STK_TMP0     = -80
 STK_TMP1     = -88
 STK_TMP2     = -96
 STK_A0_SIGNER = -104
+STK_FAST_LIM   = -112
+STK_FAST_LIM16 = -120
+STK_S0         = -136
 
 
 def build_interleave_luts() -> tuple[bytes, bytes, bytes, bytes]:
@@ -109,6 +112,12 @@ def build_gameboy_elf() -> bytes:
     ro_push16_off = a.ro_bytes(bytes([OFF_BC, OFF_DE, OFF_HL, OFF_AF]), align=4)
     ro_timer_per  = a.ro_bytes(struct.pack("<4H", 1024, 16, 64, 256), align=8)
     ro_nintendo   = a.ro_bytes(NINTENDO_LOGO, align=8)
+    # 32-entry condition-code tables indexed by raw (opcode >> 3): covers 0x20..0x3F (4..7)
+    # and 0xC0..0xDF (24..27). mask[cc] isolates the flag; val[cc] is the PASS value.
+    ro_cc_mask    = a.ro_bytes(bytes([0x80 if (i & 2) == 0 else 0x10 for i in range(32)]), align=8)
+    ro_cc_val     = a.ro_bytes(bytes([(0, 0x80, 0, 0x10)[i & 3] for i in range(32)]), align=8)
+    ro_low3       = a.ro_bytes(bytes([i & 7 for i in range(256)]), align=8)
+    ro_xor_mask   = a.ro_bytes(struct.pack("<4H", 0, 0x5555, 0xAAAA, 0xFFFF), align=8)
 
     _uid = [0]
     def uid(prefix: str) -> str:
@@ -119,57 +128,46 @@ def build_gameboy_elf() -> bytes:
         a.lsh64_i(r, 56)
         a.arsh64_i(r, 56)
 
-    def emit_fetch8(dst: int, tmp: int):
-        """Fetch byte at PC (r8) into dst, increment r8=(r8+1)&0xFFFF. May clobber r0..r5 on slow path!"""
-        assert dst != 8 and tmp != 8
+    slow8_stubs = []
+    slow16_stubs = []
+
+    def emit_fetch8(dst: int, tmp: int, preserve: int | None = None):
+        """Fetch byte at PC (r8) into dst, increment r8. Fast path only clobbers dst/tmp;
+        slow-path stub preserves `preserve` (if given) at STK_S0; otherwise clobbers r0..r5."""
+        assert dst != 8 and tmp != 8 and dst != tmp and tmp != 10
         lbl_slow = uid("f8_s")
-        lbl_done = uid("f8_d")
-        a.lddw(tmp, HEAP_META); a.ldxdw(tmp, tmp, H_FAST_LIM)
+        lbl_cont = uid("f8_c")
+        a.ldxdw(tmp, 10, STK_FAST_LIM)
         a.jge_r(8, tmp, lbl_slow)
         a.mov64_r(tmp, 6); a.add64_r(tmp, 8)
         a.ldxb(dst, tmp, 0)
-        a.add64_i(8, 1); a.and64_i(8, 0xFFFF)
-        a.ja(lbl_done)
-        a.label(lbl_slow)
-        a.mov64_r(1, 8)
-        a.call_rel("fn_read8")
-        if dst != 0:
-            a.mov64_r(dst, 0)
-        a.add64_i(8, 1); a.and64_i(8, 0xFFFF)
-        a.label(lbl_done)
+        a.add64_i(8, 1)
+        a.label(lbl_cont)
+        slow8_stubs.append((lbl_slow, lbl_cont, dst, preserve))
 
-    def emit_fetch16(dst: int, tmp: int):
-        """Fetch u16 LE at PC (r8) into dst, increment r8=(r8+2)&0xFFFF. May clobber r0..r5 on slow path!"""
-        assert dst != 8 and tmp != 8
+    def emit_fetch16(dst: int, tmp: int, preserve: int | None = None):
+        """Fetch u16 LE at PC (r8) into dst, increment r8. Fast path only clobbers dst/tmp;
+        slow-path stub preserves `preserve` (if given) at STK_S0; otherwise clobbers r0..r5."""
+        assert dst != 8 and tmp != 8 and dst != tmp and tmp != 10
         lbl_slow = uid("f16_s")
-        lbl_done = uid("f16_d")
-        a.lddw(tmp, HEAP_META); a.ldxdw(tmp, tmp, H_FAST_LIM16)
+        lbl_cont = uid("f16_c")
+        a.ldxdw(tmp, 10, STK_FAST_LIM16)
         a.jge_r(8, tmp, lbl_slow)
         a.mov64_r(tmp, 6); a.add64_r(tmp, 8)
         a.ldxh(dst, tmp, 0)
         a.add64_i(8, 2)
-        a.ja(lbl_done)
-        a.label(lbl_slow)
-        a.mov64_r(1, 8)
-        a.call_rel("fn_read16_wrap")
-        if dst != 0:
-            a.mov64_r(dst, 0)
-        a.add64_i(8, 2); a.and64_i(8, 0xFFFF)
-        a.label(lbl_done)
+        a.label(lbl_cont)
+        slow16_stubs.append((lbl_slow, lbl_cont, dst, preserve))
 
     def emit_check_cc_fail(cc_reg: int, fail_label: str):
-        """Jump to fail_label if LR35902 condition cc_reg (0=NZ,1=Z,2=NC,3=C) is FALSE. Clobbers r0, cc_reg."""
-        assert cc_reg != 0, "cc_reg must not be r0"
-        lbl_c = uid("cc_c")
-        lbl_cmp = uid("cc_cmp")
-        a.ldxb(0, 7, OFF_F)
-        a.jge_i(cc_reg, 2, lbl_c)
-        a.rsh64_i(0, 7); a.ja(lbl_cmp)
-        a.label(lbl_c)
-        a.rsh64_i(0, 4); a.and64_i(0, 1)
-        a.label(lbl_cmp)
-        a.and64_i(cc_reg, 1)
-        a.jne_r(0, cc_reg, fail_label)
+        """Jump to fail_label if LR35902 condition is FALSE. cc_reg = raw (opcode>>3), 0..31.
+        Preserves cc_reg and r2; clobbers r3, r4."""
+        assert cc_reg not in (3, 4)
+        a.ldxb(4, 7, OFF_F)
+        a.ldxb(3, cc_reg, ro_cc_mask)
+        a.and64_r(4, 3)
+        a.ldxb(3, cc_reg, ro_cc_val)
+        a.jne_r(4, 3, fail_label)
 
     # =========================================================================
     # Entrypoint: parse Accounts 0 & 1 and Instruction Data
@@ -379,8 +377,10 @@ def build_gameboy_elf() -> bytes:
     a.mov64_i(1, 0x4000)
     a.label("sf_flim_ok")
     a.stxdw(5, H_FAST_LIM, 1)
+    a.stxdw(10, STK_FAST_LIM, 1)
     a.sub64_i(1, 1)
     a.stxdw(5, H_FAST_LIM16, 1)
+    a.stxdw(10, STK_FAST_LIM16, 1)
     a.rsh64_i(0, 14)
     a.jne_i(0, 0, "sf_nb_ok")
     a.mov64_i(0, 1)
@@ -402,26 +402,39 @@ def build_gameboy_elf() -> bytes:
     a.stb(7, OFF_LY, 0)
     a.label("sf_ly_ok")
 
+    # r5 EI encoding: 0=off, 1=pending(delay2), 2=armed(IME on), 3=pending(delay1)
+    a.ldxb(5, 7, OFF_EI_DELAY)
+    a.jeq_i(5, 0, "sf_ei_ok")
+    a.jeq_i(5, 3, "sf_ei_armed")
+    a.jeq_i(5, 1, "sf_ei_p1")
+    a.mov64_i(5, 1)
+    a.ja("sf_ei_ok")
+    a.label("sf_ei_p1")
+    a.mov64_i(5, 3)
+    a.ja("sf_ei_ok")
+    a.label("sf_ei_armed")
+    a.mov64_i(5, 2)
+    a.label("sf_ei_ok")
+
     a.ldxh(8, 7, OFF_PC)                           # r8 = PC (PINNED)
 
     a.ldxb(0, 7, OFF_HALTED)
     a.jeq_i(0, 0, "cpu_loop")
     a.ldxb(0, 7, OFF_IE)
     a.jset_i(0, 1, "sf_wake_halt")
-    a.stdw(5, H_MAX_INSNS, 0)
+    a.lddw(2, HEAP_META); a.stdw(2, H_MAX_INSNS, 0)
     a.mov64_i(9, 0)
     a.ja("cpu_done")
     a.label("sf_wake_halt")
     a.stb(7, OFF_HALTED, 0)
 
     # =========================================================================
-    # HOT LR35902 CPU LOOP (r6=rom_ptr, r7=state_ptr, r8=PC, r9=steps_left)
+    # HOT LR35902 CPU LOOP (r6=rom_ptr, r7=state_ptr, r8=PC, r9=steps_left, r5=EI pending)
     # =========================================================================
     a.label("cpu_loop")
     a.jeq_i(9, 0, "cpu_done")
 
-    a.ldxb(1, 7, OFF_EI_DELAY)
-    a.jne_i(1, 0, "handle_ei_delay")
+    a.jset_i(5, 1, "handle_ei_delay")
     a.label("after_ei_delay")
 
     a.sub64_i(9, 1)
@@ -429,33 +442,35 @@ def build_gameboy_elf() -> bytes:
     a.jge_i(8, 0x4000, "fetch_op_slow")
     a.mov64_r(0, 6); a.add64_r(0, 8)
     a.ldxb(0, 0, 0)
-    a.add64_i(8, 1); a.and64_i(8, 0xFFFF)
+    a.add64_i(8, 1)
     a.label("dispatch_op")
 
     a.jge_i(0, 0x80, "op_hi")
     a.jge_i(0, 0x40, "op_q1")
 
     # =========================================================================
-    # QUADRANT 0: 0x00..0x3F
+    # QUADRANT 0: 0x00..0x3F (low3 order by measured frequency: 2,3,5,0,6,4,1,7)
     # =========================================================================
-    a.mov64_r(5, 0); a.and64_i(5, 7)
-    a.jeq_i(5, 6, "q0_ld_r_d8")
-    a.jeq_i(5, 4, "q0_inc_r")
-    a.jeq_i(5, 5, "q0_dec_r")
-    a.jeq_i(5, 2, "q0_ld_mem_a")
-    a.jeq_i(5, 0, "q0_lo0")
-    a.jeq_i(5, 1, "q0_lo1")
-    a.jeq_i(5, 3, "q0_incdec_rr")
+    a.ldxb(4, 0, ro_low3)
+    a.jeq_i(4, 2, "q0_ld_mem_a")
+    a.jeq_i(4, 0, "q0_lo0")
+    a.jeq_i(4, 3, "q0_incdec_rr")
+    a.jeq_i(4, 5, "q0_dec_r")
+    a.jeq_i(4, 6, "q0_ld_r_d8")
+    a.jeq_i(4, 4, "q0_inc_r")
+    a.jeq_i(4, 1, "q0_lo1")
     a.ja("q0_lo7")
 
-    # EI delay state machine: EI_DELAY 0=IME off, 1/2=EI pending, 3=IME on (IRQ armed)
+    # pending EI in r5 (1=delay2 -> 3=delay1 -> 2=armed); keep state OFF_EI_DELAY in sync
     a.label("handle_ei_delay")
-    a.jeq_i(1, 3, "after_ei_delay")
-    a.sub64_i(1, 1)
-    a.stxb(7, OFF_EI_DELAY, 1)
-    a.jne_i(1, 0, "after_ei_delay")
+    a.jset_i(5, 2, "ei_to_armed")
+    a.mov64_i(5, 3)
+    a.stb(7, OFF_EI_DELAY, 1)
+    a.ja("after_ei_delay")
+    a.label("ei_to_armed")
+    a.mov64_i(5, 2)
     a.stb(7, OFF_IME, 1)
-    a.mov64_i(1, 3); a.stxb(7, OFF_EI_DELAY, 1)
+    a.stb(7, OFF_EI_DELAY, 3)
     a.ja("after_ei_delay")
 
     a.label("fetch_op_slow")
@@ -466,12 +481,10 @@ def build_gameboy_elf() -> bytes:
 
     # --- Q0: LD r, d8 ---
     a.label("q0_ld_r_d8")
-    a.rsh64_i(0, 3); a.and64_i(0, 7)
-    a.stxdw(10, STK_TMP0, 0)
-    emit_fetch8(2, 3)
-    a.ldxdw(1, 10, STK_TMP0)
-    a.jeq_i(1, 6, "q0_ld_hl_d8")
-    a.ldxb(3, 1, ro_reg8_off); a.add64_r(3, 7)
+    a.rsh64_i(0, 3)                                # op < 0x40: (op>>3) already in 0..7
+    emit_fetch8(2, 3, preserve=0)
+    a.jeq_i(0, 6, "q0_ld_hl_d8")
+    a.ldxb(3, 0, ro_reg8_off); a.add64_r(3, 7)
     a.stxb(3, 0, 2)
     a.ja("cpu_loop")
     a.label("q0_ld_hl_d8")
@@ -481,67 +494,71 @@ def build_gameboy_elf() -> bytes:
 
     # --- Q0: INC r ---
     a.label("q0_inc_r")
-    a.rsh64_i(0, 3); a.and64_i(0, 7)
+    a.rsh64_i(0, 3)
     a.jeq_i(0, 6, "q0_inc_hl_rd")
     a.ldxb(3, 0, ro_reg8_off); a.add64_r(3, 7)
     a.ldxb(2, 3, 0)
-    a.mov64_r(4, 2); a.add64_i(4, 1); a.and64_i(4, 0xFF)
-    a.stxb(3, 0, 4)
-    a.ja("q0_inc_flags")
-    a.label("q0_inc_hl_rd")
-    a.ldxh(1, 7, OFF_HL); a.call_rel("fn_read8")
-    a.mov64_r(2, 0)
-    a.mov64_r(4, 2); a.add64_i(4, 1); a.and64_i(4, 0xFF)
-    a.stxdw(10, STK_TMP0, 2); a.stxdw(10, STK_TMP1, 4)
-    a.ldxh(1, 7, OFF_HL); a.mov64_r(2, 4); a.call_rel("fn_write8")
-    a.ldxdw(2, 10, STK_TMP0); a.ldxdw(4, 10, STK_TMP1)
+    a.add64_i(2, 1); a.and64_i(2, 0xFF)
+    a.stxb(3, 0, 2)
     a.label("q0_inc_flags")
     a.ldxb(1, 7, OFF_F); a.and64_i(1, 0x10)
-    a.jne_i(4, 0, "q0_inc_nz")
+    a.jne_i(2, 0, "q0_inc_nz")
     a.or64_i(1, 0x80)
     a.label("q0_inc_nz")
-    a.and64_i(2, 0x0F); a.jne_i(2, 0x0F, "q0_inc_nh")
+    a.and64_i(2, 0x0F); a.jne_i(2, 0, "q0_inc_nh")
     a.or64_i(1, 0x20)
     a.label("q0_inc_nh")
     a.stxb(7, OFF_F, 1)
     a.ja("cpu_loop")
+    a.label("q0_inc_hl_rd")
+    a.ldxh(1, 7, OFF_HL); a.call_rel("fn_read8")
+    a.mov64_r(2, 0)
+    a.add64_i(2, 1); a.and64_i(2, 0xFF)
+    a.stxdw(10, STK_TMP0, 2)
+    a.ldxh(1, 7, OFF_HL); a.call_rel("fn_write8")
+    a.ldxdw(2, 10, STK_TMP0)
+    a.ja("q0_inc_flags")
 
     # --- Q0: DEC r ---
     a.label("q0_dec_r")
-    a.rsh64_i(0, 3); a.and64_i(0, 7)
+    a.rsh64_i(0, 3)
     a.jeq_i(0, 6, "q0_dec_hl_rd")
     a.ldxb(3, 0, ro_reg8_off); a.add64_r(3, 7)
     a.ldxb(2, 3, 0)
-    a.mov64_r(4, 2); a.sub64_i(4, 1); a.and64_i(4, 0xFF)
-    a.stxb(3, 0, 4)
-    a.ja("q0_dec_flags")
-    a.label("q0_dec_hl_rd")
-    a.ldxh(1, 7, OFF_HL); a.call_rel("fn_read8")
-    a.mov64_r(2, 0)
-    a.mov64_r(4, 2); a.sub64_i(4, 1); a.and64_i(4, 0xFF)
-    a.stxdw(10, STK_TMP0, 2); a.stxdw(10, STK_TMP1, 4)
-    a.ldxh(1, 7, OFF_HL); a.mov64_r(2, 4); a.call_rel("fn_write8")
-    a.ldxdw(2, 10, STK_TMP0); a.ldxdw(4, 10, STK_TMP1)
+    a.sub64_i(2, 1); a.and64_i(2, 0xFF)
+    a.stxb(3, 0, 2)
     a.label("q0_dec_flags")
     a.ldxb(1, 7, OFF_F); a.and64_i(1, 0x10); a.or64_i(1, 0x40)
-    a.jne_i(4, 0, "q0_dec_nz")
+    a.jne_i(2, 0, "q0_dec_nz")
     a.or64_i(1, 0x80)
     a.label("q0_dec_nz")
-    a.and64_i(2, 0x0F); a.jne_i(2, 0, "q0_dec_nh")
+    a.and64_i(2, 0x0F); a.jne_i(2, 0x0F, "q0_dec_nh")  # H iff old low nibble was 0 -> new is 0xF
     a.or64_i(1, 0x20)
     a.label("q0_dec_nh")
     a.stxb(7, OFF_F, 1)
     a.ja("cpu_loop")
+    a.label("q0_dec_hl_rd")
+    a.ldxh(1, 7, OFF_HL); a.call_rel("fn_read8")
+    a.mov64_r(2, 0)
+    a.sub64_i(2, 1); a.and64_i(2, 0xFF)
+    a.stxdw(10, STK_TMP0, 2)
+    a.ldxh(1, 7, OFF_HL); a.call_rel("fn_write8")
+    a.ldxdw(2, 10, STK_TMP0)
+    a.ja("q0_dec_flags")
 
     # --- Q0: LD (BC/DE/HL+/HL-), A and LD A, (BC/DE/HL+/HL-) ---
     a.label("q0_ld_mem_a")
-    a.jeq_i(0, 0x22, "op_ldi_hl_a")
-    a.jeq_i(0, 0x2A, "op_ldi_a_hl")
     a.jeq_i(0, 0x32, "op_ldd_hl_a")
-    a.jeq_i(0, 0x3A, "op_ldd_a_hl")
-    a.jeq_i(0, 0x02, "op_ld_bc_a")
+    a.jeq_i(0, 0x2A, "op_ldi_a_hl")
     a.jeq_i(0, 0x12, "op_ld_de_a")
+    a.jeq_i(0, 0x22, "op_ldi_hl_a")
+    a.jeq_i(0, 0x1A, "op_ld_a_de")
     a.jeq_i(0, 0x0A, "op_ld_a_bc")
+    a.jeq_i(0, 0x02, "op_ld_bc_a")
+    # fallthrough: 0x3A LD A, (HL-)
+    a.ldxh(1, 7, OFF_HL); a.mov64_r(3, 1); a.sub64_i(3, 1); a.stxh(7, OFF_HL, 3)
+    a.call_rel("fn_read8"); a.stxb(7, OFF_A, 0); a.ja("cpu_loop")
+    a.label("op_ld_a_de")
     a.ldxh(1, 7, OFF_DE); a.call_rel("fn_read8"); a.stxb(7, OFF_A, 0); a.ja("cpu_loop")
     a.label("op_ld_a_bc")
     a.ldxh(1, 7, OFF_BC); a.call_rel("fn_read8"); a.stxb(7, OFF_A, 0); a.ja("cpu_loop")
@@ -564,9 +581,9 @@ def build_gameboy_elf() -> bytes:
 
     # --- Q0: lo3 == 0 (NOP, LD (a16),SP, STOP, JR, JR cc) ---
     a.label("q0_lo0")
+    a.jge_i(0, 0x20, "op_jr_cc")
     a.jeq_i(0, 0x00, "cpu_loop")
     a.jeq_i(0, 0x18, "op_jr")
-    a.jge_i(0, 0x20, "op_jr_cc")
     a.jeq_i(0, 0x08, "op_ld_a16_sp")
     # 0x10 STOP: GBC KEY1 armed speed switch flips bit 7 and clears bit 0
     a.ldxb(1, 7, OFF_KEY1)
@@ -582,19 +599,17 @@ def build_gameboy_elf() -> bytes:
     emit_fetch8(1, 2)
     sext8(1)
     a.add64_r(8, 1); a.and64_i(8, 0xFFFF)
-    a.ldxb(0, 7, OFF_EI_DELAY); a.jne_i(0, 3, "cpu_loop")
+    a.jne_i(5, 2, "cpu_loop")
     a.call_rel("fn_vb_branch"); a.mov64_r(8, 0); a.mov64_r(9, 1)
     a.ja("cpu_loop")
 
     a.label("op_jr_cc")
-    a.rsh64_i(0, 3); a.and64_i(0, 3)
-    a.stxdw(10, STK_TMP0, 0)
-    emit_fetch8(2, 3)
-    a.ldxdw(1, 10, STK_TMP0)
-    emit_check_cc_fail(1, "cpu_loop")
+    a.rsh64_i(0, 3)                                # cc index = 4..7 (table accepts raw)
+    emit_fetch8(2, 3, preserve=0)
+    emit_check_cc_fail(0, "cpu_loop")
     sext8(2)
     a.add64_r(8, 2); a.and64_i(8, 0xFFFF)
-    a.ldxb(0, 7, OFF_EI_DELAY); a.jne_i(0, 3, "cpu_loop")
+    a.jne_i(5, 2, "cpu_loop")
     a.call_rel("fn_vb_branch"); a.mov64_r(8, 0); a.mov64_r(9, 1)
     a.ja("cpu_loop")
 
@@ -610,13 +625,12 @@ def build_gameboy_elf() -> bytes:
 
     # --- Q0: lo3 == 1 (LD rr, d16 / ADD HL, rr) ---
     a.label("q0_lo1")
-    a.mov64_r(4, 0); a.rsh64_i(4, 4); a.and64_i(4, 3)
+    a.mov64_r(4, 0); a.rsh64_i(4, 4)
     a.ldxb(4, 4, ro_reg16_off)                     # r4 = offset of rr in StateAcct
     a.jset_i(0, 0x08, "op_add_hl_rr")
     # LD rr, d16
-    a.stxdw(10, STK_TMP0, 4)
-    emit_fetch16(2, 3)
-    a.ldxdw(4, 10, STK_TMP0); a.add64_r(4, 7)
+    emit_fetch16(2, 3, preserve=4)
+    a.add64_r(4, 7)
     a.stxh(4, 0, 2)
     a.ja("cpu_loop")
 
@@ -638,13 +652,16 @@ def build_gameboy_elf() -> bytes:
 
     # --- Q0: lo3 == 3 (INC rr / DEC rr) ---
     a.label("q0_incdec_rr")
-    a.mov64_r(4, 0); a.rsh64_i(4, 4); a.and64_i(4, 3)
-    a.ldxb(4, 4, ro_reg16_off); a.add64_r(4, 7)
-    a.ldxh(1, 4, 0)
     a.jset_i(0, 0x08, "op_dec_rr")
-    a.add64_i(1, 1); a.stxh(4, 0, 1); a.ja("cpu_loop")
+    a.rsh64_i(0, 4)
+    a.ldxb(0, 0, ro_reg16_off); a.add64_r(0, 7)
+    a.ldxh(1, 0, 0)
+    a.add64_i(1, 1); a.stxh(0, 0, 1); a.ja("cpu_loop")
     a.label("op_dec_rr")
-    a.sub64_i(1, 1); a.stxh(4, 0, 1); a.ja("cpu_loop")
+    a.rsh64_i(0, 4)
+    a.ldxb(0, 0, ro_reg16_off); a.add64_r(0, 7)
+    a.ldxh(1, 0, 0)
+    a.sub64_i(1, 1); a.stxh(0, 0, 1); a.ja("cpu_loop")
 
     # --- Q0: lo3 == 7 (RLCA, RRCA, RLA, RRA, DAA, CPL, SCF, CCF) ---
     a.label("q0_lo7")
@@ -730,10 +747,10 @@ def build_gameboy_elf() -> bytes:
     # =========================================================================
     a.label("op_q1")
     a.jeq_i(0, 0x76, "op_halt")
-    a.mov64_r(1, 0); a.and64_i(1, 7)               # src idx
     a.mov64_r(2, 0); a.rsh64_i(2, 3); a.and64_i(2, 7)  # dst idx
-    a.jeq_i(1, 6, "q1_src_hl")
-    a.ldxb(3, 1, ro_reg8_off); a.add64_r(3, 7); a.ldxb(3, 3, 0)  # r3 = val
+    a.and64_i(0, 7)                                # r0 = src idx
+    a.jeq_i(0, 6, "q1_src_hl")
+    a.ldxb(3, 0, ro_reg8_off); a.add64_r(3, 7); a.ldxb(3, 3, 0)  # r3 = val
     a.jeq_i(2, 6, "q1_dst_hl")
     a.ldxb(4, 2, ro_reg8_off); a.add64_r(4, 7); a.stxb(4, 0, 3)
     a.ja("cpu_loop")
@@ -750,11 +767,12 @@ def build_gameboy_elf() -> bytes:
 
     # --- HALT (0x76) with smart HALT-to-VBlank fast-forward! ---
     a.label("op_halt")
-    a.ldxb(0, 7, OFF_EI_DELAY)
-    a.jeq_i(0, 3, "halt_ei_ok")
-    a.jeq_i(0, 0, "halt_ei_ok")
+    a.jset_i(5, 1, "halt_ei_set")
+    a.ja("halt_ei_ok")
+    a.label("halt_ei_set")
     a.stb(7, OFF_IME, 1)
-    a.mov64_i(1, 3); a.stxb(7, OFF_EI_DELAY, 1)
+    a.stb(7, OFF_EI_DELAY, 3)
+    a.mov64_i(5, 2)
     a.label("halt_ei_ok")
     a.ldxb(0, 7, OFF_IE)
     a.jset_i(0, 1, "halt_vblank_chk")
@@ -763,22 +781,23 @@ def build_gameboy_elf() -> bytes:
     a.ja("cpu_done")
 
     a.label("halt_vblank_chk")
-    a.lddw(5, HEAP_META)
-    a.ldxdw(0, 5, H_IN_VBLANK_ISR)
+    a.lddw(2, HEAP_META)
+    a.ldxdw(0, 2, H_IN_VBLANK_ISR)
     a.jne_i(0, 0, "halt_perm")
     # Fast-forward to VBlank!
     a.stb(7, OFF_LY, 144)
     a.ldxb(0, 7, OFF_IF); a.or64_i(0, 1); a.and64_i(0, 0x1F); a.stxb(7, OFF_IF, 0)
-    a.stdw(5, H_HALT_FF, 1)
-    a.stdw(5, H_VBLANK_DONE, 1)
+    a.stdw(2, H_HALT_FF, 1)
+    a.stdw(2, H_VBLANK_DONE, 1)
     a.ldxb(1, 7, OFF_IME)
     a.jeq_i(1, 0, "halt_ime_off")
     # IME == 1: dispatch VBlank ISR 0x0040!
     a.stb(7, OFF_IME, 0)
     a.stb(7, OFF_EI_DELAY, 0)
+    a.mov64_i(5, 0)
     a.and64_i(0, 0x1E); a.stxb(7, OFF_IF, 0)
     a.stb(7, OFF_HALTED, 0)
-    a.stdw(5, H_IN_VBLANK_ISR, 1)
+    a.stdw(2, H_IN_VBLANK_ISR, 1)
     a.mov64_r(1, 8)
     a.call_rel("fn_push16")
     a.mov64_i(8, 0x0040)
@@ -810,92 +829,94 @@ def build_gameboy_elf() -> bytes:
     # --- Shared 8-bit ALU dispatch: r3 = alu_op (0..7), r2 = operand x (0..255) ---
     a.label("alu_dispatch")
     a.ldxb(1, 7, OFF_A)                            # r1 = A
+    a.jeq_i(3, 6, "alu_or")
     a.jeq_i(3, 7, "alu_cp")
     a.jeq_i(3, 0, "alu_add")
     a.jeq_i(3, 2, "alu_sub")
     a.jeq_i(3, 5, "alu_xor")
     a.jeq_i(3, 4, "alu_and")
-    a.jeq_i(3, 6, "alu_or")
     a.jeq_i(3, 1, "alu_adc")
-    # 3: SBC
+    # 3: SBC (signed 64-bit diff carries borrow in bit 63)
     a.ldxb(4, 7, OFF_F); a.rsh64_i(4, 4); a.and64_i(4, 1)  # r4 = cy
-    a.mov64_r(0, 1); a.sub64_r(0, 2); a.sub64_r(0, 4); a.and64_i(0, 0xFF)
-    a.stxb(7, OFF_A, 0)
-    a.mov64_i(5, 0x40)
-    a.jne_i(0, 0, "sbc_nz"); a.or64_i(5, 0x80); a.label("sbc_nz")
-    a.mov64_r(0, 1); a.and64_i(0, 0xF)
-    a.mov64_r(3, 2); a.and64_i(3, 0xF); a.add64_r(3, 4)
-    a.jge_r(0, 3, "sbc_nh"); a.or64_i(5, 0x20); a.label("sbc_nh")
-    a.add64_r(2, 4)
-    a.jge_r(1, 2, "sbc_nc"); a.or64_i(5, 0x10); a.label("sbc_nc")
-    a.stxb(7, OFF_F, 5); a.ja("cpu_loop")
+    a.mov64_r(0, 1); a.sub64_r(0, 2); a.sub64_r(0, 4)
+    a.mov64_r(3, 0); a.and64_i(3, 0xFF)
+    a.stxb(7, OFF_A, 3)
+    a.mov64_i(4, 0x40)
+    a.jne_i(3, 0, "sbc_nz"); a.or64_i(4, 0x80); a.label("sbc_nz")
+    a.xor64_r(1, 2); a.xor64_r(1, 3); a.and64_i(1, 0x10)
+    a.jeq_i(1, 0, "sbc_nh"); a.or64_i(4, 0x20); a.label("sbc_nh")
+    a.rsh64_i(0, 63)
+    a.jeq_i(0, 0, "sbc_nc"); a.or64_i(4, 0x10); a.label("sbc_nc")
+    a.stxb(7, OFF_F, 4); a.ja("cpu_loop")
 
     a.label("alu_add")
     a.mov64_r(0, 1); a.add64_r(0, 2)               # s = A + x
     a.mov64_r(4, 0); a.and64_i(4, 0xFF)
     a.stxb(7, OFF_A, 4)
-    a.mov64_i(5, 0)
-    a.jne_i(4, 0, "add_nz"); a.or64_i(5, 0x80); a.label("add_nz")
+    a.mov64_i(3, 0)
+    a.jne_i(4, 0, "add_nz"); a.or64_i(3, 0x80); a.label("add_nz")
     a.and64_i(1, 0xF); a.and64_i(2, 0xF); a.add64_r(1, 2)
-    a.jle_i(1, 0xF, "add_nh"); a.or64_i(5, 0x20); a.label("add_nh")
-    a.jle_i(0, 0xFF, "add_nc"); a.or64_i(5, 0x10); a.label("add_nc")
-    a.stxb(7, OFF_F, 5); a.ja("cpu_loop")
+    a.jle_i(1, 0xF, "add_nh"); a.or64_i(3, 0x20); a.label("add_nh")
+    a.jle_i(0, 0xFF, "add_nc"); a.or64_i(3, 0x10); a.label("add_nc")
+    a.stxb(7, OFF_F, 3); a.ja("cpu_loop")
 
     a.label("alu_adc")
     a.ldxb(4, 7, OFF_F); a.rsh64_i(4, 4); a.and64_i(4, 1)  # r4 = cy
     a.mov64_r(0, 1); a.add64_r(0, 2); a.add64_r(0, 4)
     a.mov64_r(3, 0); a.and64_i(3, 0xFF)
     a.stxb(7, OFF_A, 3)
-    a.mov64_i(5, 0)
-    a.jne_i(3, 0, "adc_nz"); a.or64_i(5, 0x80); a.label("adc_nz")
-    a.and64_i(1, 0xF); a.and64_i(2, 0xF); a.add64_r(1, 2); a.add64_r(1, 4)
-    a.jle_i(1, 0xF, "adc_nh"); a.or64_i(5, 0x20); a.label("adc_nh")
-    a.jle_i(0, 0xFF, "adc_nc"); a.or64_i(5, 0x10); a.label("adc_nc")
-    a.stxb(7, OFF_F, 5); a.ja("cpu_loop")
+    a.mov64_i(4, 0)
+    a.jne_i(3, 0, "adc_nz"); a.or64_i(4, 0x80); a.label("adc_nz")
+    a.xor64_r(1, 2); a.xor64_r(1, 3); a.and64_i(1, 0x10)
+    a.jeq_i(1, 0, "adc_nh"); a.or64_i(4, 0x20); a.label("adc_nh")
+    a.jle_i(0, 0xFF, "adc_nc"); a.or64_i(4, 0x10); a.label("adc_nc")
+    a.stxb(7, OFF_F, 4); a.ja("cpu_loop")
 
     a.label("alu_sub")
-    a.mov64_r(0, 1); a.sub64_r(0, 2); a.and64_i(0, 0xFF)
-    a.stxb(7, OFF_A, 0)
+    a.mov64_r(0, 1); a.sub64_r(0, 2)
+    a.mov64_r(3, 0); a.and64_i(3, 0xFF)
+    a.stxb(7, OFF_A, 3)
     a.ja("sub_flags")
 
     a.label("alu_cp")
-    a.mov64_r(0, 1); a.sub64_r(0, 2); a.and64_i(0, 0xFF)
+    a.mov64_r(0, 1); a.sub64_r(0, 2)
+    a.mov64_r(3, 0); a.and64_i(3, 0xFF)
     a.label("sub_flags")
-    a.mov64_i(5, 0x40)
-    a.jne_i(0, 0, "sub_nz"); a.or64_i(5, 0x80); a.label("sub_nz")
-    a.mov64_r(3, 1); a.and64_i(3, 0xF)
-    a.mov64_r(4, 2); a.and64_i(4, 0xF)
-    a.jge_r(3, 4, "sub_nh"); a.or64_i(5, 0x20); a.label("sub_nh")
-    a.jge_r(1, 2, "sub_nc"); a.or64_i(5, 0x10); a.label("sub_nc")
-    a.stxb(7, OFF_F, 5); a.ja("cpu_loop")
+    a.mov64_i(4, 0x40)
+    a.jne_i(3, 0, "sub_nz"); a.or64_i(4, 0x80); a.label("sub_nz")
+    a.xor64_r(1, 2); a.xor64_r(1, 3); a.and64_i(1, 0x10)
+    a.jeq_i(1, 0, "sub_nh"); a.or64_i(4, 0x20); a.label("sub_nh")
+    a.rsh64_i(0, 63)
+    a.jeq_i(0, 0, "sub_nc"); a.or64_i(4, 0x10); a.label("sub_nc")
+    a.stxb(7, OFF_F, 4); a.ja("cpu_loop")
 
     a.label("alu_and")
     a.and64_r(1, 2); a.stxb(7, OFF_A, 1)
-    a.mov64_i(5, 0x20); a.jne_i(1, 0, "and_nz"); a.mov64_i(5, 0xA0); a.label("and_nz")
-    a.stxb(7, OFF_F, 5); a.ja("cpu_loop")
+    a.mov64_i(3, 0x20); a.jne_i(1, 0, "and_nz"); a.mov64_i(3, 0xA0); a.label("and_nz")
+    a.stxb(7, OFF_F, 3); a.ja("cpu_loop")
 
     a.label("alu_xor")
     a.xor64_r(1, 2); a.stxb(7, OFF_A, 1)
-    a.mov64_i(5, 0); a.jne_i(1, 0, "xor_nz"); a.mov64_i(5, 0x80); a.label("xor_nz")
-    a.stxb(7, OFF_F, 5); a.ja("cpu_loop")
+    a.mov64_i(3, 0); a.jne_i(1, 0, "xor_nz"); a.mov64_i(3, 0x80); a.label("xor_nz")
+    a.stxb(7, OFF_F, 3); a.ja("cpu_loop")
 
     a.label("alu_or")
     a.or64_r(1, 2); a.stxb(7, OFF_A, 1)
-    a.mov64_i(5, 0); a.jne_i(1, 0, "or_nz"); a.mov64_i(5, 0x80); a.label("or_nz")
-    a.stxb(7, OFF_F, 5); a.ja("cpu_loop")
+    a.mov64_i(3, 0); a.jne_i(1, 0, "or_nz"); a.mov64_i(3, 0x80); a.label("or_nz")
+    a.stxb(7, OFF_F, 3); a.ja("cpu_loop")
 
     # =========================================================================
     # QUADRANT 3: 0xC0..0xFF
     # =========================================================================
     a.label("op_q3")
-    a.mov64_r(5, 0); a.and64_i(5, 7)
-    a.jeq_i(5, 6, "q3_alu_d8")
-    a.jeq_i(5, 0, "q3_lo0")
-    a.jeq_i(5, 1, "q3_lo1")
-    a.jeq_i(5, 2, "q3_lo2")
-    a.jeq_i(5, 3, "q3_lo3")
-    a.jeq_i(5, 5, "q3_lo5")
-    a.jeq_i(5, 4, "q3_lo4")
+    a.ldxb(4, 0, ro_low3)
+    a.jeq_i(4, 6, "q3_alu_d8")
+    a.jeq_i(4, 2, "q3_lo2")
+    a.jeq_i(4, 0, "q3_lo0")
+    a.jeq_i(4, 5, "q3_lo5")
+    a.jeq_i(4, 3, "q3_lo3")
+    a.jeq_i(4, 1, "q3_lo1")
+    a.jeq_i(4, 4, "q3_lo4")
     # lo3 == 7: RST vec
     a.and64_i(0, 0x38); a.stxdw(10, STK_TMP0, 0)
     a.mov64_r(1, 8); a.call_rel("fn_push16")
@@ -904,32 +925,28 @@ def build_gameboy_elf() -> bytes:
 
     # --- Q3: lo3 == 6 (ALU A, d8) ---
     a.label("q3_alu_d8")
-    a.rsh64_i(0, 3); a.and64_i(0, 7)
-    a.stxdw(10, STK_TMP0, 0)
-    emit_fetch8(2, 3)
-    a.ldxdw(3, 10, STK_TMP0)
+    emit_fetch8(2, 3, preserve=0)
+    a.mov64_r(3, 0); a.rsh64_i(3, 3); a.and64_i(3, 7)
     a.ja("alu_dispatch")
 
     # --- Q3: lo3 == 0 (RET cc, LDH (a8),A, ADD SP,r8, LDH A,(a8), LD HL,SP+r8) ---
     a.label("q3_lo0")
-    a.jeq_i(0, 0xE0, "op_ldh_a8_a")
     a.jeq_i(0, 0xF0, "op_ldh_a_a8")
+    a.jeq_i(0, 0xE0, "op_ldh_a8_a")
     a.jlt_i(0, 0xE0, "op_ret_cc")
     # 0xE8 ADD SP, r8 or 0xF8 LD HL, SP+r8
-    a.stxdw(10, STK_TMP0, 0)
-    emit_fetch8(2, 3)                              # r2 = u8 (0..255)
+    emit_fetch8(2, 3, preserve=0)                  # r2 = u8 (0..255), r0 = opcode
     a.ldxh(1, 7, OFF_SP)                           # r1 = SP
     # Flags on unsigned low byte
-    a.mov64_i(5, 0)
     a.mov64_r(3, 1); a.and64_i(3, 0xF)
     a.mov64_r(4, 2); a.and64_i(4, 0xF); a.add64_r(3, 4)
-    a.jle_i(3, 0xF, "addsp_nh"); a.or64_i(5, 0x20); a.label("addsp_nh")
+    a.mov64_i(4, 0)
+    a.jle_i(3, 0xF, "addsp_nh"); a.or64_i(4, 0x20); a.label("addsp_nh")
     a.mov64_r(3, 1); a.and64_i(3, 0xFF); a.add64_r(3, 2)
-    a.jle_i(3, 0xFF, "addsp_nc"); a.or64_i(5, 0x10); a.label("addsp_nc")
-    a.stxb(7, OFF_F, 5)
+    a.jle_i(3, 0xFF, "addsp_nc"); a.or64_i(4, 0x10); a.label("addsp_nc")
+    a.stxb(7, OFF_F, 4)
     sext8(2)
     a.add64_r(1, 2)                                # (SP + s8) & 0xFFFF via stxh
-    a.ldxdw(0, 10, STK_TMP0)
     a.jeq_i(0, 0xE8, "addsp_to_sp")
     a.stxh(7, OFF_HL, 1); a.ja("cpu_loop")
     a.label("addsp_to_sp")
@@ -945,20 +962,25 @@ def build_gameboy_elf() -> bytes:
     a.label("op_ldh_a_a8")
     emit_fetch8(1, 2)
     a.or64_i(1, 0xFF00)
+    a.jeq_i(1, 0xFF44, "ldh_ly")
     a.jlt_i(1, 0xFF80, "ldh_slow")
     a.jeq_i(1, 0xFFFF, "ldh_ie")
     a.sub64_i(1, 0xFF80 - OFF_HRAM); a.add64_r(1, 7); a.ldxb(0, 1, 0)
-    a.stxb(7, OFF_A, 0); a.ja("cpu_loop")
+    a.ja("ldh_store")
     a.label("ldh_ie")
-    a.ldxb(0, 7, OFF_IE); a.stxb(7, OFF_A, 0); a.ja("cpu_loop")
+    a.ldxb(0, 7, OFF_IE)
+    a.ja("ldh_store")
+    a.label("ldh_ly")
+    a.call_rel("fn_get_ly")
+    a.label("ldh_store")
+    a.stxb(7, OFF_A, 0); a.ja("cpu_loop")
     a.label("ldh_slow")
     a.call_rel("fn_read8")
-    a.stxb(7, OFF_A, 0)
-    a.ja("cpu_loop")
+    a.ja("ldh_store")
 
     a.label("op_ret_cc")
-    a.mov64_r(1, 0); a.rsh64_i(1, 3); a.and64_i(1, 3)
-    emit_check_cc_fail(1, "cpu_loop")
+    a.rsh64_i(0, 3)                                # 24..27 (table accepts raw)
+    emit_check_cc_fail(0, "cpu_loop")
     a.call_rel("fn_pop16")
     a.mov64_r(8, 0)
     a.ja("cpu_loop")
@@ -987,8 +1009,9 @@ def build_gameboy_elf() -> bytes:
     a.label("op_reti")
     a.call_rel("fn_pop16"); a.mov64_r(8, 0)
     a.stb(7, OFF_IME, 1)
-    a.mov64_i(0, 3); a.stxb(7, OFF_EI_DELAY, 0)
-    a.lddw(5, HEAP_META); a.ldxdw(0, 5, H_IN_VBLANK_ISR)
+    a.mov64_i(5, 2)
+    a.stb(7, OFF_EI_DELAY, 3)
+    a.lddw(1, HEAP_META); a.ldxdw(0, 1, H_IN_VBLANK_ISR)
     a.jne_i(0, 0, "cpu_done")                      # VBlank ISR finished -> frame complete!
     a.ja("cpu_loop")
 
@@ -1005,13 +1028,11 @@ def build_gameboy_elf() -> bytes:
     a.jeq_i(0, 0xE2, "op_ld_c_a")
     a.jeq_i(0, 0xF2, "op_ld_a_c")
     # JP cc, a16
-    a.rsh64_i(0, 3); a.and64_i(0, 3)
-    a.stxdw(10, STK_TMP0, 0)
-    emit_fetch16(2, 3)
-    a.ldxdw(1, 10, STK_TMP0)
-    emit_check_cc_fail(1, "cpu_loop")
+    a.rsh64_i(0, 3)                                # 24..27 (table accepts raw)
+    emit_fetch16(2, 3, preserve=0)
+    emit_check_cc_fail(0, "cpu_loop")
     a.mov64_r(8, 2)
-    a.ldxb(0, 7, OFF_EI_DELAY); a.jne_i(0, 3, "cpu_loop")
+    a.jne_i(5, 2, "cpu_loop")
     a.call_rel("fn_vb_branch"); a.mov64_r(8, 0); a.mov64_r(9, 1)
     a.ja("cpu_loop")
 
@@ -1040,22 +1061,20 @@ def build_gameboy_elf() -> bytes:
     a.ja("err_illegal_op")
 
     a.label("op_jp")
-    emit_fetch16(1, 2); a.mov64_r(8, 1); a.ldxb(0, 7, OFF_EI_DELAY); a.jne_i(0, 3, "cpu_loop"); a.call_rel("fn_vb_branch"); a.mov64_r(8, 0); a.mov64_r(9, 1); a.ja("cpu_loop")
+    emit_fetch16(1, 2); a.mov64_r(8, 1); a.jne_i(5, 2, "cpu_loop"); a.call_rel("fn_vb_branch"); a.mov64_r(8, 0); a.mov64_r(9, 1); a.ja("cpu_loop")
 
     a.label("op_di")
-    a.stb(7, OFF_IME, 0); a.stb(7, OFF_EI_DELAY, 0); a.ja("cpu_loop")
+    a.stb(7, OFF_IME, 0); a.stb(7, OFF_EI_DELAY, 0); a.mov64_i(5, 0); a.ja("cpu_loop")
 
     a.label("op_ei")
-    a.stb(7, OFF_EI_DELAY, 2); a.ja("cpu_loop")
+    a.stb(7, OFF_EI_DELAY, 2); a.mov64_i(5, 1); a.ja("cpu_loop")
 
     # --- Q3: lo3 == 4 (CALL cc, a16; illegal E4/EC/F4/FC) ---
     a.label("q3_lo4")
     a.jge_i(0, 0xE0, "err_illegal_op")
-    a.rsh64_i(0, 3); a.and64_i(0, 3)
-    a.stxdw(10, STK_TMP0, 0)
-    emit_fetch16(2, 3)
-    a.ldxdw(1, 10, STK_TMP0)
-    emit_check_cc_fail(1, "cpu_loop")
+    a.rsh64_i(0, 3)                                # 24..27 (table accepts raw)
+    emit_fetch16(2, 3, preserve=0)
+    emit_check_cc_fail(0, "cpu_loop")
     a.stxdw(10, STK_TMP1, 2)
     a.mov64_r(1, 8); a.call_rel("fn_push16")
     a.ldxdw(8, 10, STK_TMP1)
@@ -1120,19 +1139,19 @@ def build_gameboy_elf() -> bytes:
 
     a.label("cb_rrc")
     a.mov64_r(4, 2); a.and64_i(4, 1)               # c
-    a.rsh64_i(2, 1); a.mov64_r(5, 4); a.lsh64_i(5, 7); a.or64_r(2, 5)
+    a.rsh64_i(2, 1); a.mov64_r(3, 4); a.lsh64_i(3, 7); a.or64_r(2, 3)
     a.lsh64_i(4, 4); a.ja("cb_shift_wb")
 
     a.label("cb_rl")
-    a.ldxb(5, 7, OFF_F); a.rsh64_i(5, 4); a.and64_i(5, 1)  # old_c
+    a.ldxb(3, 7, OFF_F); a.rsh64_i(3, 4); a.and64_i(3, 1)  # old_c
     a.mov64_r(4, 2); a.rsh64_i(4, 7); a.lsh64_i(4, 4)      # new_c << 4
-    a.lsh64_i(2, 1); a.or64_r(2, 5); a.and64_i(2, 0xFF)
+    a.lsh64_i(2, 1); a.or64_r(2, 3); a.and64_i(2, 0xFF)
     a.ja("cb_shift_wb")
 
     a.label("cb_rr")
-    a.ldxb(5, 7, OFF_F); a.rsh64_i(5, 4); a.and64_i(5, 1); a.lsh64_i(5, 7)
+    a.ldxb(3, 7, OFF_F); a.rsh64_i(3, 4); a.and64_i(3, 1); a.lsh64_i(3, 7)
     a.mov64_r(4, 2); a.and64_i(4, 1); a.lsh64_i(4, 4)
-    a.rsh64_i(2, 1); a.or64_r(2, 5)
+    a.rsh64_i(2, 1); a.or64_r(2, 3)
     a.ja("cb_shift_wb")
 
     a.label("cb_sla")
@@ -1142,8 +1161,8 @@ def build_gameboy_elf() -> bytes:
 
     a.label("cb_sra")
     a.mov64_r(4, 2); a.and64_i(4, 1); a.lsh64_i(4, 4)
-    a.mov64_r(5, 2); a.and64_i(5, 0x80)
-    a.rsh64_i(2, 1); a.or64_r(2, 5)
+    a.mov64_r(3, 2); a.and64_i(3, 0x80)
+    a.rsh64_i(2, 1); a.or64_r(2, 3)
     a.ja("cb_shift_wb")
 
     a.label("cb_swap")
@@ -1258,28 +1277,28 @@ def build_gameboy_elf() -> bytes:
     # =========================================================================
     a.label("fn_vb_branch")
     a.mov64_r(1, 9)
-    a.lddw(5, HEAP_META)
-    # --- idle-loop detection ---
-    a.ldxdw(4, 5, H_LOOP_TGT)
-    a.jne_r(8, 4, "vbb_newloop")
+    a.lddw(3, HEAP_META)
+    # --- idle-loop detection (check write flag first: hot on non-idle loops) ---
     a.ldxb(0, 7, OFF_LOOP_WRITE)
     a.jne_i(0, 0, "vbb_newloop")
-    a.ldxdw(4, 5, H_LOOP_CNT)
+    a.ldxdw(4, 3, H_LOOP_TGT)
+    a.jne_r(8, 4, "vbb_newloop")
+    a.ldxdw(4, 3, H_LOOP_CNT)
     a.add64_i(4, 1)
     a.ja("vbb_cnt_set")
     a.label("vbb_newloop")
     a.mov64_i(4, 0)
     a.label("vbb_cnt_set")
-    a.stxdw(5, H_LOOP_CNT, 4)
-    a.stxdw(5, H_LOOP_TGT, 8)
+    a.stxdw(3, H_LOOP_CNT, 4)
+    a.stxdw(3, H_LOOP_TGT, 8)
     a.stb(7, OFF_LOOP_WRITE, 0)
     a.jlt_i(4, 2, "vbb_no_ff")
-    a.ldxdw(0, 5, H_VBLANK_DONE)
+    a.ldxdw(0, 3, H_VBLANK_DONE)
     a.jne_i(0, 0, "vbb_no_ff")
     a.ldxb(0, 7, OFF_LCDC)
     a.and64_i(0, 0x80)
     a.jeq_i(0, 0, "vbb_no_ff")
-    a.ldxdw(0, 5, H_VB_R9)
+    a.ldxdw(0, 3, H_VB_R9)
     a.jslt_i(0, 0, "vbb_no_ff")
     a.mov64_r(2, 9)
     a.sub64_r(2, 0)
@@ -1288,15 +1307,15 @@ def build_gameboy_elf() -> bytes:
     a.mov64_r(1, 0)
     a.label("vbb_no_ff")
     # --- VBlank IRQ due? ---
-    a.ldxdw(0, 5, H_VB_R9)
+    a.ldxdw(0, 3, H_VB_R9)
     a.sub64_r(0, 9)
     a.jslt_i(0, 0, "vbb_same")
-    a.ldxdw(0, 5, H_VBLANK_DONE)
+    a.ldxdw(0, 3, H_VBLANK_DONE)
     a.jne_i(0, 0, "vbb_same")
     a.ldxb(0, 7, OFF_LCDC)
     a.and64_i(0, 0x80)
     a.jeq_i(0, 0, "vbb_same")
-    a.stdw(5, H_VBLANK_DONE, 1)
+    a.stdw(3, H_VBLANK_DONE, 1)
     a.ldxb(0, 7, OFF_IF); a.or64_i(0, 0x01); a.and64_i(0, 0x1F); a.stxb(7, OFF_IF, 0)
     a.ldxb(0, 7, OFF_IE)
     a.jset_i(0, 0x01, "vbb_dispatch")
@@ -1305,12 +1324,13 @@ def build_gameboy_elf() -> bytes:
     a.label("vbb_dispatch")
     a.stb(7, OFF_IME, 0)
     a.stb(7, OFF_EI_DELAY, 0)
+    a.mov64_i(5, 0)
     a.ldxb(0, 7, OFF_IF); a.and64_i(0, 0x1E); a.stxb(7, OFF_IF, 0)
-    a.stdw(5, H_IN_VBLANK_ISR, 1)
-    a.stxdw(5, H_RET_R9, 1)
+    a.stdw(3, H_IN_VBLANK_ISR, 1)
+    a.stxdw(3, H_RET_R9, 1)
     a.mov64_r(1, 8)
     a.call_rel("fn_push16")
-    a.lddw(5, HEAP_META); a.ldxdw(1, 5, H_RET_R9)
+    a.lddw(3, HEAP_META); a.ldxdw(1, 3, H_RET_R9)
     a.mov64_i(0, 0x0040)
     a.exit()
     a.label("vbb_same")
@@ -1318,12 +1338,12 @@ def build_gameboy_elf() -> bytes:
     a.exit()
 
     # =========================================================================
-    # HELPER: fn_get_ly() -> r0 = current LY 0..153 (clobbers r0,r2,r3,r5)
+    # HELPER: fn_get_ly() -> r0 = current LY 0..153 (clobbers r0,r2,r3,r4)
     # =========================================================================
     a.label("fn_get_ly")
     a.ldxb(0, 7, OFF_LCDC); a.and64_i(0, 0x80); a.jeq_i(0, 0, "getly_zero")
-    a.lddw(5, HEAP_META); a.ldxdw(0, 5, H_HALT_FF); a.jne_i(0, 0, "getly_stored")
-    a.ldxdw(0, 5, H_MAX_INSNS); a.sub64_r(0, 9)
+    a.lddw(3, HEAP_META); a.ldxdw(0, 3, H_HALT_FF); a.jne_i(0, 0, "getly_stored")
+    a.ldxdw(0, 3, H_MAX_INSNS); a.sub64_r(0, 9)
     a.mov64_i(2, 114); a.div64_r(0, 2)
     a.jlt_i(0, 154, "getly_store"); a.mov64_i(0, 153)
     a.label("getly_store")
@@ -1337,24 +1357,31 @@ def build_gameboy_elf() -> bytes:
     # HELPER: fn_read8(r1=addr) -> r0=byte  (uses pinned r6=rom, r7=state, r9=steps_left)
     # =========================================================================
     a.label("fn_read8")
-    a.and64_i(1, 0xFFFF)
     a.jge_i(1, 0x8000, "r8_hi")
     # ROM 0x0000..0x3FFF (bank 0 fixed; compact ROMs zero-padded above H_ROM_LEN)
     a.jge_i(1, 0x4000, "r8_rom_bank")
-    a.lddw(5, HEAP_META); a.ldxdw(3, 5, H_ROM_LEN)
+    a.lddw(4, HEAP_META); a.ldxdw(3, 4, H_ROM_LEN)
     a.jge_r(1, 3, "r8_zero")
     a.add64_r(1, 6); a.ldxb(0, 1, 0); a.exit()
     # ROM 0x4000..0x7FFF (MBC1 banked; compact ROMs <= 16 KB return 0)
     a.label("r8_rom_bank")
-    a.lddw(5, HEAP_META); a.ldxdw(4, 5, H_ROM_LEN)
-    a.jle_i(4, 0x4000, "r8_zero")
+    a.lddw(4, HEAP_META); a.ldxdw(3, 4, H_ROM_LEN)
+    a.jle_i(3, 0x4000, "r8_zero")
+    a.jeq_i(3, 0x8000, "r8_flat")                  # exact 32 KB: bank is always 1
+    a.jlt_i(3, 0x8000, "r8_banked")                # 16..32 KB ROMs map bank 0 at 0x4000
     a.ldxb(2, 7, OFF_ROM_BANK)
-    a.ldxdw(3, 5, H_NUM_BANKS)
-    a.mod64_r(2, 3)
+    a.jne_i(2, 1, "r8_banked")                     # fast path: bank 1 == contiguous at 0x4000
+    a.label("r8_flat")
+    a.jge_r(1, 3, "r8_zero")
+    a.add64_r(1, 6); a.ldxb(0, 1, 0); a.exit()
+    a.label("r8_banked")
+    a.ldxb(2, 7, OFF_ROM_BANK)
+    a.ldxdw(0, 4, H_NUM_BANKS)
+    a.mod64_r(2, 0)
     a.lsh64_i(2, 14)
     a.sub64_i(1, 0x4000)
     a.add64_r(1, 2)
-    a.jge_r(1, 4, "r8_zero")
+    a.jge_r(1, 3, "r8_zero")
     a.add64_r(1, 6)
     a.ldxb(0, 1, 0); a.exit()
     a.label("r8_hi")
@@ -1424,7 +1451,7 @@ def build_gameboy_elf() -> bytes:
     a.and64_i(0, 0xFF); a.exit()
 
     a.label("r8_div")
-    a.lddw(5, HEAP_META); a.ldxdw(2, 5, H_MAX_INSNS); a.sub64_r(2, 9); a.lsh64_i(2, 2)
+    a.lddw(3, HEAP_META); a.ldxdw(2, 3, H_MAX_INSNS); a.sub64_r(2, 9); a.lsh64_i(2, 2)
     a.ldxh(0, 7, OFF_DIV_COUNTER); a.add64_r(0, 2); a.rsh64_i(0, 8); a.and64_i(0, 0xFF); a.exit()
 
     a.label("r8_stat")
@@ -1461,25 +1488,24 @@ def build_gameboy_elf() -> bytes:
     # =========================================================================
     a.label("fn_write8")
     a.stb(7, OFF_LOOP_WRITE, 1)
-    a.and64_i(1, 0xFFFF); a.and64_i(2, 0xFF)
+    a.jge_i(1, 0xC000, "w8_hi")
     a.jlt_i(1, 0x8000, "w8_rom")
-    a.jge_i(1, 0xC000, "w8_c0")
     a.jge_i(1, 0xA000, "w8_ret")                   # ignore ext RAM writes
     # VRAM 0x8000..0x9FFF
     a.sub64_i(1, 0x8000 - OFF_VRAM); a.add64_r(1, 7); a.stxb(1, 0, 2); a.exit()
-    a.label("w8_c0")
-    a.jge_i(1, 0xE000, "w8_e0")
-    # WRAM 0xC000..0xDFFF
-    a.sub64_i(1, 0xC000 - OFF_WRAM); a.add64_r(1, 7); a.stxb(1, 0, 2); a.exit()
-    a.label("w8_e0")
+    a.label("w8_hi")
+    a.jlt_i(1, 0xE000, "w8_wram")
+    a.jge_i(1, 0xFF00, "w8_io")
     a.jge_i(1, 0xFE00, "w8_fe")
-    # Echo RAM -> WRAM
+    # Echo RAM 0xE000..0xFDFF -> WRAM
     a.sub64_i(1, 0xE000 - OFF_WRAM); a.add64_r(1, 7); a.stxb(1, 0, 2); a.exit()
     a.label("w8_fe")
-    a.jge_i(1, 0xFF00, "w8_io")
     a.jge_i(1, 0xFEA0, "w8_ret")
     # OAM 0xFE00..0xFE9F
     a.sub64_i(1, 0xFE00 - OFF_OAM); a.add64_r(1, 7); a.stxb(1, 0, 2); a.exit()
+    a.label("w8_wram")
+    # WRAM 0xC000..0xDFFF
+    a.sub64_i(1, 0xC000 - OFF_WRAM); a.add64_r(1, 7); a.stxb(1, 0, 2); a.exit()
     # MBC1 5-bit ROM bank register at 0x2000..0x3FFF (only if cart type 1/2/3 and >2 banks)
     a.label("w8_rom")
     a.jlt_i(1, 0x2000, "w8_ret")
@@ -1487,7 +1513,7 @@ def build_gameboy_elf() -> bytes:
     a.ldxb(3, 6, 0x0147)
     a.jlt_i(3, 1, "w8_ret")
     a.jgt_i(3, 3, "w8_ret")
-    a.lddw(5, HEAP_META); a.ldxdw(4, 5, H_NUM_BANKS)
+    a.lddw(0, HEAP_META); a.ldxdw(4, 0, H_NUM_BANKS)
     a.jle_i(4, 2, "w8_ret")
     a.and64_i(2, 0x1F)
     a.jne_i(2, 0, "w8_rom_nz")
@@ -1563,22 +1589,22 @@ def build_gameboy_elf() -> bytes:
     a.mov64_i(2, 0xFF); a.syscall("sol_memset_"); a.exit()
     a.label("dma_rom")
     a.lsh64_i(2, 8)
-    a.lddw(5, HEAP_META); a.ldxdw(4, 5, H_ROM_LEN)
+    a.lddw(0, HEAP_META); a.ldxdw(4, 0, H_ROM_LEN)
     a.jge_i(2, 0x4000, "dma_rom_bank")
-    a.mov64_r(5, 2); a.add64_i(5, 160)
-    a.jgt_r(5, 4, "dma_zero")
+    a.mov64_r(0, 2); a.add64_i(0, 160)
+    a.jgt_r(0, 4, "dma_zero")
     a.add64_r(2, 6); a.syscall("sol_memcpy_"); a.exit()
     a.label("dma_rom_bank")
     a.jle_i(4, 0x4000, "dma_zero")
     a.ldxb(4, 7, OFF_ROM_BANK)
-    a.ldxdw(5, 5, H_NUM_BANKS)
-    a.mod64_r(4, 5)
+    a.ldxdw(0, 0, H_NUM_BANKS)
+    a.mod64_r(4, 0)
     a.lsh64_i(4, 14)
     a.sub64_i(2, 0x4000)
     a.add64_r(2, 4)
-    a.lddw(5, HEAP_META); a.ldxdw(4, 5, H_ROM_LEN)
-    a.mov64_r(5, 2); a.add64_i(5, 160)
-    a.jgt_r(5, 4, "dma_zero")
+    a.lddw(0, HEAP_META); a.ldxdw(4, 0, H_ROM_LEN)
+    a.mov64_r(0, 2); a.add64_i(0, 160)
+    a.jgt_r(0, 4, "dma_zero")
     a.add64_r(2, 6)
     a.syscall("sol_memcpy_"); a.exit()
     a.label("dma_zero")
@@ -1604,6 +1630,18 @@ def build_gameboy_elf() -> bytes:
     a.call_rel("fn_read8")
     a.lsh64_i(0, 8)
     a.ldxdw(1, 10, -16); a.or64_r(0, 1)
+    a.exit()
+
+    # Slow-path fetch helpers: r1=PC -> r0=byte/word, r1=new PC (preserves r5)
+    a.label("fn_fetch8_slow")
+    a.stxdw(10, -8, 1)
+    a.call_rel("fn_read8")
+    a.ldxdw(1, 10, -8); a.add64_i(1, 1); a.and64_i(1, 0xFFFF)
+    a.exit()
+    a.label("fn_fetch16_slow")
+    a.stxdw(10, -8, 1)
+    a.call_rel("fn_read16_wrap")
+    a.ldxdw(1, 10, -8); a.add64_i(1, 2); a.and64_i(1, 0xFFFF)
     a.exit()
 
     # =========================================================================
@@ -1684,6 +1722,8 @@ def build_gameboy_elf() -> bytes:
     P_SPR_ROW  = -232
     P_BG_Y_END = -240
     P_NIBBLE   = -264   # 16-byte nibble table for fast 16x16 BGP LUT build
+    P_BGP_XOR  = -280   # XOR palette mask, or 0x10000 for arbitrary BGP
+    P_BGP_LUT  = -288   # HEAP_BGP_LUT pointer (valid in general-BGP mode)
 
     a.stxdw(10, P_STATE, 7)
     a.mov64_r(0, 7); a.add64_i(0, OFF_VRAM); a.stxdw(10, P_VRAM, 0)
@@ -1707,14 +1747,13 @@ def build_gameboy_elf() -> bytes:
     a.stdw(10, P_TILE_XOR, 0)
     a.ldxdw(1, 10, P_VRAM); a.stxdw(10, P_TILE_BAS, 1)
 
-    # Check BGP: build 256-byte HEAP_BGP_LUT only if BGP != 0xE4
+    # Check BGP: identity fast path, XOR-palette mask, and 256-byte LUT fallback
     a.label("ppu_bgp_setup")
     a.ldxb(1, 7, OFF_BGP)
-    a.jne_i(1, 0xE4, "ppu_build_bgp_lut")
+    a.jne_i(1, 0xE4, "ppu_bgp_other")
     a.stdw(10, P_BGP_ID, 1)
     a.ja("ppu_bg_chk")
-
-    a.label("ppu_build_bgp_lut")
+    a.label("ppu_bgp_other")
     a.stdw(10, P_BGP_ID, 0)
     # Build 16-entry 2-pixel nibble table at r10 + P_NIBBLE
     a.mov64_i(2, 0)                                # n = 0..15
@@ -1730,6 +1769,7 @@ def build_gameboy_elf() -> bytes:
 
     # Expand 16x16 -> 256-byte HEAP_BGP_LUT (only 1,280 CU!)
     a.lddw(6, HEAP_BGP_LUT)
+    a.stxdw(10, P_BGP_LUT, 6)
     a.mov64_r(8, 10); a.add64_i(8, P_NIBBLE)
     a.mov64_i(2, 0)                                # hi = 0..15
     a.label("bgp_hi_loop")
@@ -1742,6 +1782,17 @@ def build_gameboy_elf() -> bytes:
     a.add64_i(6, 1)
     a.add64_i(5, 1); a.jlt_i(5, 16, "bgp_lo_loop")
     a.add64_i(2, 1); a.jlt_i(2, 16, "bgp_hi_loop")
+    # Classify BGP as XOR-type palette (0xE4/0xB1/0x4E/0x1B) or arbitrary LUT ptr
+    a.ldxdw(0, 10, P_BGP_LUT)
+    a.jeq_i(1, 0x1B, "ppu_bgp_xchk")
+    a.jeq_i(1, 0xB1, "ppu_bgp_xchk")
+    a.jeq_i(1, 0x4E, "ppu_bgp_xchk")
+    a.ja("ppu_bgp_xset")
+    a.label("ppu_bgp_xchk")
+    a.and64_i(1, 3); a.lsh64_i(1, 1)
+    a.ldxh(0, 1, ro_xor_mask)
+    a.label("ppu_bgp_xset")
+    a.stxdw(10, P_BGP_XOR, 0)
 
     # =========================================================================
     # BG LAYER (LCDC bit 0)
@@ -1834,7 +1885,7 @@ def build_gameboy_elf() -> bytes:
     a.and64_i(0, 7); a.lsh64_i(0, 1)
     a.ldxdw(7, 10, P_TILE_BAS); a.add64_r(7, 0)
     a.ldxdw(4, 10, P_TILE_COL)
-    a.lddw(5, HEAP_BGP_LUT)
+    a.ldxdw(5, 10, P_BGP_XOR)
     a.mov64_i(3, 20)
     a.label("bg1b_x_loop")
     a.mov64_r(0, 4); a.and64_i(0, 31); a.add64_r(0, 6)
@@ -1845,14 +1896,19 @@ def build_gameboy_elf() -> bytes:
     a.lsh64_i(2, 1); a.ldxh(2, 2, ro_le_hi)
     a.or64_r(1, 2)
     a.stxh(9, 0, 1); a.add64_i(9, 2)
-    a.mov64_r(0, 1); a.and64_i(0, 0xFF); a.add64_r(0, 5); a.ldxb(0, 0, 0); a.stxb(8, 0, 0)
-    a.rsh64_i(1, 8); a.add64_r(1, 5); a.ldxb(1, 1, 0); a.stxb(8, 1, 1)
+    a.jgt_i(5, 0xFFFF, "bg1b_map_bgp")             # XOR-palette fast path (r5 = mask)
+    a.xor64_r(1, 5); a.stxh(8, 0, 1)
+    a.label("bg1b_x_next")
     a.add64_i(8, 2)
     a.add64_i(4, 1)
     a.sub64_i(3, 1); a.jne_i(3, 0, "bg1b_x_loop")
     a.ldxdw(0, 10, P_Y); a.add64_i(0, 1); a.stxdw(10, P_Y, 0)
     a.ldxdw(1, 10, P_BG_Y_END); a.jlt_r(0, 1, "bg1b_y_loop")
     a.ja("ppu_win_chk")
+    a.label("bg1b_map_bgp")
+    a.mov64_r(0, 1); a.and64_i(0, 0xFF); a.add64_r(0, 5); a.ldxb(0, 0, 0); a.stxb(8, 0, 0)
+    a.rsh64_i(1, 8); a.add64_r(1, 5); a.ldxb(1, 1, 0); a.stxb(8, 1, 1)
+    a.ja("bg1b_x_next")
 
     # -------------------------------------------------------------------------
     # GENERAL PATH 2: SCX & 7 != 0 (pixel-smooth horizontal scrolling via BE LUT!)
@@ -1898,7 +1954,7 @@ def build_gameboy_elf() -> bytes:
     a.ldxdw(0, 10, P_BGP_ID); a.jeq_i(0, 0, "bg2_map_bgp")
     a.stxh(8, 0, 5); a.ja("bg2_x_next")
     a.label("bg2_map_bgp")
-    a.lddw(2, HEAP_BGP_LUT)
+    a.ldxdw(2, 10, P_BGP_LUT)
     a.mov64_r(0, 5); a.and64_i(0, 0xFF); a.add64_r(0, 2); a.ldxb(0, 0, 0); a.stxb(8, 0, 0)
     a.rsh64_i(5, 8); a.add64_r(5, 2); a.ldxb(5, 5, 0); a.stxb(8, 1, 5)
     a.label("bg2_x_next")
@@ -1960,7 +2016,7 @@ def build_gameboy_elf() -> bytes:
     a.ldxdw(0, 10, P_BGP_ID); a.jeq_i(0, 0, "win_fast_bgp")
     a.stxh(8, 0, 1); a.ja("win_fast_xn")
     a.label("win_fast_bgp")
-    a.lddw(5, HEAP_BGP_LUT)
+    a.ldxdw(5, 10, P_BGP_LUT)
     a.mov64_r(0, 1); a.and64_i(0, 0xFF); a.add64_r(0, 5); a.ldxb(0, 0, 0); a.stxb(8, 0, 0)
     a.rsh64_i(1, 8); a.add64_r(1, 5); a.ldxb(1, 1, 0); a.stxb(8, 1, 1)
     a.label("win_fast_xn")
@@ -2141,6 +2197,32 @@ def build_gameboy_elf() -> bytes:
 
     a.label("oam_done")
     a.exit()
+
+    # Out-of-line slow-path fetch stubs (keep the hot fast path fall-through)
+    for lbl_slow, lbl_cont, dst, pres in slow8_stubs:
+        a.label(lbl_slow)
+        if pres is not None:
+            a.stxdw(10, STK_S0, pres)
+        a.mov64_r(1, 8)
+        a.call_rel("fn_fetch8_slow")
+        a.mov64_r(8, 1)
+        if dst != 0:
+            a.mov64_r(dst, 0)
+        if pres is not None:
+            a.ldxdw(pres, 10, STK_S0)
+        a.ja(lbl_cont)
+    for lbl_slow, lbl_cont, dst, pres in slow16_stubs:
+        a.label(lbl_slow)
+        if pres is not None:
+            a.stxdw(10, STK_S0, pres)
+        a.mov64_r(1, 8)
+        a.call_rel("fn_fetch16_slow")
+        a.mov64_r(8, 1)
+        if dst != 0:
+            a.mov64_r(dst, 0)
+        if pres is not None:
+            a.ldxdw(pres, 10, STK_S0)
+        a.ja(lbl_cont)
 
     return a.build_elf()
 
