@@ -1,32 +1,14 @@
 import {
   SolanaRpc,
-  STATE_SIZE, COMPACT_STATE_SIZE,
   BTN_RIGHT, BTN_LEFT, BTN_UP, BTN_DOWN, BTN_A, BTN_B, BTN_SELECT, BTN_START,
-  initIx, stepFrameIx, createAccountIx, closeAcctIx, transferSolIx,
   parseStateAccount, renderFbToRgba,
-  generateKeypair, importKeypairFromJwk, keypairFromSeed, signLegacyTx, detectBrowserWallet,
-  setComputeUnitLimitIx, concat, b58decode, ConfirmTimeoutError,
+  detectBrowserWallet, b58decode,
 } from './solana_gb.js?v=18';
 import { loadWeb3 } from './web3_loader.js?v=3';
 import { GameBoy } from './gb.js?v=3';
 
 const REPO = 'https://github.com/socialitehermit/gameboy/blob/main/';
-const STORAGE_KP_KEY = 'leangb_solana_session_jwk_v1';
-const STORAGE_STATE_KEY = 'leangb_solana_state_jwk_v1';
-const STORAGE_WALLET_KEY = 'leangb_session_wallet_v1';
-const STORAGE_NONCE_KEY = 'leangb_session_nonce_v1';
-const STORAGE_TX_LOG_KEY = 'leangb_tx_log_v1';
 const MAX_FEED_ROWS = 60;
-const MAX_TX_LOG = 3000;
-const FUNDING_FEE_BUFFER_LAMPORTS = 20_000_000; // 0.02 SOL over StateAcct rent for tx fees
-const FUNDING_MIN_BUFFER_LAMPORTS = 5_000_000;  // 0.005 SOL over rent counts as a funded session wallet
-const SESSION_KEY_MESSAGE_PREFIX = 'hrmt.cc/gameboy session key v1';
-const NON_DETERMINISTIC_WALLET_MSG = "Your wallet signs non-deterministically, so this session can't be recovered after clearing browser data. Use Backup session or Close & Reclaim before leaving.";
-const EXPECTED_GENESIS = {
-  'mainnet-beta': '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d',
-  devnet: 'EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG',
-};
-let rpcTrusted = false;
 
 // ---------------------------------------------------------------------------
 // Sponsored Mainnet arcade pure helpers (DOM-free; tested in tests/test_onchain_batching.mjs)
@@ -60,22 +42,49 @@ function arcadeApiHeaders(token) {
   };
 }
 
-function arcadeDockLabelFor(player) {
-  if (!player || typeof player !== 'object') return 'Arcade';
-  if (player.freeState === 1) return 'Free Run';
-  const credits = Number(player.txCredits || 0);
-  if (credits > 0) return `${credits.toLocaleString('en-US')} txs`;
-  if (player.freeState === 0) return '1 Free Run';
-  return 'Top Up';
+const ARCADE_NAME_STORAGE_KEY = 'leangb_player_name_v1';
+const ARCADE_NAME_MAX = 16;
+const ARCADE_NAME_REQUIRED_MSG = 'Enter your leaderboard name first so your score can be recorded.';
+const ARCADE_COMPETE_NAME = 'Compete…';
+
+function arcadeCleanName(raw) {
+  const s = String(raw ?? '').replace(/[\u0000-\u001f\u007f]/g, '').replace(/\s+/g, ' ').trim();
+  return Array.from(s).slice(0, ARCADE_NAME_MAX).join('');
 }
 
-function arcadeCreditsLabel(player) {
-  if (!player || typeof player !== 'object') return 'Top Up';
-  if (player.freeState === 1) return 'Free Run';
+function arcadeNameValid(name) {
+  const clean = arcadeCleanName(name);
+  return clean.length >= 1 && clean.length <= ARCADE_NAME_MAX;
+}
+
+function arcadeAllowanceLabel(player) {
+  if (!player || typeof player !== 'object') return 'Top-up needed';
+  if (player.freeState === 0 || player.freeState === 1) return '1 Free Run';
   const credits = Number(player.txCredits || 0);
   if (credits > 0) return `${credits.toLocaleString('en-US')} tx credits`;
-  if (player.freeState === 0) return '1 Free Attempt';
-  return 'Top Up';
+  return 'Top-up needed';
+}
+
+function arcadeCabinetLabel(poolAvailable, poolTotal = 5) {
+  const total = Number.isFinite(Number(poolTotal)) && Number(poolTotal) > 0 ? Number(poolTotal) : 5;
+  const avail = Number.isFinite(Number(poolAvailable)) ? Math.max(0, Math.min(total, Number(poolAvailable))) : 0;
+  return `${avail} / ${total} cabinets open`;
+}
+
+function arcadeBestLabel(bestScore) {
+  const best = Number(bestScore || 0);
+  return best > 0 ? `Best: ${best.toLocaleString('en-US')}` : '';
+}
+
+function arcadeTopupSummary() {
+  return `Top up ${ARCADE_COMPETE_NAME} to play forever (0.01 SOL = 2,000 txs)`;
+}
+
+function arcadeViewFromLocation(hash, search) {
+  const h = String(hash || '').replace(/^#/, '').trim().toLowerCase();
+  let q = '';
+  try { q = String(new URLSearchParams(String(search || '')).get('view') || '').trim().toLowerCase(); } catch { q = ''; }
+  return (h === 'tetris' || q === 'tetris') ? 'tetris' : 'signatures';
 }
 
 function arcadeRecoverMessage(senderWallet, ts) {
@@ -131,6 +140,8 @@ const CARTRIDGES = [
   { id: 'v1', title: 'V1 TX', fullTitle: 'V1 (0x81) Transfer', tag: null, tagCls: '', mode: 'signer' },
   { id: 'tetris', title: 'Tetris', fullTitle: 'Tetris', tag: 'GAME', tagCls: 'tag-game', mode: 'game', onchain: { framesPerTx: 14, maxInsns: 17000, cuLimit: 1400000 } },
 ];
+const SIGN_CARTS = CARTRIDGES.filter((c) => c.mode === 'signer');
+const TETRIS_CART = CARTRIDGES.find((c) => c.id === 'tetris');
 
 const PROOFS = [
   ['rom_size_32768', 'Emitted cartridge from buildSignerRomWithSeed is always 32,768 bytes', 'LeanGB/Proofs.lean'],
@@ -201,32 +212,36 @@ const stage3d = document.getElementById('stage3d');
 const lcdFallback = document.getElementById('lcdFallback');
 const viewer3dMount = document.getElementById('viewer3dMount');
 
-const modeSwitchBtn = document.getElementById('modeSwitchBtn');
-const sessionDockBtn = document.getElementById('sessionDockBtn');
-const chainLabel = document.getElementById('chainLabel');
-const closeSessionBtn = document.getElementById('closeSessionBtn');
-const sessionDrawer = document.getElementById('sessionDrawer');
-const sessionCluster = document.getElementById('sessionCluster');
+const viewSwitchBtn = document.getElementById('viewSwitchBtn');
+const openProofsBtn = document.getElementById('openProofsBtn');
+const dockCabinetsBadge = document.getElementById('dockCabinetsBadge');
+const sigLeftCol = document.getElementById('sigLeftCol');
+const sigRightCol = document.getElementById('sigRightCol');
+const tetrisLeftCol = document.getElementById('tetrisLeftCol');
+const tetrisRightCol = document.getElementById('tetrisRightCol');
 const explorerProgramLink = document.getElementById('explorerProgramLink');
-const sessionPubkeyEl = document.getElementById('sessionPubkey');
-const sessionBalanceEl = document.getElementById('sessionBalance');
-const fundWalletBtn = document.getElementById('fundWalletBtn');
-const refreshBalBtn = document.getElementById('refreshBalBtn');
-const backupSessionBtn = document.getElementById('backupSessionBtn');
-const restoreSessionBtn = document.getElementById('restoreSessionBtn');
-const restoreSessionFile = document.getElementById('restoreSessionFile');
-const sessionMsg = document.getElementById('sessionMsg');
 const downloadRomBtn = document.getElementById('downloadRomBtn');
-const exportTxnsBtn = document.getElementById('exportTxnsBtn');
-const sessionRentNote = document.getElementById('sessionRentNote');
-const gameControls = document.getElementById('gameControls');
-const gamePauseBtn = document.getElementById('gamePauseBtn');
-const sessionDrawerTitle = document.getElementById('sessionDrawerTitle');
-const closeSessionDrawerBtn = document.getElementById('closeSessionDrawerBtn');
-const arcadePane = document.getElementById('arcadePane');
-const legacyPane = document.getElementById('legacyPane');
-const arcadeCreditsPill = document.getElementById('arcadeCreditsPill');
-const arcadeBestPill = document.getElementById('arcadeBestPill');
+const gameHelp = document.getElementById('gameHelp');
+const tetrisAllowancePill = document.getElementById('tetrisAllowancePill');
+const tetrisCabinetPill = document.getElementById('tetrisCabinetPill');
+const tetrisBestPill = document.getElementById('tetrisBestPill');
+const tetrisGameOverBanner = document.getElementById('tetrisGameOverBanner');
+const tetrisGameOverTitle = document.getElementById('tetrisGameOverTitle');
+const tetrisGameOverMeta = document.getElementById('tetrisGameOverMeta');
+const tetrisGameOverLink = document.getElementById('tetrisGameOverLink');
+const tetrisStartBox = document.getElementById('tetrisStartBox');
+const tetrisNameInput = document.getElementById('tetrisNameInput');
+const startTetrisRunBtn = document.getElementById('startTetrisRunBtn');
+const tetrisLiveBox = document.getElementById('tetrisLiveBox');
+const tScore = document.getElementById('tScore');
+const tLines = document.getElementById('tLines');
+const tBatch = document.getElementById('tBatch');
+const tetrisHandle = document.getElementById('tetrisHandle');
+const tetrisLatestTx = document.getElementById('tetrisLatestTx');
+const leaveCabinetBtn = document.getElementById('leaveCabinetBtn');
+const tetrisMsg = document.getElementById('tetrisMsg');
+const tetrisTopupDetails = document.getElementById('tetrisTopupDetails');
+const tetrisTopupSummary = document.getElementById('tetrisTopupSummary');
 const arcadeWalletInput = document.getElementById('arcadeWalletInput');
 const arcadeNameInput = document.getElementById('arcadeNameInput');
 const saveWalletBtn = document.getElementById('saveWalletBtn');
@@ -236,13 +251,6 @@ const copySponsorBtn = document.getElementById('copySponsorBtn');
 const sendSolBtn = document.getElementById('sendSolBtn');
 const checkDepositBtn = document.getElementById('checkDepositBtn');
 const arcadeTopupStatus = document.getElementById('arcadeTopupStatus');
-const legacyReclaimWrap = document.getElementById('legacyReclaimWrap');
-const legacyReclaimToggle = document.getElementById('legacyReclaimToggle');
-const legacySessionBox = document.getElementById('legacySessionBox');
-const openLeaderboardBtn = document.getElementById('openLeaderboardBtn');
-const leaderboardModal = document.getElementById('leaderboardModal');
-const closeLeaderboardBtn = document.getElementById('closeLeaderboardBtn');
-const closeLeaderboardDot = document.getElementById('closeLeaderboardDot');
 const refreshLeaderboardBtn = document.getElementById('refreshLeaderboardBtn');
 const leaderboardEmpty = document.getElementById('leaderboardEmpty');
 const leaderboardRows = document.getElementById('leaderboardRows');
@@ -263,61 +271,55 @@ let demoKeyRunning = false;
 let pressWaiting = false;
 let scrubStripToken = 0;
 
-// Continuous game loop state
-let heldGameMask = 0;
-let tapGameMask = 0;
-let gameLoopActive = false;
-let gamePaused = false;
-let gameLoopEpoch = 0;
-let gameLoopPromise = null;
-let gameRowEl = null;
+// Top-switched view: 'signatures' (pure local Simulation) or 'tetris' (live Mainnet arcade)
+let currentView = arcadeViewFromLocation(location.hash, location.search);
+let sigCart = null;
+let viewSwitching = false;
 
-const GAME_HOLD_KEYS = new Set(['left', 'right', 'up', 'down', 'a', 'start']);
-const LOCAL_GAME_FRAME_MS = 1000 / 60;
-const ONCHAIN_GAME_FRAMES_PER_TX = 6;
-const ONCHAIN_SIGN_PER_IX_SAFE = 43_000;
-const ONCHAIN_SIGN_PER_IX_FAST = 56_000;
-
-function expectedSignInsns(cartId) {
-  return (cartId === 'legacy_multi_danger' || cartId === 'v0_alt') ? 18_010_000 : 17_550_000;
-}
-
-function pickSignPerIxInsns(landedInsns, queuedMaxEnd) {
-  if (landedInsns >= 1_450_000 && queuedMaxEnd + 112_256 <= 16_000_000) {
-    return ONCHAIN_SIGN_PER_IX_FAST;
-  }
-  return ONCHAIN_SIGN_PER_IX_SAFE;
-}
-
-// Live Mainnet session state
-let sessionKp = null;
-let stateKp = null;
-let liveSessionActive = false;
-let connectedWalletPubkey = null;
-let sessionNotice = '';
-let clusterShortLabel = 'Mainnet';
-let clusterPrettyLabel = 'Solana Mainnet';
-let stateRentLamports = null;
-let txLog = loadTxLog();
-
-// Sponsored Mainnet arcade state
-let arcadeMode = false;
+// Mainnet Tetris arcade state
+const ARCADE_POOL_TOTAL_FALLBACK = 5;
 let arcadeConfig = {
   sponsorPubkey: ARCADE_SPONSOR_PUBKEY,
   lamportsPerCredit: ARCADE_DEFAULT_LAMPORTS_PER_CREDIT,
   freeMaxTxs: 180,
+  poolTotal: ARCADE_POOL_TOTAL_FALLBACK,
+  poolAvailable: ARCADE_POOL_TOTAL_FALLBACK,
 };
 let arcadePlayer = null;
 let arcadeSlotPubkey = null;
-let arcadeWaitingToPlay = false;
+let arcadeRunActive = false;
+let arcadeBootBusy = false;
+let arcadeEverBooted = false;
+let arcadeRunFinished = false;
+let arcadeGameOverInfo = null;
+let arcadeTopupPinned = false;
 let arcadeTopupTimer = null;
 let arcadeTopupChecking = false;
 let arcadeWalletBusy = false;
 let arcadeSolBusy = false;
 let arcadeRecover = null;
-let modeSwitching = false;
+let arcadeViewTimer = null;
+let arcadeRefreshInFlight = null;
+let leaveBusy = false;
+let tetrisFramesPerTx = 0;
+let tetrisLastTxSig = null;
+let tetrisLastMetrics = { score: 0, lines: 0, level: 1 };
 let leaderboardEntries = [];
 let leaderboardReqSeq = 0;
+
+// Mainnet Tetris arcade game loop state (keyboard / 3D handheld input)
+let heldGameMask = 0;
+let tapGameMask = 0;
+let gameLoopActive = false;
+let gameLoopEpoch = 0;
+let gameLoopPromise = null;
+let gameRowEl = null;
+
+const GAME_HOLD_KEYS = new Set(['left', 'right', 'up', 'down', 'a', 'start']);
+
+function expectedSignInsns(cartId) {
+  return (cartId === 'legacy_multi_danger' || cartId === 'v0_alt') ? 18_010_000 : 17_550_000;
+}
 
 // 3D Viewer state
 let viewer = null;
@@ -327,6 +329,10 @@ let signingActive = false;
 function shortPk(pk) {
   if (!pk || pk.length < 12) return pk || '-';
   return `${pk.slice(0, 6)}…${pk.slice(-4)}`;
+}
+
+function solAmount(lamports, digits = 4) {
+  return (Number(lamports || 0) / 1e9).toFixed(digits).replace(/\.?0+$/, '');
 }
 
 function explorerAddress(pk) {
@@ -343,155 +349,9 @@ function toHex(bytes) {
   return s;
 }
 
-// ---------------------------------------------------------------------------
-// Mainnet transaction log: every confirmed on-chain tx, persisted for export
-// ---------------------------------------------------------------------------
-function loadTxLog() {
-  try {
-    const raw = localStorage.getItem(STORAGE_TX_LOG_KEY);
-    if (!raw) return [];
-    const arr = JSON.parse(raw);
-    if (!Array.isArray(arr)) return [];
-    return arr.filter((e) => e && typeof e === 'object' && typeof e.signature === 'string').slice(-MAX_TX_LOG);
-  } catch {
-    return [];
-  }
-}
-
-function persistTxLog() {
-  if (!txLog.length) {
-    try { localStorage.removeItem(STORAGE_TX_LOG_KEY); } catch { /* ignore */ }
-    return;
-  }
-  while (txLog.length) {
-    try {
-      localStorage.setItem(STORAGE_TX_LOG_KEY, JSON.stringify(txLog));
-      return;
-    } catch {
-      // Quota exceeded: keep compact fields and drop the oldest quarter, then retry.
-      txLog.splice(0, Math.max(1, Math.floor(txLog.length / 4)));
-    }
-  }
-  try { localStorage.removeItem(STORAGE_TX_LOG_KEY); } catch { /* ignore */ }
-}
-
-function makeTxEntry({ kind, title, signature, cu = null, insns = null, frame = null, frameFrom = null, slot = null }) {
-  if (!signature) return null;
-  const entry = {
-    ts: new Date().toISOString(),
-    cluster: deployment?.cluster || '',
-    programId: deployment?.programId || '',
-    kind,
-    title,
-    signature,
-  };
-  if (cu != null) entry.cu = cu;
-  if (insns != null) entry.insns = insns;
-  if (frame != null) entry.frame = frame;
-  if (frameFrom != null) entry.frameFrom = frameFrom;
-  if (slot != null) entry.slot = slot;
-  return entry;
-}
-
-function appendTxEntries(entries) {
-  let changed = false;
-  for (const entry of entries) {
-    if (!entry) continue;
-    const last = txLog[txLog.length - 1];
-    if (last && last.signature === entry.signature) {
-      // Same confirmed tx reported by two flows (e.g. an input tx that starts signing): merge, never duplicate.
-      for (const key of ['cu', 'insns', 'frame', 'frameFrom', 'slot']) {
-        if (last[key] == null && entry[key] != null) { last[key] = entry[key]; changed = true; }
-      }
-      continue;
-    }
-    txLog.push(entry);
-    changed = true;
-  }
-  if (!changed) return;
-  if (txLog.length > MAX_TX_LOG) txLog.splice(0, txLog.length - MAX_TX_LOG);
-  persistTxLog();
-  updateExportBtn();
-}
-
-function recordTx(fields) {
-  appendTxEntries([makeTxEntry(fields)]);
-}
-
-function recordTxs(fieldsList) {
-  appendTxEntries(fieldsList.map(makeTxEntry));
-}
-
-function updateExportBtn() {
-  if (!exportTxnsBtn) return;
-  exportTxnsBtn.hidden = !(modeSwitchBtn.dataset.mode === 'live' || txLog.length > 0);
-  exportTxnsBtn.title = `Download ${txLog.length} recorded mainnet transaction${txLog.length === 1 ? '' : 's'} as JSON`;
-}
-
-function exportTxLog() {
-  if (!deployment) return;
-  const exportedAt = new Date().toISOString();
-  const payload = {
-    cluster: deployment.cluster,
-    programId: deployment.programId,
-    exportedAt,
-    count: txLog.length,
-    txs: txLog,
-  };
-  const filename = `gameboy-txns-${deployment.cluster}-${exportedAt.replace(/[:.]/g, '-')}.json`;
-  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-  pushTxRow({
-    title: `Exported ${txLog.length} txns`,
-    tag: 'EXPORT',
-    tagCls: 'tag-ok',
-    meta: filename,
-  });
-  if (!sessionDrawer.hidden) sessionMsg.textContent = `Exported ${txLog.length} transactions to ${filename}.`;
-}
-
-
 function setSigningVisual(on) {
   signingActive = on;
   if (viewer) viewer.setSigning(on);
-}
-
-function updateModeLabels() {
-  if (!chainLabel) return;
-  const isLive = modeSwitchBtn.dataset.mode === 'live';
-  chainLabel.textContent = isLive ? clusterShortLabel : 'Simulated';
-  if (sessionDockBtn) {
-    sessionDockBtn.hidden = !isLive;
-    const labelEl = sessionDockBtn.querySelector('span') || sessionDockBtn;
-    if (arcadeMode) {
-      labelEl.textContent = arcadeDockLabelFor(arcadePlayer);
-      sessionDockBtn.title = 'Open the Mainnet Arcade credits & top-up panel';
-    } else {
-      labelEl.textContent = 'Session';
-      sessionDockBtn.title = 'Open the Mainnet session panel (fund, backup, restore, close & reclaim)';
-    }
-  }
-}
-
-function updateCartDemoMode() {
-  // Signature cartridge cards keep their normal artwork and captions in every mode.
-  document.querySelectorAll('.cart-btn.cart-demo-muted').forEach((btn) => btn.classList.remove('cart-demo-muted'));
-}
-
-function setModeSwitch(mode) {
-  const isLive = mode === 'live';
-  modeSwitchBtn.dataset.mode = isLive ? 'live' : 'sim';
-  modeSwitchBtn.setAttribute('aria-checked', String(isLive));
-  updateModeLabels();
-  updateCartDemoMode();
-  updateExportBtn();
 }
 
 function pushTxRow({ title, tag = 'SIM', tagCls = 'tag-ok', meta = '', txSig = null, addr = null, progress = null }) {
@@ -583,15 +443,6 @@ function normalizeWalletSignature(result) {
   return bytes;
 }
 
-async function verifyWalletSignature(walletPubBytes, msgBytes, sigBytes) {
-  try {
-    const key = await crypto.subtle.importKey('raw', walletPubBytes, { name: 'Ed25519' }, false, ['verify']);
-    return await crypto.subtle.verify('Ed25519', key, sigBytes, msgBytes);
-  } catch (err) {
-    throw new Error(`Could not verify wallet signature: ${err?.message || err}`);
-  }
-}
-
 async function verifyEd25519WebCrypto(pubBytes, msgBytes, sigBytes) {
   if (!globalThis.crypto?.subtle) return null;
   try {
@@ -613,67 +464,6 @@ function bytesToHex(bytes) {
 async function sha256HexBytes(bytes) {
   const digest = await crypto.subtle.digest('SHA-256', bytes);
   return bytesToHex(digest);
-}
-
-async function verifyRpcTrust() {
-  if (rpcTrusted) return;
-  if (!deployment || !deployment.rpcUrl || !/^https:\/\//.test(deployment.rpcUrl)) {
-    throw new Error('Mainnet mode requires an https:// RPC endpoint.');
-  }
-  const expected = EXPECTED_GENESIS[deployment.cluster];
-  if (!expected) throw new Error(`Unsupported Solana cluster: ${deployment.cluster}`);
-  const genesis = await rpc.call('getGenesisHash');
-  if (genesis !== expected) {
-    throw new Error(`RPC genesis hash mismatch: expected ${expected}, got ${genesis}. Refusing to sign on an unexpected cluster.`);
-  }
-  rpcTrusted = true;
-}
-
-// Bind the wallet-derived session key to this origin + program + a per-browser random nonce
-// so the same signed message cannot be replayed by another same-origin page to derive the
-// session/state keypairs. Recovery after clearing storage is via the signed backup file.
-function getOrCreateSessionNonce() {
-  let nonce = localStorage.getItem(STORAGE_NONCE_KEY);
-  if (!nonce || !/^[0-9a-f]{64}$/.test(nonce)) {
-    const bytes = new Uint8Array(32);
-    crypto.getRandomValues(bytes);
-    nonce = bytesToHex(bytes);
-    localStorage.setItem(STORAGE_NONCE_KEY, nonce);
-  }
-  return nonce;
-}
-
-function walletSessionBinding(nonce) {
-  return {
-    origin: location.origin,
-    programId: deployment?.programId || '',
-    cluster: deployment?.cluster || '',
-    nonce,
-  };
-}
-
-function walletSessionMessage(walletPk, binding) {
-  return [
-    SESSION_KEY_MESSAGE_PREFIX,
-    `origin: ${binding.origin}`,
-    `cluster: ${binding.cluster}`,
-    `program: ${binding.programId}`,
-    `nonce: ${binding.nonce}`,
-    `wallet: ${walletPk}`,
-    'This signature derives a temporary session key that controls a session wallet funded with your SOL. It cannot move funds from your main wallet.',
-  ].join('\n');
-}
-
-const walletEventProviders = new WeakSet();
-function bindWalletAccountEvents(provider) {
-  if (!provider || typeof provider.on !== 'function' || walletEventProviders.has(provider)) return;
-  walletEventProviders.add(provider);
-  provider.on('accountChanged', (publicKey) => {
-    const next = publicKey?.toBase58?.() || (typeof publicKey === 'string' ? publicKey : null);
-    if (next && connectedWalletPubkey && next !== connectedWalletPubkey) {
-      sessionMsg.textContent = 'Wallet account changed. Reconnect to derive this account’s session.';
-    }
-  });
 }
 
 async function fetchOnChainRom(romPubkey, fallbackFile = null) {
@@ -749,14 +539,9 @@ function buildStandaloneCartridge(romBytes, entry) {
   return out;
 }
 
-function applyCartridgeModeUI(cart) {
+function applySignatureCartUI(cart) {
   mPageLabel.textContent = cart.mode === 'game' ? 'Frame' : 'Page';
-  const gameControlsLabel = document.getElementById('gameControlsLabel');
-  if (gameControlsLabel && cart.mode === 'game') gameControlsLabel.textContent = `${cart.title} · continuous`;
-  gameControls.hidden = cart.mode !== 'game';
-  const gameHelp = document.getElementById('gameHelp');
-  if (gameHelp) gameHelp.hidden = cart.mode !== 'game';
-  if (cart.mode === 'game') updateGameControlUI();
+  gameHelp.hidden = true;
 }
 
 function syncCartSelection() {
@@ -823,6 +608,66 @@ function drawHomeScreen() {
   if (viewer) viewer.updateScreen();
 }
 
+// Mainnet Tetris attract preview drawn locally until the player claims a cabinet.
+function drawTetrisAttract() {
+  const w = canvas.width;
+  const h = canvas.height;
+  ctx.fillStyle = '#0e0d16';
+  ctx.fillRect(0, 0, w, h);
+
+  ctx.fillStyle = '#6f4fb8';
+  ctx.fillRect(0, 0, w, 42);
+  ctx.fillStyle = '#f5f4ff';
+  ctx.font = '700 22px "IBM Plex Mono", monospace';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('MAINNET TETRIS', w / 2, 22);
+
+  const blocks = [
+    [188, 76, '#c0ff01'], [216, 76, '#c0ff01'], [244, 76, '#c0ff01'], [216, 104, '#c0ff01'],
+    [286, 132, '#80beff'], [286, 160, '#80beff'], [314, 160, '#80beff'], [314, 188, '#80beff'],
+    [150, 148, '#b58cff'], [178, 148, '#b58cff'], [178, 176, '#b58cff'], [206, 176, '#b58cff'],
+  ];
+  for (const [x, y, color] of blocks) {
+    ctx.fillStyle = color;
+    ctx.fillRect(x, y, 24, 24);
+    ctx.fillStyle = 'rgba(14, 13, 22, 0.34)';
+    ctx.fillRect(x + 3, y + 3, 18, 4);
+  }
+
+  ctx.fillStyle = '#a791e0';
+  ctx.font = '600 16px "IBM Plex Mono", monospace';
+  ctx.fillText('SPONSORED MAINNET ARCADE', w / 2, 240);
+
+  ctx.fillStyle = '#f5f4ff';
+  ctx.font = '700 20px "IBM Plex Mono", monospace';
+  ctx.fillText(arcadeCabinetLabel(arcadeConfig.poolAvailable, arcadeConfig.poolTotal).toUpperCase(), w / 2, 280);
+
+  ctx.fillStyle = '#c0ff01';
+  ctx.font = '700 18px "IBM Plex Mono", monospace';
+  ctx.fillText('ENTER YOUR NAME TO PLAY', w / 2, 326);
+
+  ctx.fillStyle = '#b9b4d1';
+  ctx.font = '600 14px "IBM Plex Mono", monospace';
+  ctx.fillText(
+    (arcadeBestLabel(arcadePlayer?.bestScore) || `1 FREE RUN · ${ARCADE_COMPETE_NAME} TO PLAY FOREVER`).toUpperCase(),
+    w / 2, 362,
+  );
+
+  ctx.strokeStyle = '#332d4f';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(28, 386);
+  ctx.lineTo(w - 28, 386);
+  ctx.stroke();
+
+  ctx.fillStyle = '#8b84aa';
+  ctx.font = '500 13px "IBM Plex Mono", monospace';
+  ctx.fillText('PRESS START TO CLAIM A CABINET', w / 2, 408);
+
+  if (viewer) viewer.updateScreen();
+}
+
 function hideScrubStrip() {
   scrubStripToken++;
   scrubStrip.hidden = true;
@@ -864,7 +709,7 @@ function renderSolanaState(state, { cu = null } = {}) {
   const st = w[0];
   const hasDanger = w[0x4b];
   let theme = 'violet';
-  if (activeCart.mode === 'game') theme = 'game';
+  if (activeCart?.mode === 'game') theme = 'game';
   else if (st === 0xa1) theme = 'signed';
   else if (st === 0xee || hasDanger) theme = 'danger';
 
@@ -878,15 +723,12 @@ function renderSolanaState(state, { cu = null } = {}) {
   sigHexEl.classList.remove('prose');
   keylessPrompt.hidden = true;
   hideScrubStrip();
-  gameControls.hidden = true;
 
-  if (activeCart.mode === 'game') {
-    mStatus.textContent = liveSessionActive ? 'LIVE' : 'SIMULATED';
+  if (activeCart?.mode === 'game') {
+    mStatus.textContent = 'LIVE';
     mStatus.className = 'metric-v ok';
     mPage.textContent = String(state.frameCount);
     sigBlock.hidden = true;
-    gameControls.hidden = false;
-    updateGameControlUI();
     return;
   }
 
@@ -916,9 +758,7 @@ function renderSolanaState(state, { cu = null } = {}) {
     sigBlock.hidden = false;
     sigHeadLabel.textContent = 'Ed25519 signature';
     sigHexEl.classList.add('prose');
-    sigHexEl.textContent = liveSessionActive
-      ? 'Computing RFC 8032 Ed25519 on-chain…'
-      : 'Computing RFC 8032 Ed25519 + 8-round RAM scrub on 8-bit LR35902 CPU…';
+    sigHexEl.textContent = 'Computing RFC 8032 Ed25519 + 8-round RAM scrub on 8-bit LR35902 CPU…';
     verifyBadge.textContent = 'Running 8-bit CPU…';
     verifyBadge.className = 'verify-badge';
   } else if (st === 0xa1) {
@@ -1107,7 +947,7 @@ async function stepLocalButton(bit) {
 }
 
 // ---------------------------------------------------------------------------
-// Sponsored Mainnet Arcade: free attempt, sender-wallet credits, top-up, leaderboard
+// Sponsored Mainnet Tetris arcade: cabinets, top-up, live run, leaderboard
 // ---------------------------------------------------------------------------
 function bytesToBase64(bytes) {
   let bin = '';
@@ -1148,105 +988,183 @@ function parseArcadeState(stateBase64) {
   return parseStateAccount(base64ToBytes(stateBase64));
 }
 
-function setSessionMsg(text, { highlight = false, ok = false } = {}) {
-  if (!sessionMsg) return;
-  sessionMsg.textContent = text || '';
-  sessionMsg.classList.toggle('highlight', Boolean(highlight));
-  sessionMsg.classList.toggle('ok', Boolean(ok));
+function setTetrisMsg(text, { highlight = false, ok = false } = {}) {
+  if (!tetrisMsg) return;
+  tetrisMsg.textContent = text || '';
+  tetrisMsg.classList.toggle('highlight', Boolean(highlight));
+  tetrisMsg.classList.toggle('ok', Boolean(ok));
 }
 
-async function fetchArcadeStatusSafe() {
-  try {
-    const r = await arcadeApi('status');
-    if (r.status === 404 || !r.ok || r.data?.ok !== true || r.data?.arcadeEnabled === false) {
-      return { arcade: false };
-    }
-    return { arcade: true, data: r.data };
-  } catch {
-    return { arcade: false };
+function savedArcadeName() {
+  try { return arcadeCleanName(localStorage.getItem(ARCADE_NAME_STORAGE_KEY) || ''); } catch { return ''; }
+}
+
+function rememberArcadeName(name) {
+  const clean = arcadeCleanName(name);
+  if (!clean) return;
+  try { localStorage.setItem(ARCADE_NAME_STORAGE_KEY, clean); } catch { /* ignore */ }
+}
+
+function syncArcadeNameInputs(source) {
+  if (!source) return;
+  if (source === tetrisNameInput && arcadeNameInput && document.activeElement !== arcadeNameInput) {
+    arcadeNameInput.value = source.value;
+  } else if (source === arcadeNameInput && tetrisNameInput && document.activeElement !== tetrisNameInput) {
+    tetrisNameInput.value = source.value;
   }
 }
 
-function applyArcadeStatus(data) {
+function flagNameRequired(message) {
+  if (tetrisNameInput) {
+    tetrisNameInput.focus();
+    tetrisNameInput.classList.add('attention');
+  }
+  setTetrisMsg(message || ARCADE_NAME_REQUIRED_MSG, { highlight: true });
+}
+
+function setTetrisLatestTx(sig) {
+  tetrisLastTxSig = sig || null;
+  if (!tetrisLatestTx) return;
+  if (!sig) {
+    tetrisLatestTx.hidden = true;
+    return;
+  }
+  tetrisLatestTx.hidden = false;
+  tetrisLatestTx.href = `https://solscan.io/tx/${sig}`;
+  tetrisLatestTx.textContent = `Latest tx ${shortPk(sig)} ↗`;
+}
+
+function storeArcadeStatus(data) {
   if (!data || typeof data !== 'object') return;
   if (typeof data.sponsorPubkey === 'string' && data.sponsorPubkey) arcadeConfig.sponsorPubkey = data.sponsorPubkey;
   if (Number.isFinite(Number(data.lamportsPerCredit))) arcadeConfig.lamportsPerCredit = Number(data.lamportsPerCredit);
   if (Number.isFinite(Number(data.freeMaxTxs))) arcadeConfig.freeMaxTxs = Number(data.freeMaxTxs);
-  if (data.player && typeof data.player === 'object') {
-    arcadePlayer = data.player;
-    updateModeLabels();
-    if (!sessionDrawer.hidden) {
-      updateArcadeDrawer();
-      syncArcadePolling();
-    }
-  }
+  if (data.poolTotal != null && Number.isFinite(Number(data.poolTotal))) arcadeConfig.poolTotal = Number(data.poolTotal);
+  if (data.poolAvailable != null && Number.isFinite(Number(data.poolAvailable))) arcadeConfig.poolAvailable = Number(data.poolAvailable);
+  if (data.player && typeof data.player === 'object') arcadePlayer = data.player;
+}
+
+function applyArcadeStatus(data) {
+  storeArcadeStatus(data);
+  updateTetrisUI();
 }
 
 async function refreshArcadeStatus() {
   const r = await arcadeApi('status');
-  if (!r.ok || r.data?.ok !== true) throw new Error(r.data?.error || `Arcade status failed (HTTP ${r.status})`);
+  if (!r.ok || r.data?.ok !== true || r.data?.arcadeEnabled === false) {
+    throw new Error(r.data?.error || `Arcade status failed (HTTP ${r.status})`);
+  }
   applyArcadeStatus(r.data);
   return r.data;
 }
 
-async function probeArcadeMode() {
-  const status = await fetchArcadeStatusSafe();
-  if (!status.arcade) {
-    arcadeMode = false;
-    updateModeLabels();
-    return false;
-  }
-  arcadeMode = true;
-  applyArcadeStatus(status.data);
-  updateModeLabels();
-  return true;
+function updateDockCabinetsBadge() {
+  if (!dockCabinetsBadge) return;
+  dockCabinetsBadge.textContent = arcadeCabinetLabel(arcadeConfig.poolAvailable, arcadeConfig.poolTotal);
+  dockCabinetsBadge.title = 'Mainnet Tetris cabinets available now';
 }
 
-function updateDrawerMode() {
-  if (!arcadePane || !legacyPane) return;
-  const isArcade = arcadeMode;
-  arcadePane.hidden = !isArcade;
-  legacyPane.hidden = isArcade;
-  if (sessionDrawerTitle) sessionDrawerTitle.textContent = isArcade ? 'Mainnet Arcade' : 'Mainnet Session';
-  if (isArcade) {
-    let hasLegacy = false;
-    try { hasLegacy = Boolean(localStorage.getItem(STORAGE_KP_KEY)); } catch { hasLegacy = false; }
-    legacyReclaimWrap.hidden = !hasLegacy;
-    legacySessionBox.hidden = true;
-    legacyReclaimToggle.setAttribute('aria-expanded', 'false');
-    arcadeRecover = null;
-    recoverWalletBtn.hidden = true;
-    setSessionMsg('');
-  } else {
-    legacyReclaimWrap.hidden = true;
-    legacySessionBox.hidden = false;
-    setSessionMsg('');
+function updateTetrisLiveMetrics(tetris) {
+  if (tetris && typeof tetris === 'object') {
+    tetrisLastMetrics = {
+      score: Number(tetris.score || 0),
+      lines: Number(tetris.lines || 0),
+      level: Number(tetris.level || 1),
+    };
   }
+  if (tScore) tScore.textContent = tetrisLastMetrics.score.toLocaleString('en-US');
+  if (tLines) tLines.textContent = `${tetrisLastMetrics.lines.toLocaleString('en-US')} · Lv ${tetrisLastMetrics.level}`;
+  if (tBatch) tBatch.textContent = tetrisFramesPerTx > 0 ? `${tetrisFramesPerTx} frame${tetrisFramesPerTx === 1 ? '' : 's'}/tx` : '–';
 }
 
-function updateArcadeDrawer() {
-  if (!arcadeMode || !arcadePane) return;
-  const sponsor = arcadeConfig.sponsorPubkey || ARCADE_SPONSOR_PUBKEY;
-  if (arcadeSponsorAddr) arcadeSponsorAddr.textContent = sponsor;
+function updateTetrisUI() {
+  updateDockCabinetsBadge();
   const p = arcadePlayer;
-  if (arcadeCreditsPill) arcadeCreditsPill.textContent = arcadeCreditsLabel(p);
-  if (arcadeBestPill) {
-    const best = Number(p?.bestScore || 0);
-    arcadeBestPill.hidden = !(best > 0);
-    arcadeBestPill.textContent = best > 0 ? `Best: ${best.toLocaleString()} pts` : '';
+  const canPlay = Boolean(p?.canPlay);
+  const statusLoaded = Boolean(p);
+
+  if (tetrisAllowancePill) {
+    tetrisAllowancePill.textContent = statusLoaded ? arcadeAllowanceLabel(p) : 'Checking…';
+    tetrisAllowancePill.classList.toggle('warn', statusLoaded && !canPlay);
+  }
+  if (tetrisCabinetPill) tetrisCabinetPill.textContent = arcadeCabinetLabel(arcadeConfig.poolAvailable, arcadeConfig.poolTotal);
+  if (tetrisBestPill) {
+    const bestLabel = arcadeBestLabel(p?.bestScore);
+    tetrisBestPill.hidden = !bestLabel;
+    tetrisBestPill.textContent = bestLabel;
+  }
+  if (arcadeSponsorAddr) arcadeSponsorAddr.textContent = arcadeConfig.sponsorPubkey || ARCADE_SPONSOR_PUBKEY;
+
+  // Prefill the leaderboard name from the player record or localStorage; never clobber active typing.
+  const preferredName = arcadeCleanName(p?.displayName) || savedArcadeName();
+  if (tetrisNameInput && document.activeElement !== tetrisNameInput && !tetrisNameInput.value) {
+    tetrisNameInput.value = preferredName;
+  }
+  if (arcadeNameInput && document.activeElement !== arcadeNameInput && !arcadeNameInput.value) {
+    arcadeNameInput.value = preferredName;
   }
   if (arcadeWalletInput && document.activeElement !== arcadeWalletInput) {
-    arcadeWalletInput.value = p?.senderWallet || '';
+    arcadeWalletInput.value = p?.senderWallet || arcadeWalletInput.value || '';
   }
-  if (arcadeNameInput && document.activeElement !== arcadeNameInput) {
-    arcadeNameInput.value = p?.displayName || '';
-  }
+
+  const detected = detectBrowserWallet();
   if (sendSolBtn) {
-    const detected = detectBrowserWallet();
     sendSolBtn.hidden = !detected;
-    if (detected) sendSolBtn.title = `Send 0.01 SOL to Competes… from ${detected.name} for 2,000 tx credits`;
+    if (detected) sendSolBtn.title = `Send 0.01 SOL to ${ARCADE_COMPETE_NAME} from ${detected.name} for 2,000 tx credits`;
   }
-  if (recoverWalletBtn && !arcadeRecover) recoverWalletBtn.hidden = true;
+  if (recoverWalletBtn) recoverWalletBtn.hidden = !arcadeRecover;
+
+  const live = arcadeRunActive && Boolean(arcadeSlotPubkey);
+  if (tetrisLiveBox) tetrisLiveBox.hidden = !live;
+  if (tetrisStartBox) tetrisStartBox.hidden = live || !canPlay || arcadeBootBusy;
+  if (startTetrisRunBtn) {
+    startTetrisRunBtn.textContent = arcadeRunFinished ? 'Play Again on Mainnet' : 'Start Mainnet Run';
+    startTetrisRunBtn.disabled = arcadeBootBusy;
+  }
+  if (tetrisHandle) tetrisHandle.textContent = arcadeCleanName(p?.displayName || tetrisNameInput?.value) || 'Player';
+  if (tetrisLatestTx) {
+    if (tetrisLastTxSig) setTetrisLatestTx(tetrisLastTxSig);
+    else tetrisLatestTx.hidden = true;
+  }
+
+  if (tetrisGameOverBanner) {
+    const go = arcadeGameOverInfo;
+    tetrisGameOverBanner.hidden = !go;
+    if (go) {
+      if (tetrisGameOverTitle) tetrisGameOverTitle.textContent = `Game Over · Score ${Number(go.score || 0).toLocaleString('en-US')}`;
+      if (tetrisGameOverMeta) {
+        tetrisGameOverMeta.textContent = `${Number(go.lines || 0).toLocaleString('en-US')} lines · Level ${Number(go.level || 1)}${go.freeRunEnded ? ' · Free run complete' : ''}`;
+      }
+      if (tetrisGameOverLink) {
+        if (go.sig) {
+          tetrisGameOverLink.hidden = false;
+          tetrisGameOverLink.href = `https://solscan.io/tx/${go.sig}`;
+          tetrisGameOverLink.textContent = `Proof ${shortPk(go.sig)} on Solscan ↗`;
+        } else {
+          tetrisGameOverLink.hidden = true;
+        }
+      }
+    }
+  }
+
+  if (tetrisTopupDetails) {
+    tetrisTopupDetails.hidden = !statusLoaded;
+    if (statusLoaded && !canPlay) {
+      tetrisTopupDetails.classList.add('prominent');
+      if (!arcadeTopupPinned) {
+        arcadeTopupPinned = true;
+        tetrisTopupDetails.open = true;
+      }
+    } else {
+      if (arcadeTopupPinned) {
+        arcadeTopupPinned = false;
+        tetrisTopupDetails.open = false;
+      }
+      tetrisTopupDetails.classList.remove('prominent');
+    }
+    if (tetrisTopupSummary) tetrisTopupSummary.textContent = arcadeTopupSummary();
+  }
+  syncArcadePolling();
 }
 
 function stopArcadeTopupPolling() {
@@ -1256,22 +1174,23 @@ function stopArcadeTopupPolling() {
   }
   if (arcadeTopupStatus) {
     arcadeTopupStatus.classList.remove('polling');
-    arcadeTopupStatus.textContent = arcadeMode && !arcadePlayer?.senderWallet
-      ? 'Save your sending wallet to auto-check deposits.'
-      : 'Checking every 5s…';
+    arcadeTopupStatus.textContent = arcadePlayer?.senderWallet
+      ? 'Checking every 5s…'
+      : 'Save your sending wallet to auto-check deposits.';
   }
 }
 
 function syncArcadePolling() {
-  if (!arcadeTopupStatus || !sessionDrawer) return;
-  const shouldPoll = arcadeMode && !sessionDrawer.hidden && Boolean(arcadePlayer?.senderWallet);
+  if (!arcadeTopupStatus || !tetrisTopupDetails) return;
+  const openOnTetris = currentView === 'tetris' && !tetrisTopupDetails.hidden && tetrisTopupDetails.open;
+  const shouldPoll = openOnTetris && Boolean(arcadePlayer?.senderWallet);
   if (!shouldPoll) {
     stopArcadeTopupPolling();
     return;
   }
   if (!arcadeTopupTimer) {
     arcadeTopupTimer = setInterval(() => {
-      if (!arcadeMode || sessionDrawer.hidden || !arcadePlayer?.senderWallet) {
+      if (currentView !== 'tetris' || !tetrisTopupDetails.open || !arcadePlayer?.senderWallet) {
         stopArcadeTopupPolling();
         return;
       }
@@ -1282,101 +1201,292 @@ function syncArcadePolling() {
   arcadeTopupStatus.textContent = 'Checking every 5s…';
 }
 
-function handleArcadeNeedTopup(message) {
-  const msg = message || 'Your free attempt is used and tx credits are empty. Top up Competes… to keep playing.';
-  gamePaused = true;
+async function checkArcadeTopup({ manual = false } = {}) {
+  if (arcadeTopupChecking || currentView !== 'tetris') return null;
+  if (manual && !arcadePlayer?.senderWallet) {
+    setTetrisMsg(`Save your sending wallet first, then send SOL to ${ARCADE_COMPETE_NAME} and check again.`, { highlight: true });
+    return null;
+  }
+  arcadeTopupChecking = true;
+  try {
+    const r = await arcadeApi('check-topup', { method: 'POST', body: {} });
+    if (!r.ok || r.data?.ok !== true) {
+      if (manual) setTetrisMsg(r.data?.error || `Deposit check failed (HTTP ${r.status}).`, { highlight: true });
+      return null;
+    }
+    const d = r.data;
+    applyArcadeStatus({ player: d.player });
+    const newlyTxs = Number(d.newlyCreditedTxs || 0);
+    const newlyLamports = Number(d.newlyCreditedLamports || 0);
+    const matched = Array.isArray(d.matchedSigs) ? d.matchedSigs.filter((sig) => typeof sig === 'string' && sig) : [];
+    if (newlyTxs > 0) {
+      const solText = newlyLamports > 0 ? `${solAmount(newlyLamports, 4)} SOL · ` : '';
+      setTetrisMsg(
+        `+${newlyTxs.toLocaleString('en-US')} tx credits added (${solText}${matched.length} tx${matched.length === 1 ? '' : 's'} matched). Click Start Mainnet Run to play.`,
+        { ok: true },
+      );
+      refreshArcadeStatus().catch(() => {});
+    } else if (manual) {
+      setTetrisMsg(`No new deposit found yet. Send SOL to ${ARCADE_COMPETE_NAME} and we'll credit it automatically.`);
+    }
+    return d;
+  } catch (err) {
+    if (manual) setTetrisMsg(err?.message || String(err), { highlight: true });
+    return null;
+  } finally {
+    arcadeTopupChecking = false;
+  }
+}
+
+function stopGameLoop() {
+  gameLoopEpoch++;
+  gameLoopActive = false;
+  gameLoopPromise = null;
+}
+
+async function haltGameLoop() {
+  const pending = gameLoopPromise;
   stopGameLoop();
+  if (pending) await pending.catch(() => {});
+}
+
+function handleArcadeNeedTopup(message) {
+  const msg = message || `Out of tx credits. Top up ${ARCADE_COMPETE_NAME} to play forever.`;
+  stopGameLoop();
+  arcadeRunActive = false;
   arcadeSlotPubkey = null;
-  arcadeWaitingToPlay = true;
-  mStatus.textContent = 'TOP UP';
-  mStatus.className = 'metric-v warn';
-  pushTxRow({ title: 'Top-up needed', tag: 'TOP UP', tagCls: 'tag-game', meta: msg });
-  showSessionDrawer();
-  setSessionMsg(msg, { highlight: true });
+  arcadeRunFinished = true;
+  arcadeGameOverInfo = null;
+  heldGameMask = 0;
+  tapGameMask = 0;
+  setTetrisMsg(msg, { highlight: true });
+  refreshArcadeStatus().catch(() => {});
+  loadLeaderboard().catch(() => {});
+  updateTetrisUI();
+}
+
+function handleArcadeGameOver(tetris, sig) {
+  const score = Number(tetris?.score || 0);
+  const lines = Number(tetris?.lines || 0);
+  const level = Number(tetris?.level || 1);
+  stopGameLoop();
+  arcadeRunActive = false;
+  arcadeSlotPubkey = null;
+  arcadeRunFinished = true;
+  heldGameMask = 0;
+  tapGameMask = 0;
+  arcadeGameOverInfo = {
+    score,
+    lines,
+    level,
+    sig: sig || null,
+    freeRunEnded: Boolean(tetris?.freeRunJustEnded),
+  };
+  tetrisLastMetrics = { score, lines, level };
+  if (sig) setTetrisLatestTx(sig);
+  updateTetrisLiveMetrics();
+  setTetrisMsg('');
+  // The backend has already recorded the verified score and released the cabinet.
+  updateTetrisUI();
   refreshArcadeStatus().catch(() => {});
   loadLeaderboard().catch(() => {});
 }
 
-async function bootArcadeCartridge(cart) {
-  if (!cart) return false;
-  const r = await arcadeApi('boot', { method: 'POST', body: { cartId: cart.id } });
-  if (arcadeNeedsTopup(r.status, r.data)) {
-    mStatus.textContent = 'TOP UP';
-    mStatus.className = 'metric-v warn';
-    handleArcadeNeedTopup(r.data?.error || 'Your free attempt is used. Top up Competes… to keep playing.');
-    return false;
+async function abortArcadeRun(err) {
+  const message = err?.message || String(err);
+  const slot = arcadeSlotPubkey;
+  stopGameLoop();
+  arcadeRunActive = false;
+  arcadeSlotPubkey = null;
+  arcadeRunFinished = true;
+  heldGameMask = 0;
+  tapGameMask = 0;
+  setTetrisMsg(message, { highlight: true });
+  if (slot) {
+    try {
+      await arcadeApi('release', {
+        method: 'POST',
+        body: { playerToken: arcadeTokenFromStorage(localStorage, crypto) },
+      });
+    } catch { /* best-effort release */ }
   }
-  if (r.status === 503 || r.data?.code === 'POOL_BUSY') {
-    const msg = r.data?.error || 'All Mainnet arcade slots are busy right now. Try again in a moment.';
-    mStatus.textContent = 'POOL BUSY';
-    mStatus.className = 'metric-v warn';
-    pushTxRow({ title: 'Arcade pool busy', tag: 'WAIT', tagCls: 'tag-game', meta: msg });
-    setSessionMsg(msg);
-    return false;
+  refreshArcadeStatus().catch(() => {});
+  loadLeaderboard().catch(() => {});
+  updateTetrisUI();
+}
+
+function handleGameHold(name, down) {
+  if (!GAME_HOLD_KEYS.has(name)) return;
+  if (currentView !== 'tetris' || !arcadeRunActive) return;
+  const bit = BTN_MAP[name];
+  if (!bit) return;
+  if (down) {
+    // Start/Select are pulse-only so holding the key keeps re-tapping them.
+    if (name !== 'start' && name !== 'select') heldGameMask |= bit;
+    tapGameMask |= bit;
+    if (!gameLoopActive) startArcadeGameLoop();
+  } else if (name !== 'start' && name !== 'select') {
+    heldGameMask &= ~bit;
   }
-  if (!r.ok || r.data?.ok !== true) throw new Error(r.data?.error || `Arcade boot failed (HTTP ${r.status})`);
-  const d = r.data;
-  arcadeSlotPubkey = d.slotPubkey || null;
-  applyArcadeStatus({ player: d.player });
-  if (!d.stateBase64) throw new Error('Arcade boot response missing stateBase64');
-  const st = parseArcadeState(d.stateBase64);
-  const bootCu = deployment?.roms?.[cart.id]?.bootCu ?? null;
-  renderSolanaState(st, { cu: bootCu });
-  if (d.signature) {
-    recordTx({
-      kind: 'boot',
-      title: `Boot ${cart.title}`,
-      signature: d.signature,
-      cu: bootCu,
-      insns: st.totalInsns,
-      frame: cart.mode === 'game' ? st.frameCount : null,
-      slot: d.slotPubkey || null,
+}
+
+async function attemptStartTetrisRun() {
+  if (currentView !== 'tetris' || arcadeBootBusy || arcadeRunActive) return;
+  if (busy) {
+    try { await waitForIdle(); } catch { return; }
+  }
+  const rawName = tetrisNameInput ? tetrisNameInput.value : '';
+  const name = arcadeCleanName(rawName);
+  if (!arcadeNameValid(name)) {
+    flagNameRequired(ARCADE_NAME_REQUIRED_MSG);
+    return;
+  }
+  if (!arcadePlayer?.canPlay) {
+    setTetrisMsg(`Top up ${ARCADE_COMPETE_NAME} to play forever (0.01 SOL = 2,000 txs).`, { highlight: true });
+    updateTetrisUI();
+    return;
+  }
+  if (tetrisNameInput) {
+    tetrisNameInput.value = name;
+    tetrisNameInput.classList.remove('attention');
+  }
+  if (arcadeNameInput) arcadeNameInput.value = name;
+  rememberArcadeName(name);
+
+  arcadeBootBusy = true;
+  setTetrisMsg('Claiming a Mainnet cabinet…');
+  updateTetrisUI();
+  try {
+    await haltGameLoop();
+    heldGameMask = 0;
+    tapGameMask = 0;
+    gameRowEl = null;
+    localGb = null;
+    const firstBoot = !arcadeEverBooted;
+    const r = await arcadeApi('boot', { method: 'POST', body: { cartId: 'tetris', displayName: name } });
+    if (r.status === 400 || r.data?.code === 'NAME_REQUIRED') {
+      flagNameRequired(r.data?.error || ARCADE_NAME_REQUIRED_MSG);
+      return;
+    }
+    if (arcadeNeedsTopup(r.status, r.data)) {
+      const msg = r.data?.error || `Top up ${ARCADE_COMPETE_NAME} to play forever (0.01 SOL = 2,000 txs).`;
+      stopGameLoop();
+      arcadeRunActive = false;
+      arcadeSlotPubkey = null;
+      setTetrisMsg(msg, { highlight: true });
+      await refreshArcadeStatus().catch(() => {});
+      return;
+    }
+    if (r.status === 503 || r.data?.code === 'POOL_BUSY') {
+      setTetrisMsg(r.data?.error || 'All Mainnet cabinets are busy right now. Try again in a moment.', { highlight: true });
+      await refreshArcadeStatus().catch(() => {});
+      return;
+    }
+    if (!r.ok || r.data?.ok !== true) throw new Error(r.data?.error || `Mainnet boot failed (HTTP ${r.status})`);
+    const d = r.data;
+    if (!d.slotPubkey) throw new Error('Mainnet boot response missing slotPubkey.');
+    if (!d.stateBase64) throw new Error('Mainnet boot response missing stateBase64.');
+
+    arcadeSlotPubkey = d.slotPubkey;
+    arcadeRunActive = true;
+    arcadeGameOverInfo = null;
+    arcadeRunFinished = false;
+    arcadeEverBooted = true;
+    activeCart = TETRIS_CART;
+    activeRomPubkey = deployment?.roms?.tetris?.pubkey || null;
+    mPageLabel.textContent = 'Frame';
+    gameHelp.hidden = false;
+    tetrisFramesPerTx = 0;
+    tetrisLastMetrics = { score: 0, lines: 0, level: 1 };
+    setTetrisLatestTx(d.signature || null);
+    updateTetrisLiveMetrics();
+    if (firstBoot) playCartridgeInsertFor(TETRIS_CART, null);
+    applyArcadeStatus({ player: d.player, poolAvailable: d.poolAvailable });
+    const st = parseArcadeState(d.stateBase64);
+    renderSolanaState(st, { cu: deployment?.roms?.tetris?.bootCu ?? null });
+    setTetrisMsg('');
+    updateTetrisUI();
+    refreshArcadeStatus().catch(() => {});
+    startArcadeGameLoop();
+  } catch (err) {
+    setTetrisMsg(err?.message || String(err), { highlight: true });
+  } finally {
+    arcadeBootBusy = false;
+    updateTetrisUI();
+  }
+}
+
+async function leaveCabinet() {
+  if (leaveBusy || !arcadeSlotPubkey) return;
+  leaveBusy = true;
+  if (leaveCabinetBtn) leaveCabinetBtn.disabled = true;
+  try {
+    await haltGameLoop();
+    heldGameMask = 0;
+    tapGameMask = 0;
+    arcadeRunActive = false;
+    arcadeSlotPubkey = null;
+    arcadeRunFinished = true;
+    arcadeGameOverInfo = null;
+    setTetrisMsg('');
+    const r = await arcadeApi('release', {
+      method: 'POST',
+      body: { playerToken: arcadeTokenFromStorage(localStorage, crypto) },
     });
-    pushTxRow({
-      title: `Boot ${cart.title}`,
-      tag: 'CONFIRMED',
-      tagCls: cart.mode === 'game' ? 'tag-game' : 'tag-ok',
-      meta: `${bootCu ? `${bootCu.toLocaleString()} CU · ` : ''}${st.totalInsns.toLocaleString()} insns`,
-      txSig: d.signature,
-    });
+    if (r.ok && r.data?.ok === true) {
+      storeArcadeStatus({ poolAvailable: r.data.poolAvailable, player: r.data.player });
+      setTetrisMsg('Cabinet released.', { ok: true });
+    } else if (r.data?.error) {
+      setTetrisMsg(r.data.error, { highlight: true });
+    }
+    tetrisFramesPerTx = 0;
+    tetrisLastMetrics = { score: 0, lines: 0, level: 1 };
+    updateTetrisLiveMetrics();
+    if (currentView === 'tetris') drawTetrisAttract();
+    updateTetrisUI();
+    refreshArcadeStatus().catch(() => {});
+    loadLeaderboard().catch(() => {});
+  } catch (err) {
+    setTetrisMsg(err?.message || String(err), { highlight: true });
+    updateTetrisUI();
+  } finally {
+    leaveBusy = false;
+    if (leaveCabinetBtn) leaveCabinetBtn.disabled = false;
   }
-  arcadeWaitingToPlay = false;
-  liveSessionActive = true;
-  gamePaused = false;
-  hideSessionDrawer();
-  return true;
 }
 
 async function runArcadeGameLoop(epoch) {
-  const title = activeCart.title;
   const slotPubkey = arcadeSlotPubkey;
-  if (!slotPubkey) throw new Error('No active Mainnet arcade slot.');
-  if (!gameRowEl) {
-    gameRowEl = pushTxRow({
-      title: `${title} · Frame ${lastState?.frameCount ?? 0}`,
-      tag: 'LIVE',
-      tagCls: 'tag-game',
-      meta: 'Sponsored Mainnet arcade',
-      addr: activeRomPubkey,
-    });
-  }
-  const gameCfg = activeCart.onchain || {};
+  if (!slotPubkey) throw new Error('No active Mainnet cabinet.');
+  const gameCfg = TETRIS_CART?.onchain || {};
   const frameInsns = gameCfg.maxInsns ?? 17000;
   const txCuLimit = gameCfg.cuLimit ?? 1_400_000;
   const maxFramesPerTx = Math.max(1, Math.min(14, gameCfg.framesPerTx ?? 14));
   let framesPerTx = Math.min(2, maxFramesPerTx);
   let safeCeiling = maxFramesPerTx;
   let steadyAtCeiling = 0;
-  while (epoch === gameLoopEpoch && gameLoopActive && !gamePaused) {
+  while (epoch === gameLoopEpoch && gameLoopActive && arcadeRunActive && arcadeSlotPubkey === slotPubkey) {
     const sentTap = tapGameMask;
     tapGameMask = 0;
     const mask = heldGameMask | sentTap;
-    const prevFrame = lastState?.frameCount ?? 0;
     const frames = buildArcadeFrameBatch({ joypadMask: mask, framesPerTx, maxInsns: frameInsns });
     const res = await arcadeStep({ slotPubkey, cuLimit: txCuLimit, frames });
+    if (epoch !== gameLoopEpoch) return;
     if (arcadeNeedsTopup(res.status, res.data)) {
-      tapGameMask |= sentTap;
-      handleArcadeNeedTopup(res.data?.error || 'Out of tx credits. Top up Competes… to keep playing.');
+      handleArcadeNeedTopup(res.data?.error || `Out of tx credits. Top up ${ARCADE_COMPETE_NAME} to play forever.`);
+      return;
+    }
+    if (res.status === 409) {
+      const msg = res.data?.error || 'Your cabinet lease expired. Start a new run.';
+      stopGameLoop();
+      arcadeRunActive = false;
+      arcadeSlotPubkey = null;
+      arcadeRunFinished = true;
+      heldGameMask = 0;
+      tapGameMask = 0;
+      setTetrisMsg(msg, { highlight: true });
+      refreshArcadeStatus().catch(() => {});
+      updateTetrisUI();
       return;
     }
     if (res.status === 504) {
@@ -1397,10 +1507,10 @@ async function runArcadeGameLoop(epoch) {
       continue;
     }
     if (!res.ok || res.data?.ok !== true) {
-      throw new Error(errMsg || `Arcade step failed (HTTP ${res.status})`);
+      throw new Error(errMsg || `Mainnet step failed (HTTP ${res.status})`);
     }
     const d = res.data;
-    applyArcadeStatus({ player: d.player });
+    storeArcadeStatus({ player: d.player, poolAvailable: d.poolAvailable });
     const st = parseArcadeState(d.stateBase64);
     if (epoch !== gameLoopEpoch) return;
     if (st.haltFf === 1 || st.lastInsns < frameInsns - 80) {
@@ -1411,393 +1521,33 @@ async function runArcadeGameLoop(epoch) {
         safeCeiling = Math.min(maxFramesPerTx, safeCeiling + 1);
       }
     }
-    recordTx({
-      kind: 'game',
-      title: `${title} · frames ${prevFrame + 1}–${st.frameCount}`,
-      signature: d.signature,
-      cu: txCuLimit,
-      insns: st.totalInsns,
-      frame: st.frameCount,
-      frameFrom: prevFrame + 1,
-    });
+    tetrisFramesPerTx = framesPerTx;
+    if (d.signature) setTetrisLatestTx(d.signature);
+    updateTetrisLiveMetrics(d.tetris);
     renderSolanaState(st);
-    updateTxRow(gameRowEl, {
-      title: `${title} · Frame ${st.frameCount}`,
-      tag: 'LIVE',
-      tagCls: 'tag-game',
-      meta: `${st.lastInsns.toLocaleString()} insns · ${framesPerTx} frames/tx · sponsored`,
-      txSig: d.signature,
-    });
-    if (d.tetris?.freeRunJustEnded) {
-      await handleArcadeFreeRunEnd(d.tetris, d.signature);
-      return;
-    }
     if (d.tetris?.gameOver) {
-      handleArcadePaidGameOver(d.tetris, d.signature);
+      handleArcadeGameOver(d.tetris, d.signature);
       return;
     }
   }
 }
 
-async function handleArcadeFreeRunEnd(tetris, sig) {
-  const score = Number(tetris?.score || 0);
-  const lines = Number(tetris?.lines || 0);
-  const level = Number(tetris?.level || 1);
-  gamePaused = true;
-  stopGameLoop();
-  arcadeSlotPubkey = null;
-  arcadeWaitingToPlay = true;
-  const title = activeCart?.title || 'Tetris';
-  updateTxRow(gameRowEl, {
-    title: `${title} · Game Over`,
-    tag: 'COMPLETE',
-    tagCls: 'tag-game',
-    meta: `Score ${score.toLocaleString()} · ${lines.toLocaleString()} lines`,
-    txSig: sig || null,
-    progress: 100,
-  });
-  pushTxRow({
-    title: `Free run complete · Score ${score.toLocaleString()} on leaderboard`,
-    tag: 'GAME OVER',
-    tagCls: 'tag-game',
-    meta: `${lines.toLocaleString()} lines · Level ${level}`,
-    txSig: sig || null,
-  });
-  showSessionDrawer();
-  setSessionMsg(
-    `Free run complete — your score of ${score.toLocaleString()} is recorded on the leaderboard. Top up Competes… (0.01 SOL = 2,000 txs) to keep playing!`,
-    { highlight: true },
-  );
-  await loadLeaderboard().catch(() => {});
-}
-
-function handleArcadePaidGameOver(tetris, sig) {
-  const score = Number(tetris?.score || 0);
-  const lines = Number(tetris?.lines || 0);
-  gamePaused = true;
-  stopGameLoop();
-  arcadeSlotPubkey = null;
-  const title = activeCart?.title || 'Tetris';
-  updateTxRow(gameRowEl, {
-    title: `${title} · Game Over`,
-    tag: 'GAME OVER',
-    tagCls: 'tag-game',
-    meta: `Score ${score.toLocaleString()} · ${lines.toLocaleString()} lines`,
-    txSig: sig || null,
-    progress: 100,
-  });
-  pushTxRow({
-    title: `Game Over · Score ${score.toLocaleString()}`,
-    tag: 'GAME OVER',
-    tagCls: 'tag-game',
-    meta: `${lines.toLocaleString()} lines · Level ${Number(tetris?.level || 1)}`,
-    txSig: sig || null,
-  });
-  loadLeaderboard().catch(() => {});
-}
-
-async function sendArcadeButton(bit) {
-  const slotPubkey = arcadeSlotPubkey;
-  if (!slotPubkey) throw new Error('No active Mainnet arcade slot.');
-  const btnName = BTN_LABEL[bit] || 'Input';
-  const press = await arcadeStep({
-    slotPubkey,
-    cuLimit: 1_400_000,
-    frames: buildArcadeFrameBatch({ joypadMask: bit, framesPerTx: 1, maxInsns: 30000 }),
-  });
-  if (arcadeNeedsTopup(press.status, press.data)) {
-    handleArcadeNeedTopup(press.data?.error || 'Out of tx credits. Top up Competes… to keep playing.');
-    return;
-  }
-  if (!press.ok || press.data?.ok !== true) throw new Error(press.data?.error || `Arcade press failed (HTTP ${press.status})`);
-  applyArcadeStatus({ player: press.data.player });
-  let st = parseArcadeState(press.data.stateBase64);
-  renderSolanaState(st);
-  if (st.wram[0] === 0x51) {
-    await runArcadeEd25519Signing(st.totalInsns, press.data.signature, 1_400_000);
-    return;
-  }
-  recordTx({
-    kind: 'input',
-    title: `${activeCart.title} · ${btnName}`,
-    signature: press.data.signature,
-    cu: 1_400_000,
-    insns: st.totalInsns,
-  });
-  const release = await arcadeStep({
-    slotPubkey,
-    cuLimit: 400_000,
-    frames: buildArcadeFrameBatch({ joypadMask: 0, framesPerTx: 1, maxInsns: 20000 }),
-  });
-  if (arcadeNeedsTopup(release.status, release.data)) {
-    handleArcadeNeedTopup(release.data?.error || 'Out of tx credits. Top up Competes… to keep playing.');
-    return;
-  }
-  if (!release.ok || release.data?.ok !== true) throw new Error(release.data?.error || `Arcade release failed (HTTP ${release.status})`);
-  applyArcadeStatus({ player: release.data.player });
-  st = parseArcadeState(release.data.stateBase64);
-  renderSolanaState(st);
-  if (st.wram[0] === 0x51) {
-    await runArcadeEd25519Signing(st.totalInsns, release.data.signature || press.data.signature, 400_000);
-    return;
-  }
-  recordTx({
-    kind: 'input',
-    title: `${activeCart.title} · ${btnName} release`,
-    signature: release.data.signature,
-    cu: 400_000,
-    insns: st.totalInsns,
-  });
-  pushTxRow({
-    title: `${activeCart.title} · ${btnName}`,
-    tag: 'CONFIRMED',
-    tagCls: 'tag-ok',
-    meta: `${st.totalInsns.toLocaleString()} insns`,
-    txSig: release.data.signature || press.data.signature,
-  });
-}
-
-async function runArcadeEd25519Signing(insnsStart, startSig, startCu = null) {
-  const slotPubkey = arcadeSlotPubkey;
-  const initialState = lastState;
-  if (!slotPubkey) throw new Error('No active Mainnet arcade slot.');
-  if (!initialState || !initialState.wram) throw new Error('Missing signing state.');
-  signingAbort = false;
-  setSigningVisual(true);
-  verifyBadge.textContent = 'Running on-chain signing';
-  verifyBadge.className = 'verify-badge';
-  sigHexEl.classList.add('prose');
-  sigHexEl.textContent = 'Computing RFC 8032 Ed25519 on-chain…';
-
-  signingRowEl = pushTxRow({
-    title: 'On-chain Ed25519 signing',
-    tag: 'SIGNING',
-    tagCls: 'tag-game',
-    meta: '1 tx confirmed · 1%',
-    txSig: startSig,
-    progress: 1,
-  });
-  recordTx({
-    kind: 'sign-start',
-    title: 'On-chain Ed25519 signing start',
-    signature: startSig,
-    cu: startCu,
-    insns: insnsStart,
-  });
-
-  const t0 = performance.now();
-  const MAX_CONCURRENT = 2;
-  let sentTxs = 1;
-  let nonce = 1;
-  let lastSig = startSig;
-  let cur = initialState;
-  let targetInsns = expectedSignInsns(activeCart?.id);
-  let landedInsns = Math.max(0, cur.totalInsns - insnsStart);
-  let queuedInsns = 0;
-  let burstError = null;
-  const inFlight = new Set();
-
-  const launchBurst = () => {
-    if (signingAbort || cur.wram[0] === 0xa1) return;
-    const burst = buildArcadeSignBurst({
-      landedInsns,
-      queuedInsns,
-      nonce,
-      targetInsns,
-      maxBurst: ARCADE_MAX_SIGN_BURST,
-    });
-    if (!burst.items.length) return;
-    nonce = burst.nextNonce;
-    queuedInsns += burst.burstInsns;
-    const promise = arcadeStep({ slotPubkey, signBurst: burst.items })
-      .then((res) => {
-        if (signingAbort) return;
-        if (arcadeNeedsTopup(res.status, res.data)) {
-          burstError = Object.assign(new Error(res.data?.error || 'Out of tx credits during signing.'), { needTopup: true });
-          signingAbort = true;
-          return;
-        }
-        if (!res.ok || res.data?.ok !== true) {
-          throw new Error(res.data?.error || `Signing burst failed (HTTP ${res.status})`);
-        }
-        applyArcadeStatus({ player: res.data.player });
-        const sigs = Array.isArray(res.data.signatures)
-          ? res.data.signatures.filter((s) => typeof s === 'string' && s)
-          : [];
-        sentTxs += sigs.length;
-        if (sigs.length) {
-          lastSig = sigs[sigs.length - 1];
-          recordTxs(sigs.map((signature) => ({
-            kind: 'sign',
-            title: 'On-chain Ed25519 sign batch',
-            signature,
-            cu: 1_400_000,
-            insns: burst.burstInsns,
-          })));
-        }
-        if (res.data.stateBase64) {
-          const next = parseArcadeState(res.data.stateBase64);
-          if (next.totalInsns >= cur.totalInsns || next.wram[0] === 0xa1) cur = next;
-          landedInsns = Math.max(0, cur.totalInsns - insnsStart);
-        }
-        if (cur.wram[0] !== 0xa1 && landedInsns >= targetInsns) {
-          targetInsns = landedInsns + ARCADE_SIGN_PER_IX_SAFE * 2;
-        }
-        const pct = Math.min(99, Math.round((landedInsns / targetInsns) * 100));
-        mStatus.textContent = `SIGNING ${pct}%`;
-        updateTxRow(signingRowEl, {
-          meta: `${sentTxs} txs · ${pct}%`,
-          txSig: lastSig,
-          progress: pct,
-        });
-      })
-      .catch((err) => {
-        if (!burstError) burstError = err;
-      })
-      .finally(() => {
-        queuedInsns = Math.max(0, queuedInsns - burst.burstInsns);
-        inFlight.delete(promise);
-      });
-    inFlight.add(promise);
-  };
-
-  try {
-    while (!signingAbort && cur.wram[0] !== 0xa1) {
-      while (!signingAbort && inFlight.size < MAX_CONCURRENT && cur.wram[0] !== 0xa1) {
-        const before = inFlight.size;
-        launchBurst();
-        if (inFlight.size === before) break;
+function startArcadeGameLoop() {
+  if (!arcadeRunActive || !arcadeSlotPubkey) return;
+  if (gameLoopActive) return;
+  gameLoopActive = true;
+  const epoch = ++gameLoopEpoch;
+  gameLoopPromise = runArcadeGameLoop(epoch)
+    .catch(async (err) => {
+      if (epoch !== gameLoopEpoch) return;
+      await abortArcadeRun(err);
+    })
+    .finally(() => {
+      if (epoch === gameLoopEpoch) {
+        gameLoopActive = false;
+        gameLoopPromise = null;
       }
-      if (burstError) break;
-      if (!inFlight.size) {
-        if (cur.wram[0] === 0xa1) break;
-        if (landedInsns >= targetInsns) {
-          targetInsns = landedInsns + ARCADE_SIGN_PER_IX_SAFE * 2;
-          continue;
-        }
-        break;
-      }
-      await Promise.race(inFlight);
-    }
-    if (inFlight.size) await Promise.all([...inFlight]);
-    if (burstError) {
-      if (burstError.needTopup) {
-        handleArcadeNeedTopup(burstError.message);
-        return;
-      }
-      throw burstError;
-    }
-    if (signingAbort) return;
-    if (cur.wram[0] !== 0xa1) throw new Error('Signing stalled before completion.');
-    const finalRes = await arcadeStep({
-      slotPubkey,
-      cuLimit: 400_000,
-      frames: buildArcadeFrameBatch({ joypadMask: 0, framesPerTx: 1, maxInsns: 25000 }),
     });
-    if (arcadeNeedsTopup(finalRes.status, finalRes.data)) {
-      handleArcadeNeedTopup(finalRes.data?.error || 'Out of tx credits.');
-      return;
-    }
-    if (!finalRes.ok || finalRes.data?.ok !== true) {
-      throw new Error(finalRes.data?.error || `Final frame failed (HTTP ${finalRes.status})`);
-    }
-    applyArcadeStatus({ player: finalRes.data.player });
-    const finalState = parseArcadeState(finalRes.data.stateBase64);
-    const finalSig = finalRes.data.signature;
-    const secs = ((performance.now() - t0) / 1000).toFixed(2);
-    renderSolanaState(finalState);
-    recordTx({
-      kind: 'sign',
-      title: 'On-chain Ed25519 final frame',
-      signature: finalSig,
-      cu: 400_000,
-      insns: finalState.totalInsns,
-    });
-    updateTxRow(signingRowEl, {
-      title: 'On-chain Ed25519 signed',
-      tag: 'SIGNED',
-      tagCls: 'tag-ok',
-      meta: `${sentTxs + 1} txs · ${secs}s`,
-      txSig: finalSig,
-      progress: 100,
-    });
-  } finally {
-    signingAbort = true;
-    setSigningVisual(false);
-    signingRowEl = null;
-  }
-}
-
-async function resumeArcadeAfterTopup() {
-  if (busy) return false;
-  arcadeWaitingToPlay = false;
-  const cart = activeCart || CARTRIDGES.find((c) => c.id === 'tetris') || CARTRIDGES[4];
-  liveSessionActive = true;
-  gamePaused = false;
-  arcadeSlotPubkey = null;
-  setModeSwitch('live');
-  hideSessionDrawer();
-  await selectCartridge(cart);
-  return true;
-}
-
-async function maybeResumeArcadeAfterTopup() {
-  if (!arcadeMode || !arcadePlayer?.canPlay) return false;
-  if (busy) {
-    try { await waitForIdle(15000); } catch { return false; }
-  }
-  return resumeArcadeAfterTopup();
-}
-
-async function checkArcadeTopup({ manual = false } = {}) {
-  if (arcadeTopupChecking || !arcadeMode) return null;
-  if (manual && !arcadePlayer?.senderWallet) {
-    setSessionMsg('Save your sending wallet first, then send SOL to Competes… and check again.', { highlight: true });
-    return null;
-  }
-  arcadeTopupChecking = true;
-  try {
-    const r = await arcadeApi('check-topup', { method: 'POST', body: {} });
-    if (!r.ok || r.data?.ok !== true) {
-      if (manual) setSessionMsg(r.data?.error || `Deposit check failed (HTTP ${r.status}).`, { highlight: true });
-      return null;
-    }
-    const d = r.data;
-    applyArcadeStatus({ player: d.player });
-    const newlyTxs = Number(d.newlyCreditedTxs || 0);
-    const newlyLamports = Number(d.newlyCreditedLamports || 0);
-    const matched = Array.isArray(d.matchedSigs) ? d.matchedSigs.filter((sig) => typeof sig === 'string' && sig) : [];
-    if (newlyTxs > 0) {
-      const creditMsg = `+${newlyTxs.toLocaleString()} tx credits added!`;
-      if (matched.length) {
-        recordTxs(matched.map((signature) => ({
-          kind: 'topup',
-          title: `Arcade top-up +${newlyTxs.toLocaleString()} tx credits`,
-          signature,
-        })));
-      }
-      const solText = newlyLamports > 0 ? `${solAmount(newlyLamports, 4)} SOL · ` : '';
-      pushTxRow({
-        title: creditMsg,
-        tag: 'CREDITED',
-        tagCls: 'tag-ok',
-        meta: `${solText}${matched.length} tx${matched.length === 1 ? '' : 's'} matched`,
-        txSig: matched[matched.length - 1] || null,
-      });
-      updateArcadeDrawer();
-      updateModeLabels();
-      setSessionMsg(creditMsg, { ok: true });
-      if (arcadeWaitingToPlay) await maybeResumeArcadeAfterTopup();
-    } else if (manual) {
-      setSessionMsg('No new deposit found yet. Send SOL to Competes… and we\'ll credit it automatically.', { highlight: false });
-    }
-    return d;
-  } catch (err) {
-    if (manual) setSessionMsg(err?.message || String(err), { highlight: true });
-    return null;
-  } finally {
-    arcadeTopupChecking = false;
-  }
 }
 
 function renderLeaderboardError(message) {
@@ -1814,7 +1564,7 @@ function renderLeaderboard(entries) {
   leaderboardRows.textContent = '';
   if (!entries.length) {
     leaderboardEmpty.hidden = false;
-    leaderboardEmpty.textContent = 'No verified runs yet. Play your free attempt on Mainnet to claim #1.';
+    leaderboardEmpty.textContent = 'No verified runs yet. Play your free run on Mainnet to claim #1.';
     return;
   }
   leaderboardEmpty.hidden = true;
@@ -1892,27 +1642,6 @@ async function loadLeaderboard() {
   }
 }
 
-function openLeaderboardModal() {
-  if (!leaderboardModal || !leaderboardModal.hidden) return;
-  heldGameMask = 0;
-  tapGameMask = 0;
-  leaderboardModal.hidden = false;
-  requestAnimationFrame(() => leaderboardModal.classList.add('open'));
-  document.body.classList.add('modal-open');
-  closeLeaderboardBtn.focus({ preventScroll: true });
-  loadLeaderboard();
-}
-
-function closeLeaderboardModal() {
-  if (!leaderboardModal || leaderboardModal.hidden) return;
-  leaderboardModal.classList.remove('open');
-  if (proofsModal.hidden) document.body.classList.remove('modal-open');
-  setTimeout(() => {
-    if (!leaderboardModal.classList.contains('open')) leaderboardModal.hidden = true;
-  }, 200);
-  openLeaderboardBtn.focus({ preventScroll: true });
-}
-
 async function walletMatchesSender(detected, senderWallet) {
   if (!detected?.provider) return false;
   let pk = detected.provider.publicKey?.toBase58?.() || null;
@@ -1927,671 +1656,125 @@ async function walletMatchesSender(detected, senderWallet) {
   return pk === senderWallet;
 }
 
-// ---------------------------------------------------------------------------
-// Mode 2: Live Mainnet Session
-// ---------------------------------------------------------------------------
-async function ensureSessionKeypairs() {
-  if (!sessionKp) {
-    const saved = localStorage.getItem(STORAGE_KP_KEY);
-    if (saved) {
-      try {
-        sessionKp = await importKeypairFromJwk(JSON.parse(saved));
-      } catch {
-        throw new Error('Stored session key could not be read. It was left untouched to avoid losing any funds — export/back up the value of leangb_solana_session_jwk_v1 or clear it explicitly to generate a new session.');
-      }
-    } else {
-      sessionKp = await generateKeypair();
-      localStorage.setItem(STORAGE_KP_KEY, JSON.stringify(sessionKp.jwk));
-      localStorage.removeItem(STORAGE_WALLET_KEY);
-      connectedWalletPubkey = null;
+function startArcadeViewPolling() {
+  if (arcadeViewTimer) return;
+  arcadeViewTimer = setInterval(() => {
+    if (currentView !== 'tetris') return;
+    refreshTetrisViewData({ silent: true });
+  }, 15000);
+}
+
+function stopArcadeViewPolling() {
+  if (arcadeViewTimer) {
+    clearInterval(arcadeViewTimer);
+    arcadeViewTimer = null;
+  }
+}
+
+function refreshTetrisViewData({ silent = false } = {}) {
+  if (arcadeRefreshInFlight) return arcadeRefreshInFlight;
+  arcadeRefreshInFlight = (async () => {
+    const [statusRes] = await Promise.all([
+      refreshArcadeStatus().then(() => ({ ok: true })).catch((err) => ({ ok: false, err })),
+      loadLeaderboard().catch(() => {}),
+    ]);
+    if (!statusRes.ok && !silent && currentView === 'tetris') {
+      setTetrisMsg(statusRes.err?.message || 'Could not reach the Mainnet arcade. Retrying automatically…', { highlight: true });
     }
-  }
-  if (!stateKp) {
-    const savedSt = localStorage.getItem(STORAGE_STATE_KEY);
-    if (savedSt) {
-      try {
-        stateKp = await importKeypairFromJwk(JSON.parse(savedSt));
-      } catch {
-        throw new Error('Stored state key could not be read. It was left untouched to avoid orphaning a funded StateAcct — export/back up leangb_solana_state_jwk_v1 or clear it explicitly to generate a new one.');
-      }
-    } else {
-      stateKp = await generateKeypair();
-      localStorage.setItem(STORAGE_STATE_KEY, JSON.stringify(stateKp.jwk));
-    }
-  }
-  if (!connectedWalletPubkey) connectedWalletPubkey = localStorage.getItem(STORAGE_WALLET_KEY);
-  sessionPubkeyEl.textContent = sessionKp.pubkey;
+    return statusRes;
+  })().finally(() => { arcadeRefreshInFlight = null; });
+  return arcadeRefreshInFlight;
 }
 
-async function ensureStateRent() {
-  if (stateRentLamports == null) {
-    stateRentLamports = await rpc.getMinimumBalanceForRentExemption(COMPACT_STATE_SIZE);
-  }
-  return stateRentLamports;
+function applyViewChrome(view) {
+  const isTetris = view === 'tetris';
+  viewSwitchBtn.dataset.view = isTetris ? 'tetris' : 'signatures';
+  viewSwitchBtn.setAttribute('aria-checked', String(isTetris));
+  viewSwitchBtn.setAttribute('aria-label', isTetris ? 'Switch to Signatures view' : 'Switch to Tetris view');
+  sigLeftCol.hidden = isTetris;
+  sigRightCol.hidden = isTetris;
+  tetrisLeftCol.hidden = !isTetris;
+  tetrisRightCol.hidden = !isTetris;
+  openProofsBtn.hidden = isTetris;
+  dockCabinetsBadge.hidden = !isTetris;
+  updateDockCabinetsBadge();
 }
 
-function fundingLamports() {
-  return (stateRentLamports ?? 0) + FUNDING_FEE_BUFFER_LAMPORTS;
+function syncViewHash(view) {
+  try {
+    const url = new URL(location.href);
+    url.searchParams.delete('view');
+    url.hash = view === 'tetris' ? 'tetris' : '';
+    history.replaceState(null, '', url);
+  } catch { /* ignore */ }
 }
 
-function fundingMinLamports() {
-  return (stateRentLamports ?? 0) + FUNDING_MIN_BUFFER_LAMPORTS;
-}
-
-function solAmount(lamports, digits = 4) {
-  return (lamports / 1e9).toFixed(digits).replace(/\.?0+$/, '');
-}
-
-function noWalletMsg() {
-  const amount = stateRentLamports != null ? `~${solAmount(fundingLamports(), 4)} SOL` : 'the required SOL amount';
-  return `No Solana wallet extension found. This session wallet is stored only in this browser — clearing browser data loses it and any SOL sent to it. Use Backup session to save a private-key backup file, send ${amount} to the session address above, then enter a refund address above before using Close & Reclaim.`;
-}
-
-function updateFundingUI(detected) {
-  if (sessionRentNote && stateRentLamports != null) {
-    sessionRentNote.textContent = `~${solAmount(stateRentLamports, 4)} SOL refundable rent`;
-  }
-  if (!fundWalletBtn) return;
-  const exact = stateRentLamports != null ? solAmount(fundingLamports(), 4) : null;
-  const label = stateRentLamports != null ? solAmount(fundingLamports(), 3) : null;
-  if (detected) {
-    fundWalletBtn.textContent = label ? `Fund ${label} SOL via ${detected.name}` : `Fund session wallet via ${detected.name}`;
-    fundWalletBtn.title = exact
-      ? `Connect ${detected.name}, sign twice to derive this browser's session keys, then approve ${exact} SOL funding`
-      : "Connect a Solana wallet, sign twice to derive this browser's session keys, then approve the session funding transfer";
+async function enterTetrisView() {
+  await haltGameLoop();
+  heldGameMask = 0;
+  tapGameMask = 0;
+  gameRowEl = null;
+  localGb = null;
+  activeCart = TETRIS_CART;
+  activeRomPubkey = deployment?.roms?.tetris?.pubkey || null;
+  downloadRomBtn.hidden = true;
+  mPageLabel.textContent = 'Frame';
+  gameHelp.hidden = false;
+  if (arcadeRunActive && arcadeSlotPubkey) {
+    updateTetrisLiveMetrics();
+    updateTetrisUI();
+    startArcadeGameLoop();
   } else {
-    fundWalletBtn.textContent = label ? `Fund ${label} SOL manually` : 'Fund session wallet';
-    fundWalletBtn.title = exact
-      ? `No wallet extension found — send ${exact} SOL to the session address above, then use Refresh balance & boot`
-      : 'No wallet extension found — send the session rent plus fee amount to the session address above';
+    arcadeGameOverInfo = null;
+    updateTetrisUI();
+    drawTetrisAttract();
   }
+  startArcadeViewPolling();
+  refreshTetrisViewData()
+    .then(() => {
+      if (currentView === 'tetris' && !arcadeRunActive && !arcadeGameOverInfo) drawTetrisAttract();
+    })
+    .catch(() => {});
 }
 
-async function refreshSessionBalance() {
-  await ensureSessionKeypairs();
-  const lamports = await rpc.getBalance(sessionKp.pubkey);
-  const sol = lamports / 1e9;
-  sessionBalanceEl.textContent = `${sol.toFixed(4)} SOL`;
-  if (stateRentLamports == null) {
-    try { await ensureStateRent(); } catch { /* keep neutral tag when rent is unavailable */ }
-  }
-  sessionBalanceEl.className = stateRentLamports != null && lamports >= fundingMinLamports() ? 'tag tag-ok' : 'tag';
-  return lamports;
-}
-
-async function ensureOnChainStateAccount() {
-  const existing = await rpc.getAccountBytes(stateKp.pubkey);
-  if (existing && existing.length >= COMPACT_STATE_SIZE) return false;
-  const rent = await ensureStateRent();
-  const bal = await rpc.getBalance(sessionKp.pubkey);
-  if (bal < rent + 500_000) {
-    throw new Error(`Need at least ${solAmount(rent + 500_000, 4)} SOL in session wallet (have ${solAmount(bal, 4)} SOL)`);
-  }
-  sessionMsg.textContent = 'Creating personal StateAcct on Solana…';
-  const sig = await rpc.sendAndConfirm(
-    sessionKp,
-    [stateKp],
-    [createAccountIx(sessionKp.pubkey, stateKp.pubkey, rent, COMPACT_STATE_SIZE, deployment.programId)],
-    { cuLimit: 100_000 },
-  );
-  recordTx({ kind: 'init', title: 'Create StateAcct', signature: sig, cu: 100_000 });
-  return true;
-}
-
-async function activateLiveSession() {
-  try {
-    busy = true;
-    await verifyRpcTrust();
-    const detected = detectBrowserWallet();
-    if (detected && !sessionKp && !localStorage.getItem(STORAGE_KP_KEY)) {
-      sessionMsg.textContent = `Connect ${detected.name} to derive your recoverable session wallet (2 signatures).`;
-      return;
-    }
-    await ensureSessionKeypairs();
-    const bal = await refreshSessionBalance();
-    await ensureStateRent();
-    const existing = await rpc.getAccountBytes(stateKp.pubkey);
-    if (!existing && bal < fundingMinLamports()) {
-      sessionMsg.textContent = `Fund ${shortPk(sessionKp.pubkey)} with ≥${solAmount(fundingMinLamports(), 4)} ${deployment.cluster} SOL, then click Refresh & Boot.`;
-      setModeSwitch('sim');
-      return;
-    }
-
-    await ensureOnChainStateAccount();
-    liveSessionActive = true;
-    setModeSwitch('live');
-    closeSessionBtn.hidden = false;
-    hideSessionDrawer();
-    sessionMsg.textContent = sessionNotice;
-
-    if (activeCart) await bootCurrentCartridgeOnChain();
-  } catch (err) {
-    sessionMsg.textContent = err.message || String(err);
-  } finally {
-    busy = false;
-  }
-}
-
-async function bootCurrentCartridgeOnChain() {
-  const prog = deployment.programId;
-  const rom = activeRomPubkey;
-  const bootJoy = activeRomEntry()?.bootJoy ?? 0;
-  const sig = await rpc.sendAndConfirm(
-    sessionKp,
-    [],
-    [
-      initIx(prog, rom, stateKp.pubkey),
-      stepFrameIx(prog, rom, stateKp.pubkey, bootJoy, 25000, 1),
-    ],
-    { cuLimit: 1_200_000 },
-  );
-  const raw = await rpc.getAccountBytes(stateKp.pubkey);
-  const st = parseStateAccount(raw);
-  const bootCu = deployment.roms[activeCart.id]?.bootCu ?? null;
-  renderSolanaState(st, { cu: bootCu });
-  recordTx({
-    kind: 'boot',
-    title: `Boot ${activeCart.title}`,
-    signature: sig,
-    cu: bootCu,
-    insns: st.totalInsns,
-    frame: activeCart.mode === 'game' ? st.frameCount : null,
-  });
-  pushTxRow({
-    title: `Boot ${activeCart.title}`,
-    tag: 'CONFIRMED',
-    tagCls: activeCart.mode === 'game' ? 'tag-game' : 'tag-ok',
-    meta: `${bootCu ? `${bootCu.toLocaleString()} CU · ` : ''}${st.totalInsns.toLocaleString()} insns`,
-    txSig: sig,
-  });
-  await refreshSessionBalance();
-  if (activeCart.mode === 'game') startGameLoop();
-}
-
-async function sendOnChainButton(bit) {
-  const prog = deployment.programId;
-  const rom = activeRomPubkey;
-  const btnName = BTN_LABEL[bit] || 'Input';
-
-  const sig = await rpc.sendAndConfirm(
-    sessionKp,
-    [],
-    [stepFrameIx(prog, rom, stateKp.pubkey, bit, 30000, 1)],
-    { cuLimit: 1_400_000 },
-  );
-  let st = parseStateAccount(await rpc.getAccountBytes(stateKp.pubkey));
-  renderSolanaState(st);
-
-  if (st.wram[0] === 0x51) {
-    await runOnChainEd25519Signing(st.totalInsns, sig, 1_400_000);
+async function enterSignaturesView() {
+  stopArcadeViewPolling();
+  stopArcadeTopupPolling();
+  await haltGameLoop();
+  heldGameMask = 0;
+  tapGameMask = 0;
+  gameRowEl = null;
+  if (sigCart) {
+    await selectSignatureCart(sigCart);
     return;
   }
-  recordTx({
-    kind: 'input',
-    title: `${activeCart.title} · ${btnName}`,
-    signature: sig,
-    cu: 1_400_000,
-    insns: st.totalInsns,
-  });
+  activeCart = null;
+  activeRomPubkey = null;
+  lastState = null;
+  localGb = null;
+  downloadRomBtn.hidden = true;
+  gameHelp.hidden = true;
+  sigBlock.hidden = true;
+  hideScrubStrip();
+  mStatus.textContent = 'STANDBY';
+  mStatus.className = 'metric-v';
+  mPageLabel.textContent = 'Page';
+  mPage.textContent = '-';
+  mCu.textContent = '-';
+  drawHomeScreen();
+}
 
-  const relSig = await rpc.sendAndConfirm(
-    sessionKp,
-    [],
-    [stepFrameIx(prog, rom, stateKp.pubkey, 0, 20000, 1)],
-    { cuLimit: 400_000 },
-  );
-  st = parseStateAccount(await rpc.getAccountBytes(stateKp.pubkey));
-  renderSolanaState(st);
-  if (st.wram[0] === 0x51) {
-    await runOnChainEd25519Signing(st.totalInsns, relSig || sig, 400_000);
-    return;
+async function switchView(next, { initial = false } = {}) {
+  const view = next === 'tetris' ? 'tetris' : 'signatures';
+  if (!initial && view === currentView) return;
+  currentView = view;
+  if (!initial) syncViewHash(view);
+  applyViewChrome(view);
+  if (view === 'tetris') {
+    await enterTetrisView();
+  } else {
+    await enterSignaturesView();
   }
-  recordTx({
-    kind: 'input',
-    title: `${activeCart.title} · ${btnName} release`,
-    signature: relSig,
-    cu: 400_000,
-    insns: st.totalInsns,
-  });
-  pushTxRow({
-    title: `${activeCart.title} · ${btnName}`,
-    tag: 'CONFIRMED',
-    tagCls: 'tag-ok',
-    meta: `${st.totalInsns.toLocaleString()} insns`,
-    txSig: relSig || sig,
-  });
-}
-
-async function runOnChainEd25519Signing(insnsStart, startSig, startCu = null) {
-  signingAbort = false;
-  setSigningVisual(true);
-  verifyBadge.textContent = 'Running ~170 live txs';
-  verifyBadge.className = 'verify-badge';
-  sigHexEl.textContent = 'Computing RFC 8032 Ed25519 on-chain…';
-
-  // Collapse the entire ~170-tx pipelined signing stream into ONE live updating row
-  signingRowEl = pushTxRow({
-    title: 'On-chain Ed25519 signing',
-    tag: 'SIGNING',
-    tagCls: 'tag-game',
-    meta: '1 tx confirmed · 1%',
-    txSig: startSig,
-    progress: 1,
-  });
-  recordTx({
-    kind: 'sign-start',
-    title: 'On-chain Ed25519 signing start',
-    signature: startSig,
-    cu: startCu,
-    insns: insnsStart,
-  });
-
-  const t0 = performance.now();
-  const prog = deployment.programId;
-  const rom = activeRomPubkey;
-  const isPublicDevnet = rpc.url.includes('api.devnet.solana.com');
-  const isLocalRpc = /^https?:\/\/(127\.0\.0\.1|localhost)(:|\/|$)/.test(rpc.url);
-  const maxInFlight = isPublicDevnet ? 6 : (isLocalRpc ? 40 : 28);
-  const sendBurst = isPublicDevnet ? 1 : (isLocalRpc ? 16 : 8);
-  const sendStaggerMs = isPublicDevnet ? 560 : (isLocalRpc ? 0 : 8);
-  const pollMs = isPublicDevnet ? 250 : 60;
-  const okProcessed = new Set(['processed', 'confirmed', 'finalized']);
-
-  let sentTxs = 1;
-  let nonce = 1;
-  let lastSig = startSig;
-
-  try {
-    let cur = parseStateAccount(await rpc.getAccountBytes(stateKp.pubkey, 'processed'));
-    let targetInsns = expectedSignInsns(activeCart?.id);
-    let landedInsns = Math.max(0, cur.totalInsns - insnsStart);
-    const inFlight = [];
-
-    const sumInFlightInsns = () => {
-      let s = 0;
-      for (let i = 0; i < inFlight.length; i++) s += inFlight[i].insns;
-      return s;
-    };
-
-    while (!signingAbort && cur.wram[0] !== 0xa1) {
-      if (sentTxs > 600) throw new Error('Signing exceeded 600 txs');
-
-      // Keep the validator banking stage continuously fed with 2-ix transactions
-      while (!signingAbort && inFlight.length < maxInFlight && (landedInsns + sumInFlightInsns()) < targetInsns) {
-        const slotsFree = maxInFlight - inFlight.length;
-        const burst = Math.min(sendBurst, slotsFree);
-        const bh = await rpc.getLatestBlockhash(true);
-        let queuedEnd = landedInsns + sumInFlightInsns();
-        const specs = [];
-        for (let i = 0; i < burst && queuedEnd < targetInsns; i++) {
-          const perIx = pickSignPerIxInsns(landedInsns, queuedEnd);
-          const ix0Insns = perIx + ((nonce + i) & 0xff);
-          const txInsns = ix0Insns + perIx;
-          const ixs = [
-            setComputeUnitLimitIx(1_400_000),
-            stepFrameIx(prog, rom, stateKp.pubkey, 0, ix0Insns, 0),
-            stepFrameIx(prog, rom, stateKp.pubkey, 0, perIx, 0),
-          ];
-          specs.push({ txInsns, ixs });
-          queuedEnd += txInsns;
-        }
-        if (!specs.length) break;
-        nonce += specs.length;
-
-        const signedBatch = await Promise.all(
-          specs.map((sp) => signLegacyTx(sessionKp, [], bh, sp.ixs)),
-        );
-        const sentBatch = await Promise.all(
-          signedBatch.map(async (signed, idx) => {
-            if (sendStaggerMs > 0 && idx > 0) {
-              await new Promise((r) => setTimeout(r, idx * sendStaggerMs));
-            }
-            const sig = await rpc.call('sendTransaction', [signed.b64, { encoding: 'base64', skipPreflight: true }]);
-            return {
-              sig,
-              b64: signed.b64,
-              insns: specs[idx].txInsns,
-              sentAt: Date.now(),
-              lastSendAt: Date.now(),
-              entry: { kind: 'sign', title: 'On-chain Ed25519 sign batch', signature: sig, cu: 1_400_000, insns: specs[idx].txInsns },
-            };
-          }),
-        );
-        inFlight.push(...sentBatch);
-      }
-
-      if (signingAbort) break;
-
-      if (inFlight.length > 0) {
-        const statuses = (await rpc.call('getSignatureStatuses', [inFlight.map((x) => x.sig)])).value;
-        const now = Date.now();
-        const newlyConfirmed = [];
-        let writeIdx = 0;
-        let evicted = false;
-        for (let i = 0; i < inFlight.length; i++) {
-          const item = inFlight[i];
-          const v = statuses[i];
-          if (v && okProcessed.has(v.confirmationStatus)) {
-            if (v.err) throw new Error(`Tx ${item.sig} failed: ${JSON.stringify(v.err)}`);
-            landedInsns += item.insns;
-            sentTxs++;
-            lastSig = item.sig;
-            newlyConfirmed.push(item.entry);
-            continue;
-          }
-          if (now - item.sentAt >= 15000) {
-            evicted = true;
-            rpc._cachedBh = null;
-            continue;
-          }
-          if (now - item.lastSendAt >= 2200) {
-            item.lastSendAt = now;
-            rpc.call('sendTransaction', [item.b64, { encoding: 'base64', skipPreflight: true }]).catch(() => {});
-          }
-          inFlight[writeIdx++] = item;
-        }
-        inFlight.length = writeIdx;
-
-        if (newlyConfirmed.length > 0) {
-          recordTxs(newlyConfirmed);
-          const pct = Math.min(99, Math.round((landedInsns / targetInsns) * 100));
-          mStatus.textContent = `SIGNING ${pct}%`;
-          updateTxRow(signingRowEl, {
-            meta: `${sentTxs} txs · ${pct}%`,
-            txSig: lastSig,
-            progress: pct,
-          });
-        }
-
-        if (evicted && inFlight.length === 0) {
-          cur = parseStateAccount(await rpc.getAccountBytes(stateKp.pubkey, 'processed'));
-          landedInsns = Math.max(0, cur.totalInsns - insnsStart);
-          continue;
-        }
-
-        if (newlyConfirmed.length === 0 && inFlight.length > 0) {
-          await new Promise((r) => setTimeout(r, pollMs));
-        }
-      }
-
-      if (inFlight.length === 0) {
-        cur = parseStateAccount(await rpc.getAccountBytes(stateKp.pubkey, 'processed'));
-        if (cur.wram[0] === 0xa1) break;
-        landedInsns = Math.max(0, cur.totalInsns - insnsStart);
-        if (landedInsns >= targetInsns) {
-          targetInsns = landedInsns + ONCHAIN_SIGN_PER_IX_SAFE * 2;
-        }
-      }
-    }
-
-    if (!signingAbort) {
-      const finalSig = await rpc.sendAndConfirm(
-        sessionKp,
-        [],
-        [stepFrameIx(prog, rom, stateKp.pubkey, 0, 25000, 1)],
-        { cuLimit: 400_000, commitment: 'confirmed' },
-      );
-      const finalState = parseStateAccount(await rpc.getAccountBytes(stateKp.pubkey, 'confirmed'));
-      const secs = ((performance.now() - t0) / 1000).toFixed(2);
-      renderSolanaState(finalState);
-      recordTx({
-        kind: 'sign',
-        title: 'On-chain Ed25519 final frame',
-        signature: finalSig,
-        cu: 400_000,
-        insns: finalState.totalInsns,
-      });
-      updateTxRow(signingRowEl, {
-        title: 'On-chain Ed25519 signed',
-        tag: 'SIGNED',
-        tagCls: 'tag-ok',
-        meta: `${sentTxs + 1} txs · ${secs}s`,
-        txSig: finalSig,
-        progress: 100,
-      });
-    }
-  } finally {
-    setSigningVisual(false);
-    signingRowEl = null;
-    await refreshSessionBalance();
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Continuous Game Loop (Space Invaders)
-// ---------------------------------------------------------------------------
-function updateGameControlUI() {
-  const isGame = activeCart?.mode === 'game';
-  gameControls.hidden = !isGame;
-  if (!isGame) return;
-  gamePauseBtn.textContent = gamePaused ? 'Play' : 'Pause';
-  gamePauseBtn.classList.toggle('btn-primary', gamePaused);
-}
-
-function handleGameHold(name, down) {
-  if (!GAME_HOLD_KEYS.has(name)) return;
-  const bit = BTN_MAP[name];
-  if (!bit) return;
-  if (down) {
-    // Start/Select are pulse-only so holding the key (OS key-repeat) keeps re-tapping them —
-    // lets players get past Tetris title/input gates without having to time a single press.
-    if (name !== 'start' && name !== 'select') heldGameMask |= bit;
-    tapGameMask |= bit;
-    if (!gamePaused) startGameLoop();
-  } else if (name !== 'start' && name !== 'select') {
-    heldGameMask &= ~bit;
-  }
-}
-
-function stopGameLoop() {
-  gameLoopEpoch++;
-  gameLoopActive = false;
-  updateGameControlUI();
-}
-
-async function haltGameLoop() {
-  const pending = gameLoopPromise;
-  stopGameLoop();
-  if (pending) await pending.catch(() => {});
-}
-
-async function runSimGameLoop(epoch) {
-  const title = activeCart.title;
-  if (!localGb) return;
-  if (!gameRowEl) {
-    gameRowEl = pushTxRow({
-      title: `${title} · 60 FPS (sim)`,
-      tag: 'SIM',
-      tagCls: 'tag-game',
-      meta: 'Continuous local 60 FPS · switch to Mainnet for live Solana txs',
-      addr: activeRomPubkey,
-    });
-  }
-  // Fixed-timestep accumulator: game time stays at 60 Hz on 30/60/120/144 Hz displays,
-  // catching up to 4 frames per paint if the browser stutters; renders once per paint.
-  let lastTickAt = performance.now();
-  let pendingMs = 0;
-  let uiCounter = 0;
-  await new Promise((resolve) => {
-    function tick(now) {
-      if (epoch !== gameLoopEpoch || !gameLoopActive || gamePaused || !localGb) {
-        resolve();
-        return;
-      }
-      pendingMs += Math.min(now - lastTickAt, 250);
-      lastTickAt = now;
-      let steps = 0;
-      while (pendingMs >= LOCAL_GAME_FRAME_MS && steps < 4) {
-        const mask = heldGameMask | tapGameMask;
-        tapGameMask = 0;
-        pendingMs -= LOCAL_GAME_FRAME_MS;
-        steps++;
-        localGb.stepFrame(mask, 25000, pendingMs < LOCAL_GAME_FRAME_MS || steps === 4 ? 1 : 0);
-      }
-      if (steps === 4) pendingMs = 0;
-      if (steps > 0) {
-        const st = parseStateAccount(localGb.state);
-        renderSolanaState(st);
-        if (++uiCounter % 20 === 0) {
-          updateTxRow(gameRowEl, {
-            title: `${title} · Frame ${st.frameCount} (sim)`,
-            tag: 'SIM',
-            tagCls: 'tag-game',
-            meta: `60 FPS local · ${st.totalInsns.toLocaleString()} insns`,
-          });
-        }
-      }
-      requestAnimationFrame(tick);
-    }
-    requestAnimationFrame(tick);
-  });
-}
-
-async function runOnChainGameLoop(epoch) {
-  const prog = deployment.programId;
-  const rom = activeRomPubkey;
-  const title = activeCart.title;
-  if (!gameRowEl) {
-    gameRowEl = pushTxRow({
-      title: `${title} · Frame ${lastState?.frameCount ?? 0}`,
-      tag: 'LIVE',
-      tagCls: 'tag-game',
-      meta: 'Continuous on-chain play',
-      addr: rom,
-    });
-  }
-  let tickNonce = 0;
-  const gameCfg = activeCart.onchain || {};
-  const frameInsns = gameCfg.maxInsns ?? 17000;
-  const txCuLimit = gameCfg.cuLimit ?? 800_000;
-  const maxFramesPerTx = Math.max(1, gameCfg.framesPerTx ?? ONCHAIN_GAME_FRAMES_PER_TX);
-  let framesPerTx = Math.min(2, maxFramesPerTx);
-  let safeCeiling = maxFramesPerTx;
-  let steadyAtCeiling = 0;
-  while (epoch === gameLoopEpoch && gameLoopActive && !gamePaused) {
-    // Consume the tap bits for this batch; a CU overflow restores them so the tap is retried,
-    // and a tap pressed while the batch is in flight stays queued for the next batch.
-    const sentTap = tapGameMask;
-    tapGameMask = 0;
-    const mask = heldGameMask | sentTap;
-    const prevFrame = lastState?.frameCount ?? 0;
-    const ixs = [];
-    const nonce = tickNonce++ & 0xff;
-    for (let i = 0; i < framesPerTx; i++) {
-      const isLast = i === framesPerTx - 1;
-      ixs.push(stepFrameIx(prog, rom, stateKp.pubkey, mask, frameInsns + (i === 0 ? nonce : 0), isLast ? 1 : 0));
-    }
-    const lastStepMaxInsns = frameInsns + (framesPerTx === 1 ? nonce : 0);
-    let sig;
-    try {
-      sig = await rpc.sendAndConfirm(sessionKp, [], ixs, {
-        cuLimit: txCuLimit,
-        skipPreflight: framesPerTx <= 2,
-        commitment: 'processed',
-        reuseBlockhash: true,
-        timeoutMs: 15000,
-      });
-    } catch (err) {
-      // One dropped frame batch must not end the game: refresh the blockhash and send the next batch.
-      if (err instanceof ConfirmTimeoutError) continue;
-      const msg = err instanceof Error ? err.message : '';
-      const isCuOverflow = msg.includes('ProgramFailedToComplete')
-        || msg.includes('Program failed to complete')
-        || msg.includes('exceeded CUs')
-        || msg.includes('ComputationalBudgetExceeded');
-      if (framesPerTx > 1 && isCuOverflow) {
-        // A batch blew the compute budget: remember ceiling and step back cleanly
-        // with the same mask (the failed tx rolled back, so the tap must not be lost).
-        safeCeiling = Math.max(1, framesPerTx - 1);
-        framesPerTx = Math.max(1, framesPerTx - 2);
-        steadyAtCeiling = 0;
-        tapGameMask |= sentTap;
-        continue;
-      }
-      throw err;
-    }
-    if (epoch !== gameLoopEpoch) {
-      return;
-    }
-    const st = parseStateAccount(await rpc.getAccountBytes(stateKp.pubkey, 'processed'));
-    // A batch finished light/VBlank-early iff the last frame HALT-fast-forwarded or stopped short
-    // of its instruction ceiling (VBlank ISR RETI leaves r9 > 0 at ~16,520..16,780 < 16,920).
-    if (st.haltFf === 1 || st.lastInsns < lastStepMaxInsns - 80) {
-      if (framesPerTx < safeCeiling) {
-        framesPerTx = Math.min(safeCeiling, framesPerTx < 4 ? framesPerTx * 2 : framesPerTx + 2);
-      } else if (safeCeiling < maxFramesPerTx && ++steadyAtCeiling >= 12) {
-        steadyAtCeiling = 0;
-        safeCeiling = Math.min(maxFramesPerTx, safeCeiling + 1);
-      }
-    }
-    recordTx({
-      kind: 'game',
-      title: `${title} · frames ${prevFrame + 1}–${st.frameCount}`,
-      signature: sig,
-      cu: txCuLimit,
-      insns: st.totalInsns,
-      frame: st.frameCount,
-      frameFrom: prevFrame + 1,
-    });
-    if (epoch !== gameLoopEpoch) {
-      return;
-    }
-    renderSolanaState(st);
-    updateTxRow(gameRowEl, {
-      title: `${title} · Frame ${st.frameCount}`,
-      tag: 'LIVE',
-      tagCls: 'tag-game',
-      meta: `${st.lastInsns.toLocaleString()} insns · ${framesPerTx} frames/tx`,
-      txSig: sig,
-    });
-  }
-}
-
-async function runGameLoop(epoch) {
-  try {
-    if (liveSessionActive) {
-      if (arcadeMode) await runArcadeGameLoop(epoch);
-      else await runOnChainGameLoop(epoch);
-    } else {
-      await runSimGameLoop(epoch);
-    }
-  } catch (err) {
-    if (epoch !== gameLoopEpoch) return;
-    pushTxRow({
-      title: 'Game loop error',
-      tag: 'ERROR',
-      tagCls: 'tag-danger',
-      meta: err.message || String(err),
-    });
-  } finally {
-    if (epoch === gameLoopEpoch) {
-      gameLoopActive = false;
-      gameLoopPromise = null;
-      updateGameControlUI();
-    }
-  }
-}
-
-function startGameLoop() {
-  if (!activeCart || activeCart.mode !== 'game') return;
-  if (arcadeMode && liveSessionActive && !arcadeSlotPubkey) {
-    gamePaused = true;
-    updateGameControlUI();
-    if (arcadePlayer?.canPlay) {
-      resumeArcadeAfterTopup().catch(() => {});
-    } else {
-      arcadeWaitingToPlay = true;
-      showSessionDrawer();
-      setSessionMsg('Top up Competes… to keep playing.', { highlight: true });
-    }
-    return;
-  }
-  if (gamePaused || gameLoopActive) return;
-  if (!deployment || !activeRomPubkey) return;
-  gameLoopActive = true;
-  const epoch = ++gameLoopEpoch;
-  updateGameControlUI();
-  gameLoopPromise = runGameLoop(epoch);
 }
 
 // ---------------------------------------------------------------------------
@@ -2608,39 +1791,26 @@ function playCartridgeInsertFor(cart, sourceBtn = null) {
   viewer.playCartridgeInsert(cart.id, fromRect ? { fromRect } : {});
 }
 
-async function selectCartridge(cart, sourceBtn = null) {
-  if (busy) return;
+async function selectSignatureCart(cart, sourceBtn = null) {
+  if (busy || currentView !== 'signatures' || !cart) return;
   busy = true;
-  let bootOk = false;
   const prevCartId = activeCart?.id ?? null;
   try {
-    await haltGameLoop();
     heldGameMask = 0;
     tapGameMask = 0;
-    gamePaused = false;
     gameRowEl = null;
     signingAbort = true;
+    sigCart = cart;
     activeCart = cart;
     activeRomPubkey = deployment.roms[cart.id]?.pubkey;
     downloadRomBtn.hidden = !activeRomPubkey;
     localGb = null;
-    applyCartridgeModeUI(cart);
+    applySignatureCartUI(cart);
     syncCartSelection();
-    // Only animate an actual cartridge change triggered from a cart card; mode toggles,
-    // boot refreshes and re-selecting the active cart must not replay the insertion.
+    // Only animate an actual cartridge change triggered from a cart card; view toggles
+    // and re-selecting the active cart must not replay the insertion.
     if (sourceBtn && cart.id !== prevCartId) playCartridgeInsertFor(cart, sourceBtn);
-
-    if (liveSessionActive) {
-      if (arcadeMode) {
-        bootOk = await bootArcadeCartridge(cart);
-      } else {
-        await bootCurrentCartridgeOnChain();
-        bootOk = true;
-      }
-    } else {
-      await bootLocalCartridge();
-      bootOk = true;
-    }
+    await bootLocalCartridge();
   } catch (err) {
     mStatus.textContent = 'RPC ERROR';
     mStatus.className = 'metric-v danger';
@@ -2652,7 +1822,6 @@ async function selectCartridge(cart, sourceBtn = null) {
     });
   } finally {
     busy = false;
-    if (bootOk && activeCart?.mode === 'game') startGameLoop();
   }
 }
 
@@ -2667,7 +1836,7 @@ async function waitForIdle(timeoutMs = 15000) {
 async function handleButtonPress(name) {
   const bit = BTN_MAP[name];
   if (!bit || !deployment || !activeRomPubkey) return;
-  if (activeCart?.mode === 'game') return;
+  if (currentView !== 'signatures' || activeCart?.mode !== 'signer') return;
   if (busy) {
     if (pressWaiting) return;
     pressWaiting = true;
@@ -2682,15 +1851,10 @@ async function handleButtonPress(name) {
   }
   busy = true;
   try {
-    if (liveSessionActive) {
-      if (arcadeMode) await sendArcadeButton(bit);
-      else await sendOnChainButton(bit);
-    } else {
-      await stepLocalButton(bit);
-    }
+    await stepLocalButton(bit);
   } catch (err) {
     pushTxRow({
-      title: 'RPC error',
+      title: 'Error',
       tag: 'ERROR',
       tagCls: 'tag-danger',
       meta: err.message || String(err),
@@ -2722,16 +1886,21 @@ async function tapDemoKey() {
 }
 
 // ---------------------------------------------------------------------------
-// UI Wiring: Cartridges, Proofs, Mode Switch, Session Drawer
+// UI Wiring: Signature Cartridges, Proofs, View Switch, Top-Up, Leaderboard
 // ---------------------------------------------------------------------------
 const cartGrid = document.getElementById('cartGrid');
-const tetrisSlot = document.getElementById('tetrisSlot');
+const proofsModal = document.getElementById('proofsModal');
+const closeProofsBtn = document.getElementById('closeProofsBtn');
+const closeProofsDot = document.getElementById('closeProofsDot');
+const proofsModalTitle = document.getElementById('proofsModalTitle');
+const proofsCountBadge = document.getElementById('proofsCountBadge');
+const proofsFilters = document.getElementById('proofsFilters');
+const proofsList = document.getElementById('proofsList');
 
-function makeCartButton(cart, variant) {
+function makeCartButton(cart) {
   const btn = document.createElement('button');
   btn.type = 'button';
   btn.className = 'cart-btn';
-  if (variant === 'invaders') btn.classList.add('cart-invaders');
   btn.dataset.id = cart.id;
   btn.dataset.mode = cart.mode || '';
   btn.setAttribute('aria-label', cart.fullTitle);
@@ -2739,24 +1908,11 @@ function makeCartButton(cart, variant) {
   btn.innerHTML =
     `<span class="cart-art-wrap"><img class="cart-art" src="assets/carts/${cart.id}.webp?v=4" alt="" width="440" height="520" decoding="async" /></span>` +
     `<span class="cart-meta"><span class="cart-title">${cart.title}${tagHtml}</span></span>`;
-  btn.addEventListener('click', () => selectCartridge(cart, btn));
+  btn.addEventListener('click', () => selectSignatureCart(cart, btn));
   return btn;
 }
 
-for (const c of CARTRIDGES.slice(0, 4)) {
-  cartGrid.appendChild(makeCartButton(c));
-}
-tetrisSlot.appendChild(makeCartButton(CARTRIDGES[4], 'invaders'));
-updateCartDemoMode();
-
-const proofsModal = document.getElementById('proofsModal');
-const openProofsBtn = document.getElementById('openProofsBtn');
-const closeProofsBtn = document.getElementById('closeProofsBtn');
-const closeProofsDot = document.getElementById('closeProofsDot');
-const proofsModalTitle = document.getElementById('proofsModalTitle');
-const proofsCountBadge = document.getElementById('proofsCountBadge');
-const proofsFilters = document.getElementById('proofsFilters');
-const proofsList = document.getElementById('proofsList');
+for (const c of SIGN_CARTS) cartGrid.appendChild(makeCartButton(c));
 
 let activeProofFilter = 'All';
 
@@ -2805,7 +1961,7 @@ function openProofsModal() {
 function closeProofsModal() {
   if (proofsModal.hidden) return;
   proofsModal.classList.remove('open');
-  if (!leaderboardModal || leaderboardModal.hidden) document.body.classList.remove('modal-open');
+  document.body.classList.remove('modal-open');
   setTimeout(() => {
     if (!proofsModal.classList.contains('open')) proofsModal.hidden = true;
   }, 200);
@@ -2857,7 +2013,57 @@ for (const btn of document.querySelectorAll('.keyless-pad-btn')) {
   });
 }
 
-// Keyboard shortcuts stay wired silently (no on-page key legend)
+// ---------------------------------------------------------------------------
+// View switch, leaderboard name inputs, Tetris start/leave controls
+// ---------------------------------------------------------------------------
+tetrisNameInput.addEventListener('input', () => {
+  tetrisNameInput.classList.remove('attention');
+  syncArcadeNameInputs(tetrisNameInput);
+});
+arcadeNameInput.addEventListener('input', () => syncArcadeNameInputs(arcadeNameInput));
+tetrisNameInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.repeat) {
+    e.preventDefault();
+    attemptStartTetrisRun();
+  }
+});
+
+viewSwitchBtn.addEventListener('click', async () => {
+  if (viewSwitching || busy || arcadeBootBusy || leaveBusy) return;
+  viewSwitching = true;
+  try {
+    await switchView(currentView === 'tetris' ? 'signatures' : 'tetris');
+  } finally {
+    viewSwitching = false;
+  }
+});
+
+window.addEventListener('hashchange', () => {
+  const next = arcadeViewFromLocation(location.hash, location.search);
+  if (next === currentView || viewSwitching || busy || arcadeBootBusy || leaveBusy) return;
+  viewSwitching = true;
+  switchView(next, { initial: true })
+    .catch(() => {})
+    .finally(() => { viewSwitching = false; });
+});
+
+// Closing the tab mid-run releases the leased cabinet immediately.
+window.addEventListener('pagehide', () => {
+  if (arcadeSlotPubkey == null) return;
+  const playerToken = arcadeTokenFromStorage(localStorage, crypto);
+  try {
+    navigator.sendBeacon('/api/release', new Blob([JSON.stringify({ playerToken })], { type: 'application/json' }));
+  } catch { /* ignore */ }
+});
+
+startTetrisRunBtn.addEventListener('click', () => { attemptStartTetrisRun(); });
+leaveCabinetBtn.addEventListener('click', () => { leaveCabinet(); });
+refreshLeaderboardBtn.addEventListener('click', () => { loadLeaderboard(); });
+tetrisTopupDetails.addEventListener('toggle', () => syncArcadePolling());
+
+// ---------------------------------------------------------------------------
+// Keyboard controls
+// ---------------------------------------------------------------------------
 const KEY_MAP = {
   ArrowRight: 'right', KeyD: 'right',
   ArrowLeft: 'left', KeyA: 'left',
@@ -2876,13 +2082,6 @@ function isTypingTarget(target) {
 }
 
 window.addEventListener('keydown', (e) => {
-  if (leaderboardModal && !leaderboardModal.hidden) {
-    if (e.code === 'Escape') {
-      e.preventDefault();
-      closeLeaderboardModal();
-    }
-    return;
-  }
   if (!proofsModal.hidden) {
     if (e.code === 'Escape') {
       e.preventDefault();
@@ -2891,27 +2090,36 @@ window.addEventListener('keydown', (e) => {
     return;
   }
   if (isTypingTarget(e.target)) return;
-  if (e.code === 'KeyP' && activeCart?.mode === 'game') {
+  if (currentView === 'tetris') {
+    if (!arcadeRunActive) {
+      if (e.code === 'Enter' && !e.repeat && tetrisStartBox && !tetrisStartBox.hidden && !arcadeBootBusy) {
+        e.preventDefault();
+        attemptStartTetrisRun();
+      }
+      return;
+    }
+    const name = KEY_MAP[e.code];
+    if (!name || (e.repeat && name !== 'start' && name !== 'select')) return;
     e.preventDefault();
-    gamePauseBtn.click();
+    if (viewer) viewer.pressVisual(name, true);
+    handleGameHold(name, true);
     return;
   }
+  if (activeCart?.mode !== 'signer') return;
   const name = KEY_MAP[e.code];
-  if (!name || (e.repeat && name !== 'start' && name !== 'select')) return;
+  if (!name || e.repeat) return;
   e.preventDefault();
   if (viewer) viewer.pressVisual(name, true);
-  if (activeCart?.mode === 'game') handleGameHold(name, true);
-  else handleButtonPress(name);
+  handleButtonPress(name);
 });
 
 window.addEventListener('keyup', (e) => {
   if (!proofsModal.hidden) return;
-  if (leaderboardModal && !leaderboardModal.hidden) return;
   if (isTypingTarget(e.target)) return;
   const name = KEY_MAP[e.code];
   if (!name) return;
   if (viewer) viewer.pressVisual(name, false);
-  if (activeCart?.mode === 'game') handleGameHold(name, false);
+  if (currentView === 'tetris') handleGameHold(name, false);
 });
 
 window.addEventListener('blur', () => {
@@ -2919,410 +2127,8 @@ window.addEventListener('blur', () => {
   tapGameMask = 0;
 });
 
-gamePauseBtn.addEventListener('click', async () => {
-  if (busy || !activeCart || activeCart.mode !== 'game') return;
-  if (arcadeMode && liveSessionActive && !arcadeSlotPubkey) {
-    if (arcadePlayer?.canPlay) {
-      await resumeArcadeAfterTopup();
-      return;
-    }
-    arcadeWaitingToPlay = true;
-    showSessionDrawer();
-    setSessionMsg('Top up Competes… to keep playing.', { highlight: true });
-    return;
-  }
-  if (gamePaused) {
-    gamePaused = false;
-    startGameLoop();
-  } else {
-    gamePaused = true;
-    stopGameLoop();
-  }
-  updateGameControlUI();
-});
-
 // ---------------------------------------------------------------------------
-// Floating Mainnet session window (centered on open, draggable by its title bar)
-// ---------------------------------------------------------------------------
-function clampSessionDrawerPosition(left, top) {
-  const margin = 8;
-  const w = sessionDrawer.offsetWidth || 320;
-  const h = sessionDrawer.offsetHeight || 120;
-  const maxLeft = Math.max(margin, window.innerWidth - w - margin);
-  const maxTop = Math.max(margin, window.innerHeight - h - margin);
-  return {
-    left: Math.min(Math.max(margin, left), maxLeft),
-    top: Math.min(Math.max(margin, top), maxTop),
-  };
-}
-
-function centerSessionDrawer() {
-  const rect = sessionDrawer.getBoundingClientRect();
-  const w = rect.width || sessionDrawer.offsetWidth;
-  const h = rect.height || sessionDrawer.offsetHeight;
-  const pos = clampSessionDrawerPosition(
-    Math.round((window.innerWidth - w) / 2),
-    Math.round((window.innerHeight - h) / 2),
-  );
-  sessionDrawer.style.left = `${pos.left}px`;
-  sessionDrawer.style.top = `${pos.top}px`;
-}
-
-let sessionDrawerMoved = false;
-
-function showSessionDrawer() {
-  const wasHidden = sessionDrawer.hidden;
-  sessionDrawer.hidden = false;
-  sessionDrawer.classList.remove('dragging');
-  sessionDrawerMoved = false;
-  sessionDrawer.style.left = '0px';
-  sessionDrawer.style.top = '0px';
-  centerSessionDrawer();
-  if (wasHidden) updateDrawerMode();
-  updateArcadeDrawer();
-  syncArcadePolling();
-  if (wasHidden && arcadeMode && arcadePlayer?.senderWallet) {
-    checkArcadeTopup();
-  }
-  requestAnimationFrame(() => {
-    if (!sessionDrawer.hidden && !sessionDrawerMoved) centerSessionDrawer();
-  });
-}
-
-function hideSessionDrawer() {
-  if (!sessionDrawer) return;
-  sessionDrawer.hidden = true;
-  sessionDrawer.classList.remove('dragging');
-  stopArcadeTopupPolling();
-}
-
-if (typeof ResizeObserver !== 'undefined') {
-  // Content (wallet/balance/messages) arrives asynchronously after opening: keep the popup
-  // centered while it grows, until the user drags it.
-  const sessionResizeObserver = new ResizeObserver(() => {
-    if (!sessionDrawer.hidden && !sessionDrawerMoved) centerSessionDrawer();
-  });
-  sessionResizeObserver.observe(sessionDrawer);
-}
-
-let sessionDrag = null;
-const sessionDragBar = sessionDrawer ? sessionDrawer.querySelector('.win-bar') : null;
-if (sessionDrawer && sessionDragBar) {
-  sessionDragBar.addEventListener('pointerdown', (e) => {
-    if (e.button !== 0) return;
-    if (e.target && e.target.closest && e.target.closest('button')) return;
-    const rect = sessionDrawer.getBoundingClientRect();
-    sessionDrawerMoved = true;
-    sessionDrag = { pointerId: e.pointerId, dx: e.clientX - rect.left, dy: e.clientY - rect.top };
-    sessionDrawer.classList.add('dragging');
-    try { sessionDragBar.setPointerCapture(e.pointerId); } catch { /* ignore */ }
-    e.preventDefault();
-  });
-  sessionDragBar.addEventListener('pointermove', (e) => {
-    if (!sessionDrag || e.pointerId !== sessionDrag.pointerId) return;
-    const pos = clampSessionDrawerPosition(e.clientX - sessionDrag.dx, e.clientY - sessionDrag.dy);
-    sessionDrawer.style.left = `${pos.left}px`;
-    sessionDrawer.style.top = `${pos.top}px`;
-  });
-  const endSessionDrag = (e) => {
-    if (!sessionDrag) return;
-    if (e && e.pointerId !== undefined && e.pointerId !== sessionDrag.pointerId) return;
-    const id = sessionDrag.pointerId;
-    sessionDrag = null;
-    sessionDrawer.classList.remove('dragging');
-    try { if (sessionDragBar.hasPointerCapture(id)) sessionDragBar.releasePointerCapture(id); } catch { /* ignore */ }
-  };
-  sessionDragBar.addEventListener('pointerup', endSessionDrag);
-  sessionDragBar.addEventListener('pointercancel', endSessionDrag);
-  sessionDragBar.addEventListener('lostpointercapture', endSessionDrag);
-}
-window.addEventListener('resize', () => {
-  if (!sessionDrawer || sessionDrawer.hidden) return;
-  const rect = sessionDrawer.getBoundingClientRect();
-  const pos = clampSessionDrawerPosition(rect.left, rect.top);
-  sessionDrawer.style.left = `${pos.left}px`;
-  sessionDrawer.style.top = `${pos.top}px`;
-});
-
-// Left-to-right mode toggle: Simulate <-> Mainnet
-async function handleModeToggle() {
-  await haltGameLoop();
-  heldGameMask = 0;
-  tapGameMask = 0;
-  gamePaused = false;
-  gameRowEl = null;
-  localGb = null;
-  const wantLive = modeSwitchBtn.dataset.mode !== 'live';
-  if (!wantLive) {
-    hideSessionDrawer();
-    liveSessionActive = false;
-    arcadeSlotPubkey = null;
-    arcadeWaitingToPlay = false;
-    setModeSwitch('sim');
-    if (activeCart) await selectCartridge(activeCart);
-    return;
-  }
-
-  // Sponsored Mainnet arcade: zero-deposit flip when /api/status is live.
-  const arcadeStatus = await fetchArcadeStatusSafe();
-  if (arcadeStatus.arcade) {
-    arcadeMode = true;
-    applyArcadeStatus(arcadeStatus.data);
-    updateModeLabels();
-    if (arcadePlayer?.canPlay) {
-      liveSessionActive = true;
-      setModeSwitch('live');
-      hideSessionDrawer();
-      const cart = activeCart || CARTRIDGES.find((c) => c.id === 'tetris') || CARTRIDGES[4];
-      await selectCartridge(cart);
-      return;
-    }
-    arcadeWaitingToPlay = true;
-    setModeSwitch('sim');
-    showSessionDrawer();
-    setSessionMsg('Your free attempt is used. Link your sending wallet and top up Competes… to play on Mainnet.', { highlight: true });
-    return;
-  }
-  arcadeMode = false;
-  updateModeLabels();
-  updateDrawerMode();
-
-  showSessionDrawer();
-  setModeSwitch('live');
-  if (!globalThis.crypto?.subtle) {
-    sessionPubkeyEl.textContent = 'unavailable on HTTP';
-    sessionMsg.textContent = 'Mainnet mode requires HTTPS (or localhost) for WebCrypto key generation.';
-    return;
-  }
-  try {
-    await Promise.all([verifyRpcTrust(), ensureStateRent().catch(() => { /* neutral funding label until rent is available */ })]);
-    const detected = detectBrowserWallet();
-    if (detected) bindWalletAccountEvents(detected.provider);
-    const hasCachedKeys = Boolean(localStorage.getItem(STORAGE_KP_KEY) && localStorage.getItem(STORAGE_STATE_KEY));
-    if (detected && !hasCachedKeys) {
-      sessionPubkeyEl.textContent = 'connect wallet';
-      sessionBalanceEl.textContent = '0.0000 SOL';
-      sessionBalanceEl.className = 'tag';
-      updateFundingUI(detected);
-      sessionMsg.textContent = `Connect ${detected.name} to derive your recoverable session wallet (2 signatures), then approve ${solAmount(fundingLamports(), 4)} SOL funding.`;
-      return;
-    }
-    await ensureSessionKeypairs();
-    try {
-      const [stateExists, sessionBal] = await Promise.all([
-        rpc.getAccountBytes(stateKp.pubkey),
-        rpc.getBalance(sessionKp.pubkey),
-      ]);
-      closeSessionBtn.hidden = !(stateExists || sessionBal > 10_000);
-      sessionBalanceEl.textContent = `${(sessionBal / 1e9).toFixed(4)} SOL`;
-      sessionBalanceEl.className = stateRentLamports != null && sessionBal >= fundingMinLamports() ? 'tag tag-ok' : 'tag';
-    } catch {
-      closeSessionBtn.hidden = true;
-    }
-    updateFundingUI(detected);
-    if (!detected) {
-      sessionNotice = noWalletMsg();
-      sessionMsg.textContent = sessionNotice;
-    } else if (sessionNotice !== NON_DETERMINISTIC_WALLET_MSG) {
-      sessionNotice = '';
-      sessionMsg.textContent = localStorage.getItem(STORAGE_WALLET_KEY)
-        ? ''
-        : `Connect ${detected.name} to derive your recoverable session wallet (2 signatures), then approve ${solAmount(fundingLamports(), 4)} SOL funding.`;
-    }
-  } catch (err) {
-    sessionMsg.textContent = err.message || String(err);
-  }
-}
-
-modeSwitchBtn.addEventListener('click', async () => {
-  if (busy || modeSwitching) return;
-  modeSwitching = true;
-  try {
-    await handleModeToggle();
-  } finally {
-    modeSwitching = false;
-  }
-});
-
-fundWalletBtn.addEventListener('click', async () => {
-  if (busy) return;
-  busy = true;
-  fundWalletBtn.disabled = true;
-  try {
-    await verifyRpcTrust();
-    await ensureStateRent();
-    const detected = detectBrowserWallet();
-    if (detected) bindWalletAccountEvents(detected.provider);
-    if (!detected) {
-      updateFundingUI(null);
-      sessionNotice = noWalletMsg();
-      sessionMsg.textContent = sessionNotice;
-      return;
-    }
-    sessionMsg.textContent = `Connecting to ${detected.name}…`;
-    const resp = await detected.provider.connect();
-    const walletPk = (resp?.publicKey ?? detected.provider.publicKey).toBase58();
-
-    const precheckStoredKeys = async (storageKey, label) => {
-      const saved = localStorage.getItem(storageKey);
-      if (!saved) return;
-      try {
-        await importKeypairFromJwk(JSON.parse(saved));
-      } catch {
-        throw new Error(`Stored ${label} key could not be read. It was left untouched to avoid losing any funds — export/back up ${storageKey} or clear it explicitly to continue.`);
-      }
-    };
-    await precheckStoredKeys(STORAGE_KP_KEY, 'session');
-    await precheckStoredKeys(STORAGE_STATE_KEY, 'state');
-
-    // Never destroy session keys bound to a different wallet without checking for funds first.
-    const cachedWallet = localStorage.getItem(STORAGE_WALLET_KEY);
-    if (cachedWallet && cachedWallet !== walletPk) {
-      let oldSession = null;
-      let oldState = null;
-      try {
-        const savedSk = localStorage.getItem(STORAGE_KP_KEY);
-        if (savedSk) oldSession = await importKeypairFromJwk(JSON.parse(savedSk));
-      } catch { /* corrupt key is left untouched below */ }
-      try {
-        const savedSt = localStorage.getItem(STORAGE_STATE_KEY);
-        if (savedSt) oldState = await importKeypairFromJwk(JSON.parse(savedSt));
-      } catch { /* ignore */ }
-      if (oldSession) {
-        let oldFunded = false;
-        try {
-          const oldBal = await rpc.getBalance(oldSession.pubkey);
-          const oldAcct = oldState ? await rpc.getAccountBytes(oldState.pubkey) : null;
-          oldFunded = oldBal > 0 || Boolean(oldAcct);
-        } catch { /* if balance check fails, be conservative and keep old keys */ oldFunded = true; }
-        if (oldFunded) {
-          sessionMsg.textContent = `This browser has a funded session bound to a different wallet (${shortPk(oldSession.pubkey)}). Use Close & Reclaim (or move its SOL out) before connecting another wallet.`;
-          return;
-        }
-      }
-      sessionKp = null;
-      stateKp = null;
-      connectedWalletPubkey = null;
-      localStorage.removeItem(STORAGE_KP_KEY);
-      localStorage.removeItem(STORAGE_STATE_KEY);
-      localStorage.removeItem(STORAGE_WALLET_KEY);
-      localStorage.removeItem(STORAGE_NONCE_KEY);
-      sessionPubkeyEl.textContent = '—';
-    }
-
-    const binding = walletSessionBinding(getOrCreateSessionNonce());
-    const msgBytes = new TextEncoder().encode(walletSessionMessage(walletPk, binding));
-    sessionMsg.textContent = `Approve signature 1 of 2 in ${detected.name} to derive your session keys…`;
-    const sigA = normalizeWalletSignature(await detected.provider.signMessage(msgBytes, 'utf8'));
-    sessionMsg.textContent = `Approve signature 2 of 2 in ${detected.name} to derive your session keys…`;
-    const sigB = normalizeWalletSignature(await detected.provider.signMessage(msgBytes, 'utf8'));
-
-    const walletPubBytes = b58decode(walletPk);
-    if (walletPubBytes.length !== 32) throw new Error('Wallet public key is not a valid 32-byte Ed25519 key.');
-    const [okA, okB] = await Promise.all([
-      verifyWalletSignature(walletPubBytes, msgBytes, sigA),
-      verifyWalletSignature(walletPubBytes, msgBytes, sigB),
-    ]);
-    if (!okA || !okB) throw new Error('Wallet signature failed Ed25519 verification. Session keys were not derived.');
-
-    let deterministic = true;
-    for (let i = 0; i < 64; i++) {
-      if (sigA[i] !== sigB[i]) { deterministic = false; break; }
-    }
-
-    // A funded random session from before this wallet connected would be orphaned if we overwrote its keys.
-    if (deterministic && !cachedWallet && localStorage.getItem(STORAGE_KP_KEY)) {
-      await ensureSessionKeypairs();
-      const oldBal = await rpc.getBalance(sessionKp.pubkey);
-      const oldState = await rpc.getAccountBytes(stateKp.pubkey);
-      if (oldBal > 0 || oldState) {
-        sessionMsg.textContent = `This browser already has a funded session wallet (${shortPk(sessionKp.pubkey)}). Use Close & Reclaim or move its SOL out before connecting ${detected.name}.`;
-        return;
-      }
-    }
-
-    if (deterministic) {
-      const enc = new TextEncoder();
-      const bindingBytes = enc.encode(`\norigin:${binding.origin}\ncluster:${binding.cluster}\nprogram:${binding.programId}\nnonce:${binding.nonce}\n`);
-      const sessionSeed = new Uint8Array(await crypto.subtle.digest('SHA-256', concat(enc.encode('gb-session-v1'), bindingBytes, sigA)));
-      const stateSeed = new Uint8Array(await crypto.subtle.digest('SHA-256', concat(enc.encode('gb-state-v1'), bindingBytes, sigA)));
-      sessionKp = await keypairFromSeed(sessionSeed);
-      stateKp = await keypairFromSeed(stateSeed);
-      localStorage.setItem(STORAGE_KP_KEY, JSON.stringify(sessionKp.jwk));
-      localStorage.setItem(STORAGE_STATE_KEY, JSON.stringify(stateKp.jwk));
-      localStorage.setItem(STORAGE_WALLET_KEY, walletPk);
-      connectedWalletPubkey = walletPk;
-      sessionNotice = '';
-      sessionPubkeyEl.textContent = sessionKp.pubkey;
-    } else {
-      localStorage.removeItem(STORAGE_WALLET_KEY);
-      await ensureSessionKeypairs();
-      connectedWalletPubkey = walletPk;
-      sessionNotice = NON_DETERMINISTIC_WALLET_MSG;
-      sessionMsg.textContent = sessionNotice;
-    }
-
-    const bal = await rpc.getBalance(sessionKp.pubkey);
-    const existing = await rpc.getAccountBytes(stateKp.pubkey);
-    if (existing || bal >= fundingMinLamports()) {
-      await activateLiveSession();
-      try {
-        const stateExists = await rpc.getAccountBytes(stateKp.pubkey);
-        const sessionBal = await rpc.getBalance(sessionKp.pubkey);
-        closeSessionBtn.hidden = !(stateExists || sessionBal > 10_000);
-      } catch {
-        closeSessionBtn.hidden = true;
-      }
-      return;
-    }
-
-    const amountLamports = fundingLamports();
-    const amountSol = solAmount(amountLamports, 4);
-    sessionMsg.textContent = `Approve ${amountSol} SOL transfer to session wallet in ${detected.name}…`;
-    const web3 = await loadWeb3();
-    const bh = await rpc.getLatestBlockhash();
-    const fromPub = new web3.PublicKey(walletPk);
-    const toPub = new web3.PublicKey(sessionKp.pubkey);
-    const tx = new web3.Transaction({ recentBlockhash: bh, feePayer: fromPub }).add(
-      web3.SystemProgram.transfer({ fromPubkey: fromPub, toPubkey: toPub, lamports: amountLamports }),
-    );
-    let sig;
-    if (typeof detected.provider.signAndSendTransaction === 'function') {
-      const sent = await detected.provider.signAndSendTransaction(tx);
-      sig = typeof sent === 'string' ? sent : sent?.signature;
-    } else if (typeof detected.provider.signTransaction === 'function') {
-      const signed = await detected.provider.signTransaction(tx);
-      const b64 = btoa(String.fromCharCode(...signed.serialize()));
-      sig = await rpc.call('sendTransaction', [b64, { encoding: 'base64', preflightCommitment: 'confirmed' }]);
-    } else {
-      throw new Error(`${detected.name} does not support signAndSendTransaction.`);
-    }
-    if (typeof sig !== 'string' || !sig) throw new Error(`${detected.name} did not return a transaction signature.`);
-    if (b58decode(sig).length !== 64) throw new Error(`${detected.name} returned an invalid transaction signature.`);
-    sessionMsg.textContent = `Confirming ${shortPk(sig)}…`;
-    await rpc.confirmSignatures([sig]);
-    recordTx({ kind: 'fund', title: `Fund session wallet ${amountSol} SOL`, signature: sig });
-    await activateLiveSession();
-  } catch (err) {
-    sessionMsg.textContent = err.message || String(err);
-  } finally {
-    busy = false;
-    fundWalletBtn.disabled = false;
-  }
-});
-
-refreshBalBtn.addEventListener('click', () => activateLiveSession());
-
-if (sessionDockBtn) {
-  sessionDockBtn.addEventListener('click', () => {
-    showSessionDrawer();
-    if (arcadeMode) refreshArcadeStatus().catch(() => {});
-    else if (rpc) refreshSessionBalance().catch(() => {});
-  });
-}
-
-// ---------------------------------------------------------------------------
-// Sponsored arcade drawer, wallet link/recovery, top-up, legacy reclaim, leaderboard
+// Tetris top-up: wallet link/recovery, Compete… forever-pass deposits
 // ---------------------------------------------------------------------------
 function resetArcadeRecover() {
   arcadeRecover = null;
@@ -3336,9 +2142,9 @@ arcadeWalletInput.addEventListener('input', () => {
 saveWalletBtn.addEventListener('click', async () => {
   if (arcadeWalletBusy) return;
   const senderWallet = (arcadeWalletInput.value || '').trim();
-  const displayName = (arcadeNameInput.value || '').trim();
+  const displayName = arcadeCleanName(arcadeNameInput.value || tetrisNameInput.value);
   if (!isValidSolanaAddress(senderWallet)) {
-    setSessionMsg('Enter a valid Solana wallet address (32-byte base58).', { highlight: true });
+    setTetrisMsg('Enter a valid Solana wallet address (32-byte base58).', { highlight: true });
     return;
   }
   arcadeWalletBusy = true;
@@ -3353,21 +2159,25 @@ saveWalletBtn.addEventListener('click', async () => {
       if (detected && await walletMatchesSender(detected, senderWallet)) {
         arcadeRecover = { senderWallet, displayName };
         recoverWalletBtn.hidden = false;
-        setSessionMsg(`${err} Sign a recovery message with ${detected.name} to verify ownership.`, { highlight: true });
+        setTetrisMsg(`${err} Sign a recovery message with ${detected.name} to verify ownership.`, { highlight: true });
       } else {
         resetArcadeRecover();
-        setSessionMsg(`${err} Open this site in the wallet's original browser, or use a different wallet.`, { highlight: true });
+        setTetrisMsg(`${err} Open this site in the wallet's original browser, or use a different wallet.`, { highlight: true });
       }
       return;
     }
     if (!r.ok || r.data?.ok !== true) throw new Error(r.data?.error || `Wallet link failed (HTTP ${r.status})`);
     resetArcadeRecover();
     applyArcadeStatus({ player: r.data.player });
-    updateArcadeDrawer();
-    syncArcadePolling();
-    setSessionMsg(r.data.player?.displayName ? `Wallet linked as ${r.data.player.displayName}.` : 'Sending wallet linked.', { ok: true });
+    const savedName = arcadeCleanName(r.data.player?.displayName);
+    if (savedName) {
+      rememberArcadeName(savedName);
+      if (tetrisNameInput && document.activeElement !== tetrisNameInput) tetrisNameInput.value = savedName;
+      if (arcadeNameInput && document.activeElement !== arcadeNameInput) arcadeNameInput.value = savedName;
+    }
+    setTetrisMsg(r.data.player?.displayName ? `Wallet linked as ${r.data.player.displayName}.` : 'Sending wallet linked.', { ok: true });
   } catch (err) {
-    setSessionMsg(err?.message || String(err), { highlight: true });
+    setTetrisMsg(err?.message || String(err), { highlight: true });
   } finally {
     arcadeWalletBusy = false;
     saveWalletBtn.disabled = false;
@@ -3378,7 +2188,7 @@ recoverWalletBtn.addEventListener('click', async () => {
   if (arcadeWalletBusy || !arcadeRecover) return;
   const detected = detectBrowserWallet();
   if (!detected) {
-    setSessionMsg('No Solana wallet extension found to verify ownership.', { highlight: true });
+    setTetrisMsg('No Solana wallet extension found to verify ownership.', { highlight: true });
     return;
   }
   const { senderWallet, displayName } = arcadeRecover;
@@ -3403,11 +2213,10 @@ recoverWalletBtn.addEventListener('click', async () => {
     if (!r.ok || r.data?.ok !== true) throw new Error(r.data?.error || `Recovery failed (HTTP ${r.status})`);
     resetArcadeRecover();
     applyArcadeStatus({ player: r.data.player });
-    updateArcadeDrawer();
-    syncArcadePolling();
-    setSessionMsg('Wallet verified and linked to this browser.', { ok: true });
+    if (displayName) rememberArcadeName(displayName);
+    setTetrisMsg('Wallet verified and linked to this browser.', { ok: true });
   } catch (err) {
-    setSessionMsg(err?.message || String(err), { highlight: true });
+    setTetrisMsg(err?.message || String(err), { highlight: true });
   } finally {
     arcadeWalletBusy = false;
     recoverWalletBtn.disabled = false;
@@ -3420,9 +2229,9 @@ copySponsorBtn.addEventListener('click', async () => {
     await navigator.clipboard.writeText(sponsor);
     copySponsorBtn.textContent = 'Copied!';
     setTimeout(() => { copySponsorBtn.textContent = 'Copy Address'; }, 1500);
-    setSessionMsg('Sponsor address copied.');
+    setTetrisMsg('Sponsor address copied.');
   } catch {
-    setSessionMsg('Copy failed — select the address above and copy it manually.', { highlight: true });
+    setTetrisMsg('Copy failed — select the address above and copy it manually.', { highlight: true });
   }
 });
 
@@ -3440,7 +2249,7 @@ sendSolBtn.addEventListener('click', async () => {
   if (arcadeSolBusy) return;
   const detected = detectBrowserWallet();
   if (!detected) {
-    setSessionMsg('No Solana wallet extension found. Send 0.01 SOL manually to Competes… and click Check Deposit.', { highlight: true });
+    setTetrisMsg(`No Solana wallet extension found. Send 0.01 SOL manually to ${ARCADE_COMPETE_NAME} and click Check Deposit.`, { highlight: true });
     return;
   }
   arcadeSolBusy = true;
@@ -3449,7 +2258,7 @@ sendSolBtn.addEventListener('click', async () => {
     const resp = await detected.provider.connect();
     const walletPk = (resp?.publicKey ?? detected.provider.publicKey).toBase58();
     arcadeWalletInput.value = walletPk;
-    const displayName = (arcadeNameInput.value || '').trim();
+    const displayName = arcadeCleanName(arcadeNameInput.value || tetrisNameInput.value);
     if (arcadePlayer?.senderWallet !== walletPk) {
       const body = { senderWallet: walletPk };
       if (displayName) body.displayName = displayName;
@@ -3458,19 +2267,17 @@ sendSolBtn.addEventListener('click', async () => {
         const err = reg.data?.error || 'This wallet is already linked to another browser.';
         arcadeRecover = { senderWallet: walletPk, displayName };
         recoverWalletBtn.hidden = false;
-        setSessionMsg(`${err} Click "Verify & Recover via Wallet Signature" to link it to this browser.`, { highlight: true });
+        setTetrisMsg(`${err} Click "Verify & Recover via Wallet Signature" to link it to this browser.`, { highlight: true });
         return;
       }
       if (!reg.ok || reg.data?.ok !== true) throw new Error(reg.data?.error || `Wallet link failed (HTTP ${reg.status})`);
       applyArcadeStatus({ player: reg.data.player });
-      updateArcadeDrawer();
-      syncArcadePolling();
     }
     if (!rpc) throw new Error('Solana RPC is not configured.');
     const sponsor = arcadeConfig.sponsorPubkey || ARCADE_SPONSOR_PUBKEY;
     const lamports = arcadeTopupLamports(arcadeConfig.lamportsPerCredit);
     const amountSol = solAmount(lamports, 4);
-    setSessionMsg(`Approve ${amountSol} SOL top-up to ${shortPk(sponsor)} in ${detected.name}…`);
+    setTetrisMsg(`Approve ${amountSol} SOL top-up to ${ARCADE_COMPETE_NAME} in ${detected.name}…`);
     const web3 = await loadWeb3();
     const bh = await rpc.getLatestBlockhash();
     const fromPub = new web3.PublicKey(walletPk);
@@ -3491,217 +2298,17 @@ sendSolBtn.addEventListener('click', async () => {
     }
     if (typeof sig !== 'string' || !sig) throw new Error(`${detected.name} did not return a transaction signature.`);
     if (b58decode(sig).length !== 64) throw new Error(`${detected.name} returned an invalid transaction signature.`);
-    setSessionMsg(`Confirming ${shortPk(sig)}…`);
+    setTetrisMsg(`Confirming ${shortPk(sig)}…`);
     await rpc.confirmSignatures([sig]);
-    recordTx({ kind: 'topup', title: `Arcade top-up ${amountSol} SOL`, signature: sig });
-    pushTxRow({
-      title: `Arcade top-up sent · ${amountSol} SOL`,
-      tag: 'SENT',
-      tagCls: 'tag-ok',
-      meta: `Crediting ${shortPk(sponsor)}…`,
-      txSig: sig,
-    });
-    setSessionMsg(`Top-up sent (${shortPk(sig)}). Checking for credit…`);
+    setTetrisMsg('Top-up sent. Checking for credit…');
     await checkArcadeTopup({ manual: true });
   } catch (err) {
-    setSessionMsg(err?.message || String(err), { highlight: true });
+    setTetrisMsg(err?.message || String(err), { highlight: true });
   } finally {
     arcadeSolBusy = false;
     sendSolBtn.disabled = false;
   }
 });
-
-if (closeSessionDrawerBtn) closeSessionDrawerBtn.addEventListener('click', hideSessionDrawer);
-
-legacyReclaimToggle.addEventListener('click', async () => {
-  const show = legacySessionBox.hidden;
-  legacySessionBox.hidden = !show;
-  legacyReclaimToggle.setAttribute('aria-expanded', String(show));
-  if (!show) return;
-  closeSessionBtn.hidden = false;
-  try {
-    if (!globalThis.crypto?.subtle) throw new Error('Legacy reclaim requires HTTPS (or localhost) for WebCrypto.');
-    await ensureSessionKeypairs();
-    if (rpc) await refreshSessionBalance();
-    setSessionMsg('Legacy session ready. Enter a refund address, then Close & reclaim rent.');
-  } catch (err) {
-    setSessionMsg(err?.message || String(err), { highlight: true });
-  }
-});
-
-openLeaderboardBtn.addEventListener('click', openLeaderboardModal);
-refreshLeaderboardBtn.addEventListener('click', () => { loadLeaderboard(); });
-closeLeaderboardBtn.addEventListener('click', closeLeaderboardModal);
-if (closeLeaderboardDot) closeLeaderboardDot.addEventListener('click', closeLeaderboardModal);
-leaderboardModal.addEventListener('click', (e) => {
-  if (e.target === leaderboardModal) closeLeaderboardModal();
-});
-
-backupSessionBtn.addEventListener('click', async () => {
-  if (busy) return;
-  busy = true;
-  try {
-    await ensureSessionKeypairs();
-    const payload = {
-      version: 1,
-      app: 'hrmt.cc/gameboy',
-      origin: location.origin,
-      cluster: deployment?.cluster || '',
-      programId: deployment?.programId || '',
-      wallet: connectedWalletPubkey || localStorage.getItem(STORAGE_WALLET_KEY) || null,
-      nonce: localStorage.getItem(STORAGE_NONCE_KEY) || null,
-      sessionJwk: sessionKp.jwk,
-      stateJwk: stateKp.jwk,
-      exportedAt: new Date().toISOString(),
-    };
-    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `gameboy-session-${shortPk(sessionKp.pubkey)}.json`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-    sessionMsg.textContent = 'Backup downloaded. The file contains private session keys — keep it secret.';
-  } catch (err) {
-    sessionMsg.textContent = err.message || String(err);
-  } finally {
-    busy = false;
-  }
-});
-
-restoreSessionBtn.addEventListener('click', () => {
-  if (busy) return;
-  restoreSessionFile.value = '';
-  restoreSessionFile.click();
-});
-
-restoreSessionFile.addEventListener('change', async () => {
-  if (busy || !restoreSessionFile.files?.length) return;
-  busy = true;
-  try {
-    const file = restoreSessionFile.files[0];
-    const data = JSON.parse(await file.text());
-    if (!data || data.version !== 1 || !data.sessionJwk || !data.stateJwk) {
-      throw new Error('Not a valid Game Boy session backup file.');
-    }
-    if (data.programId && deployment?.programId && data.programId !== deployment.programId) {
-      throw new Error('Backup belongs to a different Solana program.');
-    }
-    const nextSession = await importKeypairFromJwk(data.sessionJwk);
-    const nextState = await importKeypairFromJwk(data.stateJwk);
-    sessionKp = nextSession;
-    stateKp = nextState;
-    localStorage.setItem(STORAGE_KP_KEY, JSON.stringify(data.sessionJwk));
-    localStorage.setItem(STORAGE_STATE_KEY, JSON.stringify(data.stateJwk));
-    if (typeof data.nonce === 'string' && /^[0-9a-f]{64}$/.test(data.nonce)) {
-      localStorage.setItem(STORAGE_NONCE_KEY, data.nonce);
-    }
-    if (typeof data.wallet === 'string' && data.wallet) {
-      connectedWalletPubkey = data.wallet;
-      localStorage.setItem(STORAGE_WALLET_KEY, data.wallet);
-    } else {
-      connectedWalletPubkey = null;
-      localStorage.removeItem(STORAGE_WALLET_KEY);
-    }
-    sessionPubkeyEl.textContent = sessionKp.pubkey;
-    sessionNotice = '';
-    sessionMsg.textContent = `Session restored (${shortPk(sessionKp.pubkey)}).`;
-    if (rpc) refreshSessionBalance().catch(() => {});
-  } catch (err) {
-    sessionMsg.textContent = `Restore failed: ${err.message || err}`;
-  } finally {
-    busy = false;
-  }
-});
-
-closeSessionBtn.addEventListener('click', async () => {
-  if (busy) return;
-  const preserveArcade = arcadeMode;
-  busy = true;
-  try {
-    await verifyRpcTrust();
-    await ensureSessionKeypairs();
-    if (!preserveArcade) {
-      await haltGameLoop();
-      heldGameMask = 0;
-      tapGameMask = 0;
-      gamePaused = false;
-      gameRowEl = null;
-    }
-    const stateExists = await rpc.getAccountBytes(stateKp.pubkey);
-    const sessionBal = await rpc.getBalance(sessionKp.pubkey);
-    if (!stateExists && sessionBal <= 10_000) {
-      sessionMsg.textContent = 'No open session account to close.';
-      return;
-    }
-    let dest = connectedWalletPubkey;
-    if (!dest) {
-      const inputEl = document.getElementById('closeDestInput');
-      const raw = (inputEl?.value || '').trim();
-      if (!raw) {
-        throw new Error('Enter a destination Solana address to refund the StateAcct rent and session balance.');
-      }
-      if (b58decode(raw).length !== 32) {
-        throw new Error('Destination address is not a valid 32-byte Solana address.');
-      }
-      dest = raw;
-    }
-    let sig;
-    if (stateExists) {
-      const closeIxs = [closeAcctIx(deployment.programId, stateKp.pubkey, dest)];
-      sig = await rpc.sendAndConfirm(sessionKp, [stateKp], closeIxs, { cuLimit: 50_000 });
-      recordTx({ kind: 'close', title: 'Close StateAcct', signature: sig, cu: 50_000 });
-    }
-    // Sweep any leftover session SOL back to the destination wallet (leaving 5,000 lamports for the sweep tx fee)
-    if (dest && dest !== sessionKp.pubkey) {
-      try {
-        const rem = await rpc.getBalance(sessionKp.pubkey);
-        if (rem > 10_000) {
-          const sweepSig = await rpc.sendAndConfirm(sessionKp, [], [transferSolIx(sessionKp.pubkey, dest, rem - 5_000)], { cuLimit: 50_000 });
-          recordTx({ kind: 'sweep', title: 'Sweep session balance', signature: sweepSig, cu: 50_000 });
-        }
-      } catch { /* rent already reclaimed */ }
-    }
-    if (!preserveArcade) liveSessionActive = false;
-    const derived = Boolean(connectedWalletPubkey && localStorage.getItem(STORAGE_WALLET_KEY) === connectedWalletPubkey);
-    if (!derived) {
-      stateKp = await generateKeypair();
-      localStorage.setItem(STORAGE_STATE_KEY, JSON.stringify(stateKp.jwk));
-    }
-    sessionNotice = '';
-    sessionMsg.textContent = '';
-
-    if (!preserveArcade) setModeSwitch('sim');
-    closeSessionBtn.hidden = true;
-    hideSessionDrawer();
-    pushTxRow({
-      title: 'Closed StateAcct',
-      tag: 'RECLAIMED',
-      tagCls: 'tag-ok',
-      meta: `Refunded to ${shortPk(dest)}`,
-      txSig: sig,
-    });
-    if (preserveArcade) {
-      sessionBalanceEl.textContent = '0.0000 SOL';
-      sessionBalanceEl.className = 'tag';
-    } else {
-      await refreshSessionBalance();
-    }
-  } catch (err) {
-    pushTxRow({
-      title: 'Close error',
-      tag: 'ERROR',
-      tagCls: 'tag-danger',
-      meta: err.message || String(err),
-    });
-  } finally {
-    busy = false;
-  }
-});
-
-if (exportTxnsBtn) exportTxnsBtn.addEventListener('click', exportTxLog);
 
 // Download standalone 32 KB .gb from on-chain RomAcct
 downloadRomBtn.addEventListener('click', async () => {
@@ -3737,11 +2344,18 @@ async function initViewer3D() {
     const mod = await import('./viewer3d.js?v=21');
     const instance = await mod.createModRetroViewer(viewer3dMount, canvas, {
       onButtonDown: (name) => {
-        if (activeCart?.mode === 'game') handleGameHold(name, true);
-        else handleButtonPress(name);
+        if (currentView === 'tetris') {
+          if (!arcadeRunActive && name === 'start') {
+            attemptStartTetrisRun();
+            return;
+          }
+          handleGameHold(name, true);
+        } else if (activeCart?.mode === 'signer') {
+          handleButtonPress(name);
+        }
       },
       onButtonUp: (name) => {
-        if (activeCart?.mode === 'game') handleGameHold(name, false);
+        if (currentView === 'tetris') handleGameHold(name, false);
       },
     });
     viewer = instance;
@@ -3768,25 +2382,25 @@ async function initViewer3D() {
 async function bootstrap() {
   drawHomeScreen();
   if (document.fonts?.ready) {
-    document.fonts.ready.then(() => { if (!activeCart) drawHomeScreen(); });
+    document.fonts.ready.then(() => {
+      if (!activeCart && currentView === 'signatures') drawHomeScreen();
+    });
   }
   initViewer3D();
+
+  const startView = arcadeViewFromLocation(location.hash, location.search);
+  currentView = startView;
+  applyViewChrome(startView);
+  if (startView === 'tetris') enterTetrisView();
+
   try {
     const res = await fetch('deployment.json', { cache: 'no-cache' });
     if (!res.ok) throw new Error(`Missing deployment.json (HTTP ${res.status})`);
     deployment = await res.json();
-
     rpc = new SolanaRpc(deployment.rpcUrl);
-    clusterShortLabel = deployment.cluster === 'mainnet-beta' ? 'Mainnet' : 'Devnet';
-    clusterPrettyLabel = deployment.cluster === 'mainnet-beta' ? 'Solana Mainnet' : 'Solana Devnet';
-    sessionCluster.textContent = clusterPrettyLabel;
-    updateModeLabels();
-    updateCartDemoMode();
-
     explorerProgramLink.href = explorerAddress(deployment.programId);
     mStatus.textContent = 'STANDBY';
-    updateExportBtn();
-    await probeArcadeMode();
+    if (currentView === 'tetris') activeRomPubkey = deployment.roms?.tetris?.pubkey || activeRomPubkey;
   } catch (err) {
     mStatus.textContent = 'OFFLINE';
     mStatus.className = 'metric-v danger';
