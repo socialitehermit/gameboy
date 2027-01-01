@@ -4,7 +4,7 @@
   "explorerCluster": "",
   "deployedAt": "2027-01-01T04:20:10.140Z",
   "programId": "GameBoyCabB2d46jYHJtLF9njCQjzHFNd2KDZzEXBTwv",
-  "elfBytes": 22544,
+  "elfBytes": 46576,
   "roms": {
     "v2_pq": {
       "pubkey": "7Z2z8t2yrFxNrEB9kvrf1EJJRFT2LxpvDiMghsw7mmro",
@@ -13,7 +13,7 @@
       "slot": 0,
       "bootJoy": 0,
       "size": 32768,
-      "sha256": "7d30126ca92d11366fe1334115bc74482c701bc7f8337111a07a990d9f285b1d",
+      "sha256": "3a4f61d659f3925c183ba9119df5de37c29539109d887b7d5005cc322739a51b",
       "bootCu": 654349
     },
     "legacy_multi_danger": {
@@ -23,7 +23,7 @@
       "slot": 1,
       "bootJoy": 1,
       "size": 32768,
-      "sha256": "7d30126ca92d11366fe1334115bc74482c701bc7f8337111a07a990d9f285b1d",
+      "sha256": "3a4f61d659f3925c183ba9119df5de37c29539109d887b7d5005cc322739a51b",
       "bootCu": 663311
     },
     "v0_alt": {
@@ -33,7 +33,7 @@
       "slot": 2,
       "bootJoy": 2,
       "size": 32768,
-      "sha256": "7d30126ca92d11366fe1334115bc74482c701bc7f8337111a07a990d9f285b1d",
+      "sha256": "3a4f61d659f3925c183ba9119df5de37c29539109d887b7d5005cc322739a51b",
       "bootCu": 641800
     },
     "v1": {
@@ -43,7 +43,7 @@
       "slot": 3,
       "bootJoy": 4,
       "size": 32768,
-      "sha256": "7d30126ca92d11366fe1334115bc74482c701bc7f8337111a07a990d9f285b1d",
+      "sha256": "3a4f61d659f3925c183ba9119df5de37c29539109d887b7d5005cc322739a51b",
       "bootCu": 659255
     },
     "tetris": {

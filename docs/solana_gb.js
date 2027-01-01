@@ -12,6 +12,7 @@ export const STATE_SIZE = 22560;
 const OFF_FRAME_COUNT = 48;
 const OFF_TOTAL_INSNS = 56;
 const OFF_LAST_INSNS = 72;
+export const OFF_LAST_HALT_FF = 76;
 const OFF_INITIALIZED = 77;
 const OFF_WRAM = 8320;
 const OFF_HRAM = 16672;
@@ -209,6 +210,7 @@ export function parseStateAccount(buf) {
     frameCount: Number(dv.getBigUint64(OFF_FRAME_COUNT, true)),
     totalInsns: Number(dv.getBigUint64(OFF_TOTAL_INSNS, true)),
     lastInsns: dv.getUint32(OFF_LAST_INSNS, true),
+    haltFf: buf[OFF_LAST_HALT_FF],
     initialized: buf[OFF_INITIALIZED],
     wram: buf.subarray(OFF_WRAM, OFF_WRAM + 96),
     sig: buf.subarray(OFF_SIG, OFF_SIG + 64),
@@ -494,10 +496,18 @@ export class SolanaRpc {
         });
         if (!res.ok) throw new Error(`RPC HTTP ${res.status}`);
         const json = await res.json();
-        if (json.error) throw new Error(`RPC ${method}: ${json.error.message || JSON.stringify(json.error)}`);
+        if (json.error) {
+          const rpcErr = new Error(
+            `RPC ${method}: ${json.error.message || JSON.stringify(json.error)}` +
+            (json.error.data?.err ? ` (${JSON.stringify(json.error.data.err)})` : ''),
+          );
+          rpcErr.rpcCode = json.error.code;
+          throw rpcErr;
+        }
         return json.result;
       } catch (err) {
         lastErr = err;
+        if (err?.rpcCode === -32002) break;
         if (attempt < 2) await new Promise((r) => setTimeout(r, 250 * (attempt + 1)));
       } finally {
         clearTimeout(timer);
@@ -573,9 +583,9 @@ export class SolanaRpc {
     throw new ConfirmTimeoutError();
   }
 
-  async confirmSignatures(sigs, timeoutMs = 45000, commitment = 'confirmed') {
+  async confirmSignatures(sigs, timeoutMs = 45000, commitment = 'confirmed', pollMs = null) {
     const start = Date.now();
-    const pollMs = commitment === 'processed' ? 180 : 400;
+    const sleepMs = pollMs ?? (commitment === 'processed' ? 80 : 400);
     const okStatuses = commitment === 'processed'
       ? new Set(['processed', 'confirmed', 'finalized'])
       : new Set(['confirmed', 'finalized']);
@@ -591,7 +601,7 @@ export class SolanaRpc {
         if (v.err) throw new Error(`Tx ${sigs[i]} failed: ${JSON.stringify(v.err)}`);
       }
       if (allDone) return;
-      await new Promise((res) => setTimeout(res, pollMs));
+      await new Promise((res) => setTimeout(res, sleepMs));
     }
     throw new ConfirmTimeoutError();
   }

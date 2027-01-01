@@ -122,6 +122,7 @@ class RefGameBoy:
             return self.state[OFF_OAM + (addr - 0xFE00)]
         if addr < 0xFF00:
             return 0x00
+        self.state[OFF_LOOP_READ] = 1
         if addr < 0xFF80:
             return self._read_io(addr, executed)
         if addr < 0xFFFF:
@@ -292,14 +293,16 @@ class RefGameBoy:
                 return p
             # Idle-loop fast-forward: repeated branch to the same target with an IO/HRAM read
             # and no memory write (e.g. LDH A,(n); AND A; JR Z) skips the spin to VBlank.
+            lr = self.state[OFF_LOOP_READ]
             lw = self.state[OFF_LOOP_WRITE]
+            self.state[OFF_LOOP_READ] = 0
             self.state[OFF_LOOP_WRITE] = 0
-            if p == loop_tgt and lw == 0:
+            if p == loop_tgt and lr != 0 and lw == 0:
                 loop_cnt += 1
             else:
                 loop_cnt = 0
             loop_tgt = p
-            if (loop_cnt >= 2 and lw == 0
+            if (loop_cnt >= 2 and lr != 0 and lw == 0
                     and vb_fired == 0 and executed < 16416 and (self.state[OFF_LCDC] & 0x80) != 0):
                 skip = 16416 - executed
                 if steps_left >= skip:

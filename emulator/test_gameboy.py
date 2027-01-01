@@ -12,10 +12,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "common"))
 from sbpf_sim import SbpfVM
 
 from constants import (
-    ROM_SIZE, STATE_SIZE, OFF_ROM_BANK, OFF_KEY1,
+    ROM_SIZE, STATE_SIZE, OFF_ROM_BANK, OFF_KEY1, OFF_B,
     OFF_AF, OFF_BC, OFF_DE, OFF_HL, OFF_SP, OFF_PC,
     OFF_LY, OFF_DIV, OFF_TIMA, OFF_IF, OFF_IE, OFF_LCDC, OFF_SCY, OFF_SCX, OFF_BGP,
     OFF_FRAME_COUNT, OFF_TOTAL_INSNS, OFF_TOTAL_CYCLES, OFF_LAST_INSNS, OFF_LAST_HALT_FF,
+    OFF_LOOP_READ,
     OFF_VRAM, OFF_WRAM, OFF_OAM, OFF_HRAM, OFF_FB,
     FB_WIDTH, FB_HEIGHT, FB_PIXELS, FB_SIZE,
     IX_INIT, IX_WRITE_ROM_CHUNK, IX_STEP_FRAME, IX_CLOSE_ACCT,
@@ -695,6 +696,251 @@ def run_vblank_irq_test(vm: SbpfVM) -> dict:
     return {"cu": cu, "isr_count": ref.state[OFF_WRAM]}
 
 
+def run_idle_loop_gate_test(vm: SbpfVM) -> dict:
+    """Idle-loop VBlank fast-forward gate: OFF_LOOP_READ / OFF_LOOP_WRITE parity with docs/gb.js."""
+    # (a) Pure register delay loop with LCD on: no IO/HRAM reads -> must NOT fast-forward.
+    g = GbAsm("IDLE REG LOOP")
+    g.org(0x0150); g.label("start")
+    g.ld_r_d8("A", 0x91); g.ldh_a8_a(0x40)         # LCD on
+    g.ei(); g.nop()
+    g.ld_r_d8("B", 200)
+    g.label("loop")
+    g.dec_r("B"); g.jr_cc("NZ", "loop")
+    g.halt()
+    rom_a = g.build_rom("start")
+    ref_a = RefGameBoy(rom_a); assert ref_a.init() == 0
+    ret, _, vm_st = vm_init(vm, rom_a, bytes(STATE_SIZE)); assert ret == 0
+    assert ref_a.step_frame(0, 25000, render_ppu=1) == 0
+    ret, _, vm_st = vm_step_frame(vm, rom_a, vm_st, 0, 25000, render_ppu=1); assert ret == 0
+    assert diff_states("idle_reg_loop", vm_st, bytes(ref_a.state)) == 0
+    insns_a = struct.unpack_from("<I", ref_a.state, OFF_LAST_INSNS)[0]
+    assert insns_a < 1000, f"Register delay loop fast-forwarded: executed={insns_a}"
+    assert ref_a.state[OFF_B] == 0, f"Register delay loop incomplete: B={ref_a.state[OFF_B]}"
+
+    # (b) IO polling loop: LDH A,(0x44) sets OFF_LOOP_READ -> fast-forwards to VBlank.
+    g = GbAsm("IDLE IO LOOP")
+    g.org(0x0150); g.label("start")
+    g.ld_r_d8("A", 0x91); g.ldh_a8_a(0x40)         # LCD on
+    g.ei(); g.nop()
+    g.label("loop")
+    g.ldh_a_a8(0x44); g.cp_a_d8(144); g.jr_cc("C", "loop")
+    g.halt()
+    rom_b = g.build_rom("start")
+    ref_b = RefGameBoy(rom_b); assert ref_b.init() == 0
+    ret, _, vm_st = vm_init(vm, rom_b, bytes(STATE_SIZE)); assert ret == 0
+    assert ref_b.step_frame(0, 25000, render_ppu=1) == 0
+    ret, _, vm_st = vm_step_frame(vm, rom_b, vm_st, 0, 25000, render_ppu=1); assert ret == 0
+    assert diff_states("idle_io_loop", vm_st, bytes(ref_b.state)) == 0
+    insns_b = struct.unpack_from("<I", ref_b.state, OFF_LAST_INSNS)[0]
+    assert insns_b >= 16416, f"IO polling loop did not fast-forward: executed={insns_b}"
+
+    # (c) POP / RET with SP in HRAM (0xFFFC): HRAM fast paths must set OFF_LOOP_READ.
+    g = GbAsm("HRAM POP")
+    g.org(0x0150); g.label("start")
+    g.ld_rr_d16("SP", 0xFFFC)
+    g.label("loop")
+    g.pop("BC")
+    g.ld_rr_d16("SP", 0xFFFC)
+    g.jr("loop")
+    rom_c = g.build_rom("start")
+    ref_c = RefGameBoy(rom_c); assert ref_c.init() == 0
+    ret, _, vm_st = vm_init(vm, rom_c, bytes(STATE_SIZE)); assert ret == 0
+    assert ref_c.step_frame(0, 300, render_ppu=0) == 0
+    ret, _, vm_st = vm_step_frame(vm, rom_c, vm_st, 0, 300, render_ppu=0); assert ret == 0
+    assert diff_states("hram_pop", vm_st, bytes(ref_c.state)) == 0
+    assert ref_c.state[OFF_LOOP_READ] == 1, f"HRAM POP did not set OFF_LOOP_READ: {ref_c.state[OFF_LOOP_READ]}"
+
+    g = GbAsm("HRAM RET")
+    g.org(0x0150); g.label("start")
+    g.ld_rr_d16("SP", 0xFFFC)
+    g.ld_r_d8("A", 0x60); g.ldh_a8_a(0xFC)         # return addr low  = 0x0160
+    g.ld_r_d8("A", 0x01); g.ldh_a8_a(0xFD)         # return addr high = 0x01
+    g.ret()
+    g.org(0x0160); g.label("after")
+    g.nop(); g.jr("after")
+    rom_d = g.build_rom("start")
+    ref_d = RefGameBoy(rom_d); assert ref_d.init() == 0
+    ret, _, vm_st = vm_init(vm, rom_d, bytes(STATE_SIZE)); assert ret == 0
+    assert ref_d.step_frame(0, 300, render_ppu=0) == 0
+    ret, _, vm_st = vm_step_frame(vm, rom_d, vm_st, 0, 300, render_ppu=0); assert ret == 0
+    assert diff_states("hram_ret", vm_st, bytes(ref_d.state)) == 0
+    assert ref_d.state[OFF_LOOP_READ] == 1, f"HRAM RET did not set OFF_LOOP_READ: {ref_d.state[OFF_LOOP_READ]}"
+
+    return {"reg_insns": insns_a, "io_insns": insns_b}
+
+
+def run_sbc_boundary_test(vm: SbpfVM) -> dict:
+    """Exhaustive boundary test for standalone SBC (r, (HL), d8) and all fused SBC/sub16 peepholes
+    across (A=0x00, B=0xFF, C=1) [diff=-256], (0x00, 0xFF, C=0), (0xFF, 0x00, C=1),
+    (0x00, 0x00, C=1), (0x00, 0x00, C=0), and (0x10, 0x0F, C=1)."""
+    vectors = [
+        (0x00, 0xFF, 1),  # diff = -256 -> A=0x00, F=0xF0 (Z=1, N=1, H=1, C=1)
+        (0x00, 0xFF, 0),  # diff = -255 -> A=0x01, F=0x70 (Z=0, N=1, H=1, C=1)
+        (0xFF, 0x00, 1),  # diff = +254 -> A=0xFE, F=0x60 (Z=0, N=1, H=1, C=0)
+        (0x00, 0x00, 1),  # diff = -1   -> A=0xFF, F=0x70 (Z=0, N=1, H=1, C=1)
+        (0x00, 0x00, 0),  # diff = 0    -> A=0x00, F=0xC0 (Z=1, N=1, H=0, C=0)
+        (0x10, 0x0F, 1),  # diff = 0    -> A=0x00, F=0xE0 (Z=1, N=1, H=1, C=0)
+    ]
+
+    g = GbAsm("SBC BOUNDARY")
+    g.org(0x0150)
+    g.label("start")
+    g.di()
+    g.ld_rr_d16("SP", 0xDFFE)
+    out_ptr = 0xC200
+
+    def emit_set_cy(cy: int):
+        if cy:
+            g.scf()
+        else:
+            g.and_a_r("A")  # clears C
+
+    def emit_save_af():
+        nonlocal out_ptr
+        # Push AF -> pop DE -> write E (flags) and D (A) to out_ptr!
+        g.emit(0xF5, 0xD1)
+        g.ld_r_r("A", "D"); g.ld_a16_a(out_ptr)
+        g.ld_r_r("A", "E"); g.ld_a16_a(out_ptr + 1)
+        out_ptr += 2
+
+    # 1..3: Standalone SBC A, B (0x98), SBC A, (HL) (0x9E), SBC A, d8 (0xDE)
+    for a_val, b_val, cy in vectors:
+        # SBC A, B
+        emit_set_cy(cy)
+        g.ld_r_d8("A", a_val); g.ld_r_d8("B", b_val)
+        g.emit(0x98)
+        emit_save_af()
+
+        # SBC A, (HL) (standalone, followed by F5 PUSH AF so unfused)
+        g.ld_r_d8("A", b_val); g.ld_a16_a(0xC100)
+        g.ld_rr_d16("HL", 0xC100)
+        emit_set_cy(cy)
+        g.ld_r_d8("A", a_val)
+        g.emit(0x9E)
+        emit_save_af()
+
+        # SBC A, d8
+        emit_set_cy(cy)
+        g.ld_r_d8("A", a_val)
+        g.emit(0xDE, b_val)
+        emit_save_af()
+
+    # 4: Fused op1a_sbc_de (1A 9E 12 1C 2C) across all 6 vectors (plus E=0xFF, L=0xFF wrap!)
+    for idx, (a_val, b_val, cy) in enumerate(vectors):
+        de_addr = 0xC110 if idx < 5 else 0xC1FF
+        hl_addr = 0xC120 if idx < 5 else 0xC3FF
+        g.ld_r_d8("A", a_val); g.ld_a16_a(de_addr)
+        g.ld_r_d8("A", b_val); g.ld_a16_a(hl_addr)
+        g.ld_rr_d16("DE", de_addr); g.ld_rr_d16("HL", hl_addr)
+        emit_set_cy(cy)
+        g.emit(0x1A, 0x9E, 0x12, 0x1C, 0x2C)
+        emit_save_af()
+
+    # 5: Fused op1a_sbc_bc_chk (1A 9E 02 1C 2C 0C) across all 6 vectors (with C=0xFF wrap on idx=0!)
+    for idx, (a_val, b_val, cy) in enumerate(vectors):
+        bc_addr = 0xC4FF if idx == 0 else (0xC410 + idx)
+        g.ld_r_d8("A", a_val); g.ld_a16_a(0xC130)
+        g.ld_r_d8("A", b_val); g.ld_a16_a(0xC140)
+        g.ld_rr_d16("DE", 0xC130); g.ld_rr_d16("HL", 0xC140); g.ld_rr_d16("BC", bc_addr)
+        emit_set_cy(cy)
+        g.emit(0x1A, 0x9E, 0x02, 0x1C, 0x2C, 0x0C)
+        emit_save_af()
+
+    # 6: Fused op1a_fe_sub_chk (1A 9E 02 13 23 03) across all 6 vectors
+    for idx, (a_val, b_val, cy) in enumerate(vectors):
+        g.ld_r_d8("A", a_val); g.ld_a16_a(0xC150)
+        g.ld_r_d8("A", b_val); g.ld_a16_a(0xC160)
+        g.ld_rr_d16("DE", 0xC150); g.ld_rr_d16("HL", 0xC160); g.ld_rr_d16("BC", 0xC430 + idx)
+        emit_set_cy(cy)
+        g.emit(0x1A, 0x9E, 0x02, 0x13, 0x23, 0x03)
+        emit_save_af()
+
+    # 7: Fused op1a_ml_sub_lo (1A 9E 02 1C 23 0C) with HL in ROM (0x3900..0x3905) AND HL in WRAM
+    for idx, (a_val, b_val, cy) in enumerate(vectors):
+        # HL in ROM at 0x3900 + idx
+        g.ld_r_d8("A", a_val); g.ld_a16_a(0xC170)
+        g.ld_rr_d16("DE", 0xC170); g.ld_rr_d16("HL", 0x3900 + idx); g.ld_rr_d16("BC", 0xC450 + idx)
+        emit_set_cy(cy)
+        g.emit(0x1A, 0x9E, 0x02, 0x1C, 0x23, 0x0C)
+        emit_save_af()
+        # HL in WRAM
+        g.ld_r_d8("A", a_val); g.ld_a16_a(0xC170)
+        g.ld_r_d8("A", b_val); g.ld_a16_a(0xC180)
+        g.ld_rr_d16("DE", 0xC170); g.ld_rr_d16("HL", 0xC180); g.ld_rr_d16("BC", 0xC460 + idx)
+        emit_set_cy(cy)
+        g.emit(0x1A, 0x9E, 0x02, 0x1C, 0x23, 0x0C)
+        emit_save_af()
+
+    # 8: Fused op1a_ml_sub_mid (1A DE 00 02 1C 0C 25) with (A=0x00, C=1) and (A=0x00, C=0)
+    for a_val, cy in [(0x00, 1), (0x00, 0), (0xFF, 1), (0x01, 1)]:
+        g.ld_r_d8("A", a_val); g.ld_a16_a(0xC190)
+        g.ld_rr_d16("DE", 0xC190); g.ld_rr_d16("BC", 0xC480); g.ld_r_d8("H", 0x01)
+        emit_set_cy(cy)
+        g.emit(0x1A, 0xDE, 0x00, 0x02, 0x1C, 0x0C, 0x25)
+        emit_save_af()
+
+    # 9: Fused op7b_sub16 (7B 96 5F 26 3C 7A 9E 57 30 01 0D) across 4 16-bit LUT slots at 0x3A00/0x3C00:
+    #   slot 0: E=0x00, D=0x00, lo=0x01, hi=0xFF -> borrow0=1, diff_hi = 0 - 255 - 1 = -256! (C=0x00 -> 0xFF)
+    #   slot 1: E=0x05, D=0x00, lo=0x05, hi=0xFF -> borrow0=0, diff_hi = 0 - 255 - 0 = -255! (C=0x01 -> 0x00)
+    #   slot 2: E=0x00, D=0xFF, lo=0x01, hi=0xFE -> borrow0=1, diff_hi = 255 - 254 - 1 = 0!  (no DEC C)
+    #   slot 3: E=0x00, D=0x00, lo=0x00, hi=0x00 -> borrow0=0, diff_hi = 0!                  (no DEC C)
+    sub16_cases = [
+        (0, 0x00, 0x00, 0x00),
+        (1, 0x05, 0x00, 0x01),
+        (2, 0x00, 0xFF, 0x42),
+        (3, 0x00, 0x00, 0x42),
+    ]
+    for slot, e_in, d_in, c_in in sub16_cases:
+        g.ld_r_d8("E", e_in); g.ld_r_d8("D", d_in); g.ld_r_d8("C", c_in)
+        g.ld_rr_d16("HL", 0x3A00 + slot)
+        g.emit(0x7B, 0x96, 0x5F, 0x26, 0x3C, 0x7A, 0x9E, 0x57, 0x30, 0x01, 0x0D)
+        # Save C, D, E, then AF
+        g.emit(0xF5)
+        g.ld_r_r("A", "C"); g.ld_a16_a(out_ptr)
+        g.ld_r_r("A", "D"); g.ld_a16_a(out_ptr + 1)
+        g.ld_r_r("A", "E"); g.ld_a16_a(out_ptr + 2)
+        out_ptr += 3
+        g.emit(0xD1)
+        g.ld_r_r("A", "D"); g.ld_a16_a(out_ptr)
+        g.ld_r_r("A", "E"); g.ld_a16_a(out_ptr + 1)
+        out_ptr += 2
+
+    g.halt()
+
+    rom = bytearray(g.build_rom("start"))
+    # Populate ROM operands for op1a_ml_sub_lo at 0x3900..0x3905
+    for idx, (_, b_val, _) in enumerate(vectors):
+        rom[0x3900 + idx] = b_val
+    # Populate ROM table entries for op7b_sub16 at 0x3A00..0x3A03 (lo) and 0x3C00..0x3C03 (hi)
+    for slot, lo_b, hi_b in [(0, 0x01, 0xFF), (1, 0x05, 0xFF), (2, 0x01, 0xFE), (3, 0x00, 0x00)]:
+        rom[0x3A00 + slot] = lo_b
+        rom[0x3C00 + slot] = hi_b
+    rom[0x014D] = calc_header_checksum(rom)
+    gchk = calc_global_checksum(rom)
+    rom[0x014E] = (gchk >> 8) & 0xFF
+    rom[0x014F] = gchk & 0xFF
+    rom_bytes = bytes(rom)
+
+    ref = RefGameBoy(rom_bytes)
+    assert ref.init() == 0
+    ret, _, vm_st = vm_init(vm, rom_bytes, bytes(STATE_SIZE))
+    assert ret == 0
+    assert ref.step_frame(0, 10000, render_ppu=0) == 0
+    ret, cu, vm_st = vm_step_frame(vm, rom_bytes, vm_st, 0, 10000, render_ppu=0)
+    assert ret == 0
+    assert diff_states("sbc_boundary_all_paths", vm_st, bytes(ref.state)) == 0
+
+    # Explicitly assert (A=0x00, B=0xFF, C=1) [diff=-256] produced A=0x00, F=0xF0 (Z=1,N=1,H=1,C=1)
+    # on standalone SBC A,B / SBC A,(HL) / SBC A,d8 and C=0xFF, D=0x00, E=0xFF, F&0x10==0x10 on op7b_sub16 slot 0!
+    w0 = vm_st[OFF_WRAM + 0x200 : OFF_WRAM + 0x206]
+    assert list(w0) == [0x00, 0xF0, 0x00, 0xF0, 0x00, 0xF0], f"Standalone SBC -256 mismatch: {[hex(x) for x in w0]}"
+    # Check last 4 op7b_sub16 records (5 bytes each: C, D, E, A, F)
+    sub16_off = OFF_WRAM + (out_ptr - 0xC000) - 20
+    s0 = list(vm_st[sub16_off : sub16_off + 5])
+    assert s0 == [0xFF, 0x00, 0xFF, 0x00, 0x70], f"op7b_sub16 -256 slot 0 mismatch: {[hex(x) for x in s0]}"
+    return {"cu": cu, "checks": (out_ptr - 0xC200) // 2}
+
+
 def run_tetris_test(vm: SbpfVM) -> dict:
     """Real 32 KB Tetris (World) (Rev A): LY==148 LCD init wait + busy-wait VBlank IRQ boot frames."""
     rom_path = ROOT.parent / "docs" / "roms" / "gb_tetris.gb"
@@ -767,6 +1013,12 @@ def main():
 
     vb = run_vblank_irq_test(vm)
     print(f"[PASS] VBlank IRQ busy-wait : 3 frames bit-exact, {vb['isr_count']} ISRs (no HALT)")
+
+    idle = run_idle_loop_gate_test(vm)
+    print(f"[PASS] Idle-loop VBlank gate: reg-delay executed={idle['reg_insns']} (<1000, no FF), IO-poll executed={idle['io_insns']} (>=16416, FF), HRAM POP/RET OFF_LOOP_READ=1 bit-exact")
+
+    sbc_b = run_sbc_boundary_test(vm)
+    print(f"[PASS] SBC/-256 boundary    : {sbc_b['checks']} standalone & fused register/flag checks bit-exact ({sbc_b['cu']:,} CU)")
 
     tet = run_tetris_test(vm)
     print(f"[PASS] gb_tetris.gb (World Rev A, 32 KB): 4 boot frames + 2 steady frames bit-exact, copyright screen 1,959 B FB")

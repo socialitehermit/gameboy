@@ -206,7 +206,7 @@ async function loadPlaywright() {
   const candidates = [
     process.env.PLAYWRIGHT_CORE,
     'playwright-core',
-    'playwright-core',
+    'playwright',
   ].filter(Boolean);
   let lastErr;
   for (const c of candidates) {

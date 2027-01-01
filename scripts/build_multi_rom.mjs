@@ -123,11 +123,14 @@ for (let i = 0; i < 4; i++) {
   console.log(`  slot ${i} (bootJoy=0x${slots[i].bootJoy.toString(16).padStart(2, '0')}): ${slots[i].id.padEnd(20)} ${slots[i].bytes.length} B @ 0x${(0x4000 + i * 0x400).toString(16)}`);
 }
 
-// Emit 2,048-byte compact Space Invaders ROM (all bytes >= 2048 are verified 0x00)
-const fullInv = new Uint8Array(fs.readFileSync(path.join(DOCS_ROMS, 'gb_invaders.gb')));
-for (let i = 2048; i < fullInv.length; i++) {
-  if (fullInv[i] !== 0) throw new Error(`gb_invaders.gb has non-zero byte at 0x${i.toString(16)}`);
+// Emit 2,048-byte compact Space Invaders ROM if docs/roms/gb_invaders.gb is present
+const invFullPath = path.join(DOCS_ROMS, 'gb_invaders.gb');
+if (fs.existsSync(invFullPath)) {
+  const fullInv = new Uint8Array(fs.readFileSync(invFullPath));
+  for (let i = 2048; i < fullInv.length; i++) {
+    if (fullInv[i] !== 0) throw new Error(`gb_invaders.gb has non-zero byte at 0x${i.toString(16)}`);
+  }
+  const inv2kPath = path.join(DOCS_ROMS, 'gb_invaders_2kb.gb');
+  fs.writeFileSync(inv2kPath, fullInv.subarray(0, 2048));
+  console.log(`Wrote ${inv2kPath} (2,048 B compact Space Invaders)`);
 }
-const inv2kPath = path.join(DOCS_ROMS, 'gb_invaders_2kb.gb');
-fs.writeFileSync(inv2kPath, fullInv.subarray(0, 2048));
-console.log(`Wrote ${inv2kPath} (2,048 B compact Space Invaders)`);

@@ -137,27 +137,27 @@ async function sendTx(instructions, { cuLimit = 300_000, getLogs = true } = {}) 
   throw new Error('timeout confirming ' + sig);
 }
 
-/** Pipeline a batch of sequential StepFrame(render_ppu=0) transactions for fast on-chain Ed25519 signing. */
-async function sendSigningBatch(progAddr, romAddr, stateAddr, batchSize, startNonce) {
+/** Pipeline a batch of sequential 2-ix StepFrame(render_ppu=0) transactions for fast on-chain Ed25519 signing. */
+async function sendSigningBatch(progAddr, romAddr, stateAddr, batchSize, startNonce, perIx = 43000) {
   const { value: bh } = await rpc.getLatestBlockhash().send();
-  const sigs = [];
-  for (let i = 0; i < batchSize; i++) {
-    // Unique maxInsns (34000 + 0..255) prevents duplicate-tx dedup in the same blockhash
-    const maxInsns = 34000 + ((startNonce + i) & 0xff);
-    const ix = stepFrameIx(progAddr, romAddr, stateAddr, 0, maxInsns, 0);
+  const signedB64s = await Promise.all(Array.from({ length: batchSize }, async (_, i) => {
+    const ix0Insns = perIx + ((startNonce + i) & 0xff);
+    const ix0 = stepFrameIx(progAddr, romAddr, stateAddr, 0, ix0Insns, 0);
+    const ix1 = stepFrameIx(progAddr, romAddr, stateAddr, 0, perIx, 0);
     const msg = pipe(
       createTransactionMessage({ version: 1 }),
       m => setTransactionMessageFeePayerSigner(payer, m),
       m => setTransactionMessageLifetimeUsingBlockhash(bh, m),
       m => setTransactionMessageConfig({ computeUnitLimit: 1_400_000, loadedAccountsDataSizeLimit: 64 * 1024 * 1024 }, m),
-      m => appendTransactionMessageInstructions([ix], m),
+      m => appendTransactionMessageInstructions([ix0, ix1], m),
     );
     const signed = await signTransactionMessageWithSigners(msg);
-    const b64 = getBase64EncodedWireTransaction(signed);
-    const sig = await rpc.sendTransaction(b64, { encoding: 'base64', skipPreflight: true }).send();
-    sigs.push(sig);
-  }
-  // Wait for all signatures in this batch to confirm
+    return getBase64EncodedWireTransaction(signed);
+  }));
+  const sigs = await Promise.all(
+    signedB64s.map((b64) => rpc.sendTransaction(b64, { encoding: 'base64', skipPreflight: true }).send()),
+  );
+  // Wait for all signatures in this batch to reach processed/confirmed
   for (let poll = 0; poll < 150; poll++) {
     const st = await rpc.getSignatureStatuses(sigs).send();
     let allDone = true;
@@ -170,7 +170,7 @@ async function sendSigningBatch(progAddr, romAddr, stateAddr, batchSize, startNo
       }
     }
     if (allDone) return sigs.length;
-    await new Promise(r => setTimeout(r, 60));
+    await new Promise(r => setTimeout(r, 50));
   }
   throw new Error('timeout confirming signing batch');
 }
@@ -282,10 +282,12 @@ for (const c of meta.cases) {
         const cur = await readState(stateAcct.address);
         if (cur.wram[0] === 0xA1) break;
         if (signTxs > 1600) throw new Error(`${c.name}: on-chain Ed25519 did not finish in 1600 txs (status=0x${cur.wram[0].toString(16)})`);
-        // Use smaller batch near the end (~1120 txs total for 39.3M insns at 35k/tx)
-        const remainingEst = Math.max(1, Math.ceil((39_800_000 - (cur.totalInsns - stBefore.totalInsns)) / 34000));
-        const batch = remainingEst > 40 ? 32 : Math.max(1, Math.min(16, remainingEst));
-        signTxs += await sendSigningBatch(progAddr, romAcct.address, stateAcct.address, batch, nonce);
+        const doneInsns = cur.totalInsns - stBefore.totalInsns;
+        const expTotal = 17_850_000;
+        const perIx = (doneInsns >= 1_450_000 && doneInsns <= 13_000_000) ? 56000 : 43000;
+        const remainingEst = Math.max(1, Math.ceil((expTotal - doneInsns) / (perIx * 2)));
+        const batch = remainingEst > 32 ? 28 : Math.max(1, remainingEst);
+        signTxs += await sendSigningBatch(progAddr, romAcct.address, stateAcct.address, batch, nonce, perIx);
         nonce += batch;
       }
       // Final frame with render_ppu=1 to render the SIGNED! ED25519 screen

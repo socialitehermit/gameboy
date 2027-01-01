@@ -229,21 +229,14 @@ class Asm:
         ro = bytes(self.rodata)
         tx = bytes(self.code)
 
-        # Layout matching gal_5 / Agave sBPF v3 exactly:
+        # Planck 176-byte 2-PHDR SIMD-0189 sBPFv3 ELF (zero dead section headers or .shstrtab):
         # 0x00..0x40: ELF64 header (64 B)
-        # 0x40..0xe8: 3 Program headers (3 * 56 = 168 B) -> ends at 0xe8 (8-byte aligned!)
-        # 0xe8..:     .rodata (vaddr 0x0)
-        # ...:        .text   (vaddr 0x100000000)
-        # ...:        .shstrtab
-        # ...:        4 Section headers (4 * 64 = 256 B)
-        shstrtab = b"\x00.rodata\x00.text\x00.shstrtab\x00"
-        ro_off = 0xe8
+        # 0x40..0xB0: 2 Program headers (2 * 56 = 112 B) -> ends at 0xB0 (176, 8-byte aligned!)
+        # 0xB0..:     .rodata (PF_R=4, vaddr 0x0)
+        # ...:        .text   (PF_X=1, vaddr 0x100000000)
+        ro_off = 64 + 2 * 56  # 176
         tx_off = ro_off + len(ro)
-        shstr_off = tx_off + len(tx)
-        sh_off = (shstr_off + len(shstrtab) + 7) & ~7
-        pad_sh = sh_off - (shstr_off + len(shstrtab))
 
-        # ELF64 header
         e_ident = b"\x7fELF\x02\x01\x01" + b"\x00" * 9
         ehdr = struct.pack(
             "<16sHHIQQQIHHHHHH",
@@ -253,24 +246,16 @@ class Asm:
             1,              # EV_CURRENT
             0x100000000,    # e_entry
             64,             # e_phoff
-            sh_off,         # e_shoff
+            0,              # e_shoff
             3,              # e_flags = SBPF v3!
             64,             # e_ehsize
             56,             # e_phentsize
-            3,              # e_phnum
-            64,             # e_shentsize
-            4,              # e_shnum
-            3,              # e_shstrndx
+            2,              # e_phnum (PT_LOAD .rodata + PT_LOAD .text)
+            0,              # e_shentsize
+            0,              # e_shnum
+            0,              # e_shstrndx
         )
-        # Program headers: LOAD .rodata (R=4), LOAD .text (X=1), NULL
         ph_ro = struct.pack("<IIQQQQQQ", 1, 4, ro_off, 0x0, 0x0, len(ro), len(ro), 8)
         ph_tx = struct.pack("<IIQQQQQQ", 1, 1, tx_off, 0x100000000, 0x100000000, len(tx), len(tx), 8)
-        ph_nu = struct.pack("<IIQQQQQQ", 0, 0, 0, 0, 0, 0, 0, 0)
 
-        # Section headers
-        sh_null = struct.pack("<IIQQQQIIQQ", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
-        sh_ro = struct.pack("<IIQQQQIIQQ", 1, 1, 0x2, 0x0, ro_off, len(ro), 0, 0, 8, 0)
-        sh_tx = struct.pack("<IIQQQQIIQQ", 9, 1, 0x6, 0x100000000, tx_off, len(tx), 0, 0, 8, 0)
-        sh_st = struct.pack("<IIQQQQIIQQ", 15, 3, 0, 0, shstr_off, len(shstrtab), 0, 0, 1, 0)
-
-        return ehdr + ph_ro + ph_tx + ph_nu + ro + tx + shstrtab + (b"\x00" * pad_sh) + sh_null + sh_ro + sh_tx + sh_st
+        return ehdr + ph_ro + ph_tx + ro + tx

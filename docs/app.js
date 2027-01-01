@@ -6,7 +6,7 @@ import {
   parseStateAccount, renderFbToRgba,
   generateKeypair, importKeypairFromJwk, keypairFromSeed, signLegacyTx, detectBrowserWallet,
   setComputeUnitLimitIx, concat, b58decode, ConfirmTimeoutError,
-} from './solana_gb.js?v=15';
+} from './solana_gb.js?v=16';
 import { loadWeb3 } from './web3_loader.js?v=3';
 import { GameBoy } from './gb.js?v=2';
 
@@ -33,7 +33,7 @@ const CARTRIDGES = [
   { id: 'legacy_multi_danger', title: 'Legacy 3-ix', fullTitle: 'Legacy, 3 instructions', tag: 'DANGER', tagCls: 'tag-danger', mode: 'signer' },
   { id: 'v0_alt', title: 'V0 + ALT', fullTitle: 'V0 + Lookup Table', tag: null, tagCls: '', mode: 'signer' },
   { id: 'v1', title: 'V1 TX', fullTitle: 'V1 (0x81) Transfer', tag: null, tagCls: '', mode: 'signer' },
-  { id: 'tetris', title: 'Tetris', fullTitle: 'Tetris', tag: 'GAME', tagCls: 'tag-game', mode: 'game', onchain: { framesPerTx: 16, maxInsns: 17000, cuLimit: 1400000 } },
+  { id: 'tetris', title: 'Tetris', fullTitle: 'Tetris', tag: 'GAME', tagCls: 'tag-game', mode: 'game', onchain: { framesPerTx: 14, maxInsns: 17000, cuLimit: 1400000 } },
 ];
 
 const PROOFS = [
@@ -154,6 +154,19 @@ let gameRowEl = null;
 const GAME_HOLD_KEYS = new Set(['left', 'right', 'up', 'down', 'a', 'start']);
 const LOCAL_GAME_FRAME_MS = 1000 / 60;
 const ONCHAIN_GAME_FRAMES_PER_TX = 6;
+const ONCHAIN_SIGN_PER_IX_SAFE = 43_000;
+const ONCHAIN_SIGN_PER_IX_FAST = 56_000;
+
+function expectedSignInsns(cartId) {
+  return (cartId === 'legacy_multi_danger' || cartId === 'v0_alt') ? 18_010_000 : 17_550_000;
+}
+
+function pickSignPerIxInsns(landedInsns, queuedMaxEnd) {
+  if (landedInsns >= 1_450_000 && queuedMaxEnd + 112_256 <= 16_000_000) {
+    return ONCHAIN_SIGN_PER_IX_FAST;
+  }
+  return ONCHAIN_SIGN_PER_IX_SAFE;
+}
 
 // Live Mainnet session state
 let sessionKp = null;
@@ -875,12 +888,13 @@ async function runLocalEd25519Signing(insnsStart) {
         finish(resolve, null);
       };
       abortPoll = setInterval(abort, 100);
+      const expInsns = expectedSignInsns(activeCart?.id);
       worker.onmessage = (ev) => {
         if (signingAbort) { abort(); return; }
         const msg = ev.data;
         if (msg.type === 'progress') {
           const done = msg.totalInsns - insnsStart;
-          const pct = Math.min(99, Math.round((done / 40_200_000) * 100));
+          const pct = Math.min(99, Math.round((done / expInsns) * 100));
           mStatus.textContent = `SIGNING ${pct}%`;
           updateTxRow(signingRowEl, {
             meta: `${pct}% · ${(done / 1e6).toFixed(1)}M insns`,
@@ -1180,11 +1194,11 @@ async function sendOnChainButton(bit) {
 async function runOnChainEd25519Signing(insnsStart, startSig, startCu = null) {
   signingAbort = false;
   setSigningVisual(true);
-  verifyBadge.textContent = 'Running ~1,120 live txs';
+  verifyBadge.textContent = 'Running ~170 live txs';
   verifyBadge.className = 'verify-badge';
   sigHexEl.textContent = 'Computing RFC 8032 Ed25519 on-chain…';
 
-  // Collapse the entire ~1,120-tx signing loop into ONE live updating row
+  // Collapse the entire ~170-tx pipelined signing stream into ONE live updating row
   signingRowEl = pushTxRow({
     title: 'On-chain Ed25519 signing',
     tag: 'SIGNING',
@@ -1201,59 +1215,142 @@ async function runOnChainEd25519Signing(insnsStart, startSig, startCu = null) {
     insns: insnsStart,
   });
 
+  const t0 = performance.now();
   const prog = deployment.programId;
   const rom = activeRomPubkey;
   const isPublicDevnet = rpc.url.includes('api.devnet.solana.com');
-  const paceMs = isPublicDevnet ? 560 : 40;
-  const batchSize = isPublicDevnet ? 6 : 24;
+  const isLocalRpc = /^https?:\/\/(127\.0\.0\.1|localhost)(:|\/|$)/.test(rpc.url);
+  const maxInFlight = isPublicDevnet ? 6 : (isLocalRpc ? 40 : 28);
+  const sendBurst = isPublicDevnet ? 1 : (isLocalRpc ? 16 : 8);
+  const sendStaggerMs = isPublicDevnet ? 560 : (isLocalRpc ? 0 : 8);
+  const pollMs = isPublicDevnet ? 250 : 60;
+  const okProcessed = new Set(['processed', 'confirmed', 'finalized']);
 
   let sentTxs = 1;
   let nonce = 1;
   let lastSig = startSig;
 
   try {
-    while (!signingAbort) {
-      const cur = parseStateAccount(await rpc.getAccountBytes(stateKp.pubkey));
-      const doneInsns = cur.totalInsns - insnsStart;
-      const pct = Math.min(99, Math.round((doneInsns / 39_800_000) * 100));
-      if (cur.wram[0] === 0xa1) break;
-      if (sentTxs > 1600) throw new Error('Signing exceeded 1,600 txs');
+    let cur = parseStateAccount(await rpc.getAccountBytes(stateKp.pubkey, 'processed'));
+    let targetInsns = expectedSignInsns(activeCart?.id);
+    let landedInsns = Math.max(0, cur.totalInsns - insnsStart);
+    const inFlight = [];
 
-      const remEst = Math.max(1, Math.ceil((39_800_000 - doneInsns) / 35000));
-      const count = Math.min(batchSize, remEst);
-      const bh = await rpc.getLatestBlockhash();
-      const sigs = [];
-      const batchEntries = [];
-      for (let i = 0; i < count; i++) {
-        const maxInsns = 35000 + ((nonce + i) & 0xff);
-        const ixs = [
-          setComputeUnitLimitIx(1_400_000),
-          stepFrameIx(prog, rom, stateKp.pubkey, 0, maxInsns, 0),
-        ];
-        const { b64 } = await signLegacyTx(sessionKp, [], bh, ixs);
-        const s = await rpc.call('sendTransaction', [b64, { encoding: 'base64', skipPreflight: true }]);
-        sigs.push(s);
-        batchEntries.push({ kind: 'sign', title: 'On-chain Ed25519 sign batch', signature: s, cu: 1_400_000, insns: maxInsns });
-        lastSig = s;
-        if (paceMs > 0) await new Promise((r) => setTimeout(r, paceMs));
+    const sumInFlightInsns = () => {
+      let s = 0;
+      for (let i = 0; i < inFlight.length; i++) s += inFlight[i].insns;
+      return s;
+    };
+
+    while (!signingAbort && cur.wram[0] !== 0xa1) {
+      if (sentTxs > 600) throw new Error('Signing exceeded 600 txs');
+
+      // Keep the validator banking stage continuously fed with 2-ix transactions
+      while (!signingAbort && inFlight.length < maxInFlight && (landedInsns + sumInFlightInsns()) < targetInsns) {
+        const slotsFree = maxInFlight - inFlight.length;
+        const burst = Math.min(sendBurst, slotsFree);
+        const bh = await rpc.getLatestBlockhash(true);
+        let queuedEnd = landedInsns + sumInFlightInsns();
+        const specs = [];
+        for (let i = 0; i < burst && queuedEnd < targetInsns; i++) {
+          const perIx = pickSignPerIxInsns(landedInsns, queuedEnd);
+          const ix0Insns = perIx + ((nonce + i) & 0xff);
+          const txInsns = ix0Insns + perIx;
+          const ixs = [
+            setComputeUnitLimitIx(1_400_000),
+            stepFrameIx(prog, rom, stateKp.pubkey, 0, ix0Insns, 0),
+            stepFrameIx(prog, rom, stateKp.pubkey, 0, perIx, 0),
+          ];
+          specs.push({ txInsns, ixs });
+          queuedEnd += txInsns;
+        }
+        if (!specs.length) break;
+        nonce += specs.length;
+
+        const signedBatch = await Promise.all(
+          specs.map((sp) => signLegacyTx(sessionKp, [], bh, sp.ixs)),
+        );
+        const sentBatch = await Promise.all(
+          signedBatch.map(async (signed, idx) => {
+            if (sendStaggerMs > 0 && idx > 0) {
+              await new Promise((r) => setTimeout(r, idx * sendStaggerMs));
+            }
+            const sig = await rpc.call('sendTransaction', [signed.b64, { encoding: 'base64', skipPreflight: true }]);
+            return {
+              sig,
+              b64: signed.b64,
+              insns: specs[idx].txInsns,
+              sentAt: Date.now(),
+              lastSendAt: Date.now(),
+              entry: { kind: 'sign', title: 'On-chain Ed25519 sign batch', signature: sig, cu: 1_400_000, insns: specs[idx].txInsns },
+            };
+          }),
+        );
+        inFlight.push(...sentBatch);
       }
-      let confirmed = false;
-      try {
-        await rpc.confirmSignatures(sigs, 20000);
-        confirmed = true;
-      } catch (err) {
-        // A dropped tx just means fewer frames ran; progress is read back from the StateAcct, so keep going.
-        if (!(err instanceof ConfirmTimeoutError)) throw err;
+
+      if (signingAbort) break;
+
+      if (inFlight.length > 0) {
+        const statuses = (await rpc.call('getSignatureStatuses', [inFlight.map((x) => x.sig)])).value;
+        const now = Date.now();
+        const newlyConfirmed = [];
+        let writeIdx = 0;
+        let evicted = false;
+        for (let i = 0; i < inFlight.length; i++) {
+          const item = inFlight[i];
+          const v = statuses[i];
+          if (v && okProcessed.has(v.confirmationStatus)) {
+            if (v.err) throw new Error(`Tx ${item.sig} failed: ${JSON.stringify(v.err)}`);
+            landedInsns += item.insns;
+            sentTxs++;
+            lastSig = item.sig;
+            newlyConfirmed.push(item.entry);
+            continue;
+          }
+          if (now - item.sentAt >= 15000) {
+            evicted = true;
+            rpc._cachedBh = null;
+            continue;
+          }
+          if (now - item.lastSendAt >= 2200) {
+            item.lastSendAt = now;
+            rpc.call('sendTransaction', [item.b64, { encoding: 'base64', skipPreflight: true }]).catch(() => {});
+          }
+          inFlight[writeIdx++] = item;
+        }
+        inFlight.length = writeIdx;
+
+        if (newlyConfirmed.length > 0) {
+          recordTxs(newlyConfirmed);
+          const pct = Math.min(99, Math.round((landedInsns / targetInsns) * 100));
+          mStatus.textContent = `SIGNING ${pct}%`;
+          updateTxRow(signingRowEl, {
+            meta: `${sentTxs} txs · ${pct}%`,
+            txSig: lastSig,
+            progress: pct,
+          });
+        }
+
+        if (evicted && inFlight.length === 0) {
+          cur = parseStateAccount(await rpc.getAccountBytes(stateKp.pubkey, 'processed'));
+          landedInsns = Math.max(0, cur.totalInsns - insnsStart);
+          continue;
+        }
+
+        if (newlyConfirmed.length === 0 && inFlight.length > 0) {
+          await new Promise((r) => setTimeout(r, pollMs));
+        }
       }
-      if (confirmed) recordTxs(batchEntries);
-      sentTxs += sigs.length;
-      nonce += sigs.length;
-      mStatus.textContent = `SIGNING ${pct}%`;
-      updateTxRow(signingRowEl, {
-        meta: `${sentTxs} txs confirmed · ${pct}%`,
-        txSig: lastSig,
-        progress: pct,
-      });
+
+      if (inFlight.length === 0) {
+        cur = parseStateAccount(await rpc.getAccountBytes(stateKp.pubkey, 'processed'));
+        if (cur.wram[0] === 0xa1) break;
+        landedInsns = Math.max(0, cur.totalInsns - insnsStart);
+        if (landedInsns >= targetInsns) {
+          targetInsns = landedInsns + ONCHAIN_SIGN_PER_IX_SAFE * 2;
+        }
+      }
     }
 
     if (!signingAbort) {
@@ -1261,9 +1358,10 @@ async function runOnChainEd25519Signing(insnsStart, startSig, startCu = null) {
         sessionKp,
         [],
         [stepFrameIx(prog, rom, stateKp.pubkey, 0, 25000, 1)],
-        { cuLimit: 400_000 },
+        { cuLimit: 400_000, commitment: 'confirmed' },
       );
-      const finalState = parseStateAccount(await rpc.getAccountBytes(stateKp.pubkey));
+      const finalState = parseStateAccount(await rpc.getAccountBytes(stateKp.pubkey, 'confirmed'));
+      const secs = ((performance.now() - t0) / 1000).toFixed(2);
       renderSolanaState(finalState);
       recordTx({
         kind: 'sign',
@@ -1276,7 +1374,7 @@ async function runOnChainEd25519Signing(insnsStart, startSig, startCu = null) {
         title: 'On-chain Ed25519 signed',
         tag: 'SIGNED',
         tagCls: 'tag-ok',
-        meta: `${sentTxs + 1} txs total`,
+        meta: `${sentTxs + 1} txs · ${secs}s`,
         txSig: finalSig,
         progress: 100,
       });
@@ -1396,10 +1494,7 @@ async function runOnChainGameLoop(epoch) {
   const frameInsns = gameCfg.maxInsns ?? 17000;
   const txCuLimit = gameCfg.cuLimit ?? 800_000;
   const maxFramesPerTx = Math.max(1, gameCfg.framesPerTx ?? ONCHAIN_GAME_FRAMES_PER_TX);
-  const LIGHT_FRAME_INSNS = 6000;
-  const VERY_LIGHT_FRAME_INSNS = 2000;
-  let framesPerTx = maxFramesPerTx;
-  let prevTotalInsns = lastState?.totalInsns ?? null;
+  let framesPerTx = Math.min(2, maxFramesPerTx);
   while (epoch === gameLoopEpoch && gameLoopActive && !gamePaused) {
     // Consume the tap bits for this batch; a CU overflow restores them so the tap is retried,
     // and a tap pressed while the batch is in flight stays queued for the next batch.
@@ -1413,11 +1508,12 @@ async function runOnChainGameLoop(epoch) {
       const isLast = i === framesPerTx - 1;
       ixs.push(stepFrameIx(prog, rom, stateKp.pubkey, mask, frameInsns + (i === 0 ? nonce : 0), isLast ? 1 : 0));
     }
+    const lastStepMaxInsns = frameInsns + (framesPerTx === 1 ? nonce : 0);
     let sig;
     try {
       sig = await rpc.sendAndConfirm(sessionKp, [], ixs, {
         cuLimit: txCuLimit,
-        skipPreflight: true,
+        skipPreflight: framesPerTx <= 2,
         commitment: 'processed',
         reuseBlockhash: true,
         timeoutMs: 15000,
@@ -1426,10 +1522,14 @@ async function runOnChainGameLoop(epoch) {
       // One dropped frame batch must not end the game: refresh the blockhash and send the next batch.
       if (err instanceof ConfirmTimeoutError) continue;
       const msg = err instanceof Error ? err.message : '';
-      if (framesPerTx > 1 && (msg.includes('ProgramFailedToComplete') || msg.includes('exceeded CUs') || msg.includes('ComputationalBudgetExceeded'))) {
-        // A batch blew the compute budget: halve framesPerTx and retry with the same mask
-        // (the failed tx rolled back, so the tap must not be lost).
-        framesPerTx = Math.max(1, Math.floor(framesPerTx / 2));
+      const isCuOverflow = msg.includes('ProgramFailedToComplete')
+        || msg.includes('Program failed to complete')
+        || msg.includes('exceeded CUs')
+        || msg.includes('ComputationalBudgetExceeded');
+      if (framesPerTx > 1 && isCuOverflow) {
+        // A batch blew the compute budget: drop straight back to 2 (or 1) framesPerTx and retry
+        // with the same mask (the failed tx rolled back, so the tap must not be lost).
+        framesPerTx = framesPerTx > 2 ? 2 : 1;
         tapGameMask |= sentTap;
         continue;
       }
@@ -1439,17 +1539,11 @@ async function runOnChainGameLoop(epoch) {
       return;
     }
     const st = parseStateAccount(await rpc.getAccountBytes(stateKp.pubkey, 'processed'));
-    if (prevTotalInsns != null) {
-      const delta = st.totalInsns - prevTotalInsns;
-      if (framesPerTx < maxFramesPerTx) {
-        const avg = delta / framesPerTx;
-        if (avg < LIGHT_FRAME_INSNS) {
-          // Steady frames finish early (VBlank fast-forward): grow the batch back toward maxFramesPerTx.
-          framesPerTx = Math.min(maxFramesPerTx, avg < VERY_LIGHT_FRAME_INSNS ? framesPerTx * 2 : framesPerTx + 1);
-        }
-      }
+    // A batch finished light/VBlank-early iff the last frame HALT-fast-forwarded or stopped short
+    // of its instruction ceiling (VBlank ISR RETI leaves r9 > 0 at ~16,520..16,780 < 16,920).
+    if (framesPerTx < maxFramesPerTx && (st.haltFf === 1 || st.lastInsns < lastStepMaxInsns - 80)) {
+      framesPerTx = Math.min(maxFramesPerTx, framesPerTx < 4 ? framesPerTx * 2 : framesPerTx + 2);
     }
-    prevTotalInsns = st.totalInsns;
     recordTx({
       kind: 'game',
       title: `${title} · frames ${prevFrame + 1}–${st.frameCount}`,
@@ -1933,8 +2027,7 @@ modeSwitchBtn.addEventListener('click', async () => {
     return;
   }
   try {
-    await verifyRpcTrust();
-    try { await ensureStateRent(); } catch { /* neutral funding label until rent is available */ }
+    await Promise.all([verifyRpcTrust(), ensureStateRent().catch(() => { /* neutral funding label until rent is available */ })]);
     const detected = detectBrowserWallet();
     if (detected) bindWalletAccountEvents(detected.provider);
     const hasCachedKeys = Boolean(localStorage.getItem(STORAGE_KP_KEY) && localStorage.getItem(STORAGE_STATE_KEY));
@@ -1948,9 +2041,13 @@ modeSwitchBtn.addEventListener('click', async () => {
     }
     await ensureSessionKeypairs();
     try {
-      const stateExists = await rpc.getAccountBytes(stateKp.pubkey);
-      const sessionBal = await rpc.getBalance(sessionKp.pubkey);
+      const [stateExists, sessionBal] = await Promise.all([
+        rpc.getAccountBytes(stateKp.pubkey),
+        rpc.getBalance(sessionKp.pubkey),
+      ]);
       closeSessionBtn.hidden = !(stateExists || sessionBal > 10_000);
+      sessionBalanceEl.textContent = `${(sessionBal / 1e9).toFixed(4)} SOL`;
+      sessionBalanceEl.className = stateRentLamports != null && sessionBal >= fundingMinLamports() ? 'tag tag-ok' : 'tag';
     } catch {
       closeSessionBtn.hidden = true;
     }
@@ -1964,7 +2061,6 @@ modeSwitchBtn.addEventListener('click', async () => {
         ? ''
         : `Connect ${detected.name} to derive your recoverable session wallet (2 signatures), then approve ${solAmount(fundingLamports(), 4)} SOL funding.`;
     }
-    try { await refreshSessionBalance(); } catch { /* ignore */ }
   } catch (err) {
     sessionMsg.textContent = err.message || String(err);
   }

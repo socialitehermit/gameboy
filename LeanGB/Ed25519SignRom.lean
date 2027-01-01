@@ -70,13 +70,14 @@ def edMulI    : Nat := 0xCE0C  -- 1 B (0..31)
 def edMulJ    : Nat := 0xCE0D  -- 1 B (0..31)
 def edCombPtr : Nat := 0xCE0E  -- 2 B u16 LE
 
--- Group order L = 2^252 + 27742317777372353535851937790883648493 (32 B LE)
-private def orderLBytes : List UInt8 := [
+-- Low 16 bytes of group order L = 2^252 + 27742317777372353535851937790883648493 (bytes 16..30 are 0x00, byte 31 is 0x10)
+private def orderLLow16 : List UInt8 := [
   0xED, 0xD3, 0xF5, 0x5C, 0x1A, 0x63, 0x12, 0x58,
-  0xD6, 0x9C, 0xF7, 0xA2, 0xDE, 0xF9, 0xDE, 0x14,
-  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10
+  0xD6, 0x9C, 0xF7, 0xA2, 0xDE, 0xF9, 0xDE, 0x14
 ]
+
+private def emitRep (n : Nat) (step : Builder → Builder) (b : Builder) : Builder :=
+  (List.range n).foldl (fun acc _ => step acc) b
 
 private def callFeAdd (b : Builder) (x y dst : Nat) : Builder :=
   b |>.emit (0x21 :: u16le x) |>.emit (0x11 :: u16le y) |>.emit (0x01 :: u16le dst) |>.callLbl "fe_add"
@@ -179,31 +180,34 @@ def emitEd25519Sign (b0 : Builder) : Builder :=
     |>.emit (0xC3 :: u16le addrScrubRam)       -- tail-call verified 8-round entropy scrub + zero pass!
 
     -- =========================================================================
-    -- ed_double: P = 2 * P in extended coordinates (a = -1)
+    -- ed_double_not & ed_double: P = 2 * P in extended coordinates (a = -1)
     -- =========================================================================
-    |>.lbl "ed_double"
+    |>.lbl "ed_double_not"
     |> (callFeSq  · edPX edA)                  -- A = X^2
     |> (callFeSq  · edPY edB)                  -- B = Y^2
     |> (callFeSq  · edPZ edC)                  -- Z^2
     |> (callFeAdd · edC edC edC)               -- C = 2*Z^2
     |> (callFeNeg · edA edD)                   -- D = -A
-    |> (callFeAdd · edPX edPY edE)             -- X + Y
-    |> (callFeSq  · edE edE)                   -- (X + Y)^2
-    |> (callFeSub · edE edA edE)               -- - A
-    |> (callFeSub · edE edB edE)               -- E = (X+Y)^2 - A - B
     |> (callFeAdd · edD edB edF)               -- G = D + B (in edF)
     |> (callFeSub · edF edC edA)               -- F = G - C (in edA)
-    |> (callFeSub · edD edB edB)               -- H = D - B (in edB)
+    |> (callFeSub · edD edB edB)               -- H = D - B = -A - B (in edB)
+    |> (callFeAdd · edPX edPY edE)             -- X + Y
+    |> (callFeSq  · edE edE)                   -- (X + Y)^2
+    |> (callFeAdd · edE edB edE)               -- E = (X+Y)^2 + H = (X+Y)^2 - A - B
     |> (callFeMul · edE edA edPX)              -- X' = E * F
     |> (callFeMul · edF edB edPY)              -- Y' = G * H
-    |> (callFeMul · edE edB edPT)              -- T' = E * H
     |> (callFeMul · edA edF edPZ)              -- Z' = F * G
     |>.emit [0xC9]
 
+    |>.lbl "ed_double"
+    |>.callLbl "ed_double_not"
+    |> (callFeMul · edE edB edPT)              -- T' = E * H
+    |>.emit [0xC9]
+
     -- =========================================================================
-    -- ed_add_mixed: P = P + Q where Q = (edQYpX, edQYmX, edQT2d) (Z2 = 1)
+    -- ed_add_mixed_not & ed_add_mixed: P = P + Q where Q = (edQYpX, edQYmX, edQT2d)
     -- =========================================================================
-    |>.lbl "ed_add_mixed"
+    |>.lbl "ed_add_mixed_not"
     |> (callFeSub · edPY edPX edA)             -- Y - X
     |> (callFeMul · edA edQYmX edA)            -- A = (Y - X) * (y2 - x2)
     |> (callFeAdd · edPY edPX edB)             -- Y + X
@@ -216,8 +220,12 @@ def emitEd25519Sign (b0 : Builder) : Builder :=
     |> (callFeAdd · edB edA edA)               -- H = B + A (in edA)
     |> (callFeMul · edE edF edPX)              -- X' = E * F
     |> (callFeMul · edC edA edPY)              -- Y' = G * H
-    |> (callFeMul · edE edA edPT)              -- T' = E * H
     |> (callFeMul · edF edC edPZ)              -- Z' = F * G
+    |>.emit [0xC9]
+
+    |>.lbl "ed_add_mixed"
+    |>.callLbl "ed_add_mixed_not"
+    |> (callFeMul · edE edA edPT)              -- T' = E * H
     |>.emit [0xC9]
 
     -- =========================================================================
@@ -264,10 +272,10 @@ def emitEd25519Sign (b0 : Builder) : Builder :=
     |>.emit (0xFA :: u16le edPassG)
     |>.emit [0xFE, 3]
     |>.jrZ "ed_no_dbl4"
-    -- 4 point doublings
-    |>.callLbl "ed_double"
-    |>.callLbl "ed_double"
-    |>.callLbl "ed_double"
+    -- 4 point doublings (first 3 skip T' = E * H since ed_double never reads edPT)
+    |>.callLbl "ed_double_not"
+    |>.callLbl "ed_double_not"
+    |>.callLbl "ed_double_not"
     |>.callLbl "ed_double"
     |>.lbl "ed_no_dbl4"
     -- For t = 0..15
@@ -299,52 +307,25 @@ def emitEd25519Sign (b0 : Builder) : Builder :=
     |>.emit (0xEA :: u16le edQYpX)
     |>.emit (0xEA :: u16le edQYmX)
 
-    -- Constant-time scan m = 1..8 over table t:
-    -- Start ptr = 0x5000 + t * 768 (768 = 0x0300 -> H = 0x50 + 3*t, L = 0x00!)
+    -- Constant-time 4x-unrolled 96-byte scan m = 1..8 over table t:
+    -- HL = 0x5000 + t * 768 = ((0x50 + 3*t) << 8)
     |>.emit (0xFA :: u16le edTblT)
-    |>.emit [0x47, 0x87, 0x80, 0xC6, 0x50]     -- A = 0x50 + 3*t
-    |>.emit (0xEA :: u16le (edCombPtr + 1))
-    |>.emit [0xAF] |>.emit (0xEA :: u16le edCombPtr)
+    |>.emit [0x47, 0x87, 0x80, 0xC6, 0x50, 0x67, 0x2E, 0x00]
     |>.emit [0x3E, 1] |>.emit (0xEA :: u16le edSelM)
     |>.lbl "ed_sel_lp"
-    -- cond = (edSelM == edDigAbs) ? 0xFF : 0x00 (branchless!)
+    -- C = (edSelM == edDigAbs) ? 0xFF : 0x00 (branchless!)
     |>.emit (0xFA :: u16le edDigAbs) |>.emit [0x47]
-    |>.emit (0xFA :: u16le edSelM) |>.emit [0xA8] -- A = m ^ abs (0 iff equal)
-    |>.emit [0xFE, 0x01, 0x9F]                 -- A = 0xFF iff equal else 0x00
-    |>.emit [0xF5]                             -- save cond in AF
-    -- Copy YpX (ptr + 0)
-    |>.emit (0xFA :: u16le edCombPtr) |>.emit [0x6F]
-    |>.emit (0xFA :: u16le (edCombPtr + 1)) |>.emit [0x67]
-    |>.emit (0x11 :: u16le edQYpX)
-    |>.emit [0xF1, 0xF5]                       -- restore A = cond (keep on stack)
-    |>.callLbl "fe_cmov"
-    -- Copy YmX (ptr + 32)
-    |>.emit (0xFA :: u16le edCombPtr) |>.emit [0x6F]
-    |>.emit (0xFA :: u16le (edCombPtr + 1)) |>.emit [0x67]
-    |>.emit [0x01, 32, 0, 0x09]
-    |>.emit (0x11 :: u16le edQYmX)
-    |>.emit [0xF1, 0xF5]                       -- restore A = cond (keep on stack)
-    |>.callLbl "fe_cmov"
-    -- Copy T2d (ptr + 64)
-    |>.emit (0xFA :: u16le edCombPtr) |>.emit [0x6F]
-    |>.emit (0xFA :: u16le (edCombPtr + 1)) |>.emit [0x67]
-    |>.emit [0x01, 64, 0, 0x09]
-    |>.emit (0x11 :: u16le edQT2d)
-    |>.emit [0xF1]                             -- pop A = cond
-    |>.callLbl "fe_cmov"
-    -- Advance edCombPtr += 96
-    |>.emit (0xFA :: u16le edCombPtr) |>.emit [0x6F]
-    |>.emit (0xFA :: u16le (edCombPtr + 1)) |>.emit [0x67]
-    |>.emit [0x01, 96, 0, 0x09]
-    |>.emit [0x7D] |>.emit (0xEA :: u16le edCombPtr)
-    |>.emit [0x7C] |>.emit (0xEA :: u16le (edCombPtr + 1))
-    -- Next m (1..8)
+    |>.emit (0xFA :: u16le edSelM) |>.emit [0xA8, 0xFE, 0x01, 0x9F, 0x4F]
+    |>.emit (0x11 :: u16le edQYpX)             -- DE = 0xCB80..0xCBDF (96 B)
+    |>.lbl "ed_cmov96_lp"
+    |> emitRep 4 (fun b => b.emit [0x1A, 0x47, 0x2A, 0xA8, 0xA1, 0xA8, 0x12, 0x1C])
+    |>.emit [0x7B, 0xFE, 0xE0]
+    |>.jrNZ "ed_cmov96_lp"
     |>.emit (0xFA :: u16le edSelM) |>.emit [0x3C] |>.emit (0xEA :: u16le edSelM)
     |>.emit [0xFE, 9]
-    |>.jpNZ "ed_sel_lp"
+    |>.jrNZ "ed_sel_lp"
 
     -- Constant-time conditional negation of Q if edDigSign != 0:
-    -- swap(QYpX, QYmX), T2d = -T2d
     |>.emit (0x21 :: u16le edQYpX)
     |>.emit (0x11 :: u16le edQYmX)
     |>.emit (0xFA :: u16le edDigSign)
@@ -355,8 +336,15 @@ def emitEd25519Sign (b0 : Builder) : Builder :=
     |>.emit (0xFA :: u16le edDigSign)
     |>.callLbl "fe_cmov"
 
-    -- P = P + Q
+    -- P = P + Q (t == 15 is followed by ed_double_not or ed_encode_p, neither reading edPT)
+    |>.emit (0xFA :: u16le edTblT)
+    |>.emit [0xFE, 15]
+    |>.jrZ "ed_am_last"
     |>.callLbl "ed_add_mixed"
+    |>.jr "ed_am_done"
+    |>.lbl "ed_am_last"
+    |>.callLbl "ed_add_mixed_not"
+    |>.lbl "ed_am_done"
 
     -- Next table t (0..15)
     |>.emit (0xFA :: u16le edTblT) |>.emit [0x3C] |>.emit (0xEA :: u16le edTblT)
@@ -395,67 +383,62 @@ def emitEd25519Sign (b0 : Builder) : Builder :=
     |>.jp "fe_copy"
 
     -- =========================================================================
-    -- ed_mod_l: reduce 64 B LE at edWide modulo L -> 32 B LE at (DE)
-    -- Simple 512-bit shift-and-subtract (~0.01s, zero Barrett complexity)
+    -- ed_mod_l: reduce 64 B LE at edWide modulo L -> 32 B LE at (DE) (constant-time)
+    -- Preloads top 31 bytes (< 2^248 < L) directly, then runs 264 bit steps (bytes 32..0)
     -- =========================================================================
     |>.lbl "ed_mod_l"
     |>.emit [0xD5]                             -- save DE (dst)
-    -- Zero edModRem[0..31] + edModTop
-    |>.emit (0x21 :: u16le edModRem)
-    |>.emit [0xAF, 0x06, 33]
-    |>.lbl "ed_ml_z"
-    |>.emit [0x22, 0x05]
-    |>.jrNZ "ed_ml_z"
-    -- Outer loop: byte index 63 down to 0
-    |>.emit [0x3E, 63] |>.emit (0xEA :: u16le edModByte)
+    |>.emit (0x21 :: u16le (edWide + 33))
+    |>.emit (0x11 :: u16le edModRem)
+    |>.emit [0x06, 31]
+    |>.lbl "ed_ml_init"
+    |>.emit [0x2A, 0x12, 0x13, 0x05]
+    |>.jrNZ "ed_ml_init"
+    |>.emit [0xAF, 0x12]                       -- edModRem[31] = 0
+    |>.emit (0xEA :: u16le edModTop)           -- edModTop = 0
+    -- Outer loop: byte index 32 down to 0
+    |>.emit [0x3E, 32] |>.emit (0xEA :: u16le edModByte)
     |>.lbl "ed_ml_byte"
-    -- Load edWide[byteIdx] into C; inner 8-bit loop
     |>.emit (0xFA :: u16le edModByte)
     |>.emit [0x4F, 0x06, 0x00]
     |>.emit (0x21 :: u16le edWide)
     |>.emit [0x09, 0x4E]                       -- C = edWide[byteIdx]
     |>.emit [0x3E, 8] |>.emit (0xEA :: u16le edModBit)
     |>.lbl "ed_ml_bit"
-    -- Shift MSB of C into Carry, then RL through 33 bytes (edModRem[0..31], edModTop)
-    |>.emit [0xCB, 0x21]                       -- SLA C (MSB -> Carry)
-    |>.emit [0xC5]                             -- save C (remaining bits)
+    |>.emit [0xCB, 0x21, 0xC5]                 -- SLA C; PUSH BC
     |>.emit (0x21 :: u16le edModRem)
-    |>.emit [0x06, 33]
+    |>.emit [0x06, 8]
     |>.lbl "ed_ml_shl"
-    |>.emit [0xCB, 0x16, 0x23, 0x05]           -- RL (HL); INC HL; DEC B (preserves Carry!)
+    |>.emit [0xCB, 0x16, 0x23, 0xCB, 0x16, 0x23, 0xCB, 0x16, 0x23, 0xCB, 0x16, 0x23, 0x05]
     |>.jrNZ "ed_ml_shl"
-    -- Trial subtract (constant-time): edA[0..31] = edModRem[0..31] - L[0..31]
-    |>.emit (0x11 :: u16le edModRem)           -- DE = edModRem
-    |>.ldHL_lbl "ed_order_l"                   -- HL = L
-    |>.emit (0x01 :: u16le edA)                -- BC = edA
-    |>.emit [0x3E, 32, 0xE0, 0x86, 0xB7]       -- hrCnt = 32, clear Carry
-    |>.lbl "ed_ml_sub"
-    |>.emit [0x1A, 0x9E, 0x02]                 -- LD A,(DE); SBC A,(HL); LD (BC),A
-    |>.emit [0x13, 0x23, 0x03]                 -- INC DE; INC HL; INC BC (preserve Carry!)
-    |>.emit [0xF5, 0xF0, 0x86, 0x3D, 0xE0, 0x86]
-    |>.jrZ "ed_ml_after"
-    |>.emit [0xF1]
-    |>.jr "ed_ml_sub"
-    |>.lbl "ed_ml_after"
-    |>.emit [0xF1]                             -- restore borrow out of byte 31
+    |>.emit [0xCB, 0x16]                       -- RL (edModTop)
+    -- Constant-time trial subtract edA[0..31] = edModRem[0..31] - L[0..31]
+    |>.emit (0x11 :: u16le edModRem)           -- DE = 0xCDE0
+    |>.ldHL_lbl "ed_order_l"                   -- HL = L[0..15]
+    |>.emit (0x01 :: u16le edA)                -- BC = 0xCBE0
+    |>.emit [0xB7]                             -- clear Carry
+    |>.lbl "ed_ml_sub_lo"
+    |> emitRep 4 (fun b => b.emit [0x1A, 0x9E, 0x02, 0x1C, 0x23, 0x0C])
+    |>.emit [0xCB, 0x63]                       -- BIT 4, E (Z=1 for 0xE0..0xEF, Z=0 at 0xF0)
+    |>.jrZ "ed_ml_sub_lo"
+    -- Bytes 16..30 (L == 0x00) & Byte 31 (L == 0x10)
+    |>.emit [0x26, 15]
+    |>.lbl "ed_ml_sub_mid"
+    |>.emit [0x1A, 0xDE, 0x00, 0x02, 0x1C, 0x0C, 0x25]
+    |>.jrNZ "ed_ml_sub_mid"
+    |>.emit [0x1A, 0xDE, 0x10, 0x02]
+    -- Check edModTop - borrow -> constant-time mask
     |>.emit (0xFA :: u16le edModTop)
-    |>.emit [0xDE, 0x00]                       -- A = edModTop - borrow; Carry=1 iff rem < L
-    -- Constant-time mask: A = 0xFF if rem >= L (C=0), else 0x00 (C=1)
-    |>.emit [0x9F, 0x2F]                       -- SBC A,A; CPL -> 0xFF if C=0 else 0x00
-    |>.emit [0x47]                             -- B = mask
-    -- Update edModTop = edModTop & ~mask (always 0 when subtracted!)
+    |>.emit [0xDE, 0x00, 0x9F, 0x2F, 0x47]     -- B = mask (0xFF if rem >= L else 0x00)
     |>.emit [0x2F, 0x4F]                       -- C = ~mask
     |>.emit (0xFA :: u16le edModTop) |>.emit [0xA1] |>.emit (0xEA :: u16le edModTop)
-    -- Constant-time cmov edA -> edModRem if B != 0
     |>.emit (0x21 :: u16le edA)
     |>.emit (0x11 :: u16le edModRem)
     |>.emit [0x78]
     |>.callLbl "fe_cmov"
-    -- Restore bit shifter C and loop 8 bits
     |>.emit [0xC1]
     |>.emit (0xFA :: u16le edModBit) |>.emit [0x3D] |>.emit (0xEA :: u16le edModBit)
     |>.jpNZ "ed_ml_bit"
-    -- Next byte (63 down to 0)
     |>.emit (0xFA :: u16le edModByte)
     |>.emit [0xB7]
     |>.jrZ "ed_ml_done"
@@ -463,56 +446,32 @@ def emitEd25519Sign (b0 : Builder) : Builder :=
     |>.jp "ed_ml_byte"
     |>.lbl "ed_ml_done"
     |>.emit (0x21 :: u16le edModRem)
-    |>.emit [0xD1]                             -- restore dst DE
+    |>.emit [0xD1]
     |>.jp "fe_copy"
 
     -- =========================================================================
     -- ed_muladd_r_ka: edWide[0..63] = edR[0..31] + edK[0..31] * edClampedA[0..31]
+    -- Uses 3-level Karatsuba fe_mul32_raw!
     -- =========================================================================
     |>.lbl "ed_muladd_r_ka"
-    -- Zero edWide[0..63], copy edR -> edWide[0..31]
-    |>.emit (0x21 :: u16le edWide)
-    |>.emit [0xAF, 0x06, 64]
-    |>.lbl "ed_ma_z"
-    |>.emit [0x22, 0x05]
-    |>.jrNZ "ed_ma_z"
+    |>.emit (0x21 :: u16le edK)
+    |>.emit (0x11 :: u16le edClampedA)
+    |>.callLbl "fe_mul32_raw"
+    |>.emit (0x11 :: u16le wramFeProd)
     |>.emit (0x21 :: u16le edR)
-    |>.emit (0x11 :: u16le edWide)
-    |>.callLbl "fe_copy"
-    -- Schoolbook 32 x 32 using fe_mul8_bc_de
-    |>.emit [0xAF] |>.emit (0xEA :: u16le edMulI)
-    |>.lbl "ed_ma_i"
-    |>.emit [0xAF] |>.emit (0xEA :: u16le edMulJ)
-    |>.lbl "ed_ma_j"
-    -- B = edK[i]
-    |>.emit (0xFA :: u16le edMulI) |>.emit [0x4F, 0x06, 0x00]
-    |>.emit (0x21 :: u16le edK) |>.emit [0x09, 0x46]
-    -- C = edClampedA[j]
-    |>.emit (0xFA :: u16le edMulJ) |>.emit [0x5F, 0x16, 0x00]
-    |>.emit (0x21 :: u16le edClampedA) |>.emit [0x19, 0x4E]
-    |>.callLbl "fe_mul8_bc_de"                 -- D:E = B * C
-    -- HL = edWide + i + j
-    |>.emit (0xFA :: u16le edMulI) |>.emit [0x47]
-    |>.emit (0xFA :: u16le edMulJ) |>.emit [0x80, 0x4F, 0x06, 0x00]
-    |>.emit (0x21 :: u16le edWide) |>.emit [0x09]
-    -- Add E to (HL), then D + cy to (HL+1), then propagate carry
-    |>.emit [0x7E, 0x83, 0x22]                 -- (HL+) += E
-    |>.emit [0x7E, 0x8A, 0x22]                 -- (HL+) += D + cy
-    |>.jrNC "ed_ma_nc"
-    |>.lbl "ed_ma_cy"
-    |>.emit [0x7E, 0xCE, 0x00, 0x22]           -- (HL+) += 1
-    |>.jrC "ed_ma_cy"
-    |>.lbl "ed_ma_nc"
-    |>.emit (0xFA :: u16le edMulJ) |>.emit [0x3C] |>.emit (0xEA :: u16le edMulJ)
-    |>.emit [0xFE, 32]
-    |>.jpNZ "ed_ma_j"
-    |>.emit (0xFA :: u16le edMulI) |>.emit [0x3C] |>.emit (0xEA :: u16le edMulI)
-    |>.emit [0xFE, 32]
-    |>.jpNZ "ed_ma_i"
+    |>.emit (0x01 :: u16le edWide)
+    |>.emit [0x3E, 32, 0xE0, 0x9D, 0xB7]
+    |>.lbl "ed_ma_lo"
+    |>.emit [0x1A, 0x8E, 0x02, 0x13, 0x23, 0x03, 0xF0, 0x9D, 0x3D, 0xE0, 0x9D]
+    |>.jrNZ "ed_ma_lo"
+    |>.emit [0x26, 32]
+    |>.lbl "ed_ma_hi"
+    |>.emit [0x1A, 0xCE, 0x00, 0x02, 0x13, 0x03, 0x25]
+    |>.jrNZ "ed_ma_hi"
     |>.emit [0xC9]
 
-    -- Group order L constant (32 B LE)
+    -- Group order L low 16 bytes
     |>.lbl "ed_order_l"
-    |>.emit orderLBytes
+    |>.emit orderLLow16
 
 end LeanGB.Ed25519SignRom

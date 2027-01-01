@@ -765,6 +765,28 @@ async function main() {
     : null;
   results.recommendationCandidates = { activeCuPerInsn, activeRenderCost, worstRender, safeMaxInsns, recommendedMaxInsns, localMinViable };
 
+  // Configured Tetris on-chain settings from docs/app.js (read-only) so warnings
+  // reflect what the site actually ships instead of hardcoded values.
+  const configuredTetrisOnchain = (() => {
+    try {
+      const appJs = fs.readFileSync(path.join(ROOT, 'docs', 'app.js'), 'utf8');
+      const m = /id:\s*['"]tetris['"][^\n]*?onchain:\s*\{([^}]*)\}/.exec(appJs);
+      if (!m) return { error: 'CARTRIDGES tetris onchain config not found' };
+      const num = (key) => {
+        const v = new RegExp(`${key}\\s*:\\s*(\\d[\\d_]*)`).exec(m[1]);
+        return v ? Number(v[1].replace(/_/g, '')) : null;
+      };
+      return {
+        framesPerTx: num('framesPerTx'),
+        maxInsns: num('maxInsns'),
+        cuLimit: num('cuLimit'),
+      };
+    } catch (err) {
+      return { error: String(err.message || err) };
+    }
+  })();
+  results.configuredTetrisOnchain = configuredTetrisOnchain;
+
   // ---- 10. CORS / browser behavior ----
   const cors = { preflight: null, postWithOrigin: null, postWithoutOrigin: null, publicRpc: null, rateLimitBurst: [], csp: null };
   async function rawFetch(url, opts, timeoutMs = 15000) {
@@ -863,11 +885,11 @@ async function main() {
     ['POST public mainnet RPC + Origin', cors.publicRpc.status, `ACAO=${JSON.stringify(cors.publicRpc.headers?.acao)} body=${cors.publicRpc.body?.slice(0, 160)}`],
     ...cors.rateLimitBurst.map((r, i) => [`Burst #${i + 1} POST getSlot + Origin`, r.status, `ACAO=${r.headers?.acao} limit=${r.headers?.rlLimit} remaining=${r.headers?.rlRemaining} reset=${r.headers?.rlReset} retryAfter=${r.headers?.retryAfter}`]),
     ['CSP connect-src', csp ? 'FOUND' : 'MISSING', connectSrc.join(' ')],
-    ['CSP covers RPC host', cors.csp.rpcHostCovered ? 'YES' : 'NO', rpcHost],
+    ['CSP covers configured RPC host', cors.csp.rpcHostCovered ? 'YES' : 'NO', rpcHost],
     ['CSP covers public RPC host', cors.csp.publicHostCovered ? 'YES' : 'NO', publicHost],
   ]);
 
-  if (cors.postWithOrigin.headers?.acao !== TEST_ORIGIN) issues.push(`RPC provider did not echo Origin ${TEST_ORIGIN} in ACAO (got ${JSON.stringify(cors.postWithOrigin.headers?.acao)})`);
+  if (![TEST_ORIGIN, '*'].includes(cors.postWithOrigin.headers?.acao)) issues.push(`Configured RPC ${rpcHost} did not return a browser-usable ACAO for Origin ${TEST_ORIGIN} (expected ${TEST_ORIGIN} or *, got ${JSON.stringify(cors.postWithOrigin.headers?.acao)})`);
   if (cors.publicRpc.status !== 403) warnings.push(`Public RPC returned HTTP ${cors.publicRpc.status} with browser Origin (expected 403)`);
   if (!cors.csp.rpcHostCovered) issues.push(`CSP connect-src does not cover RPC host ${rpcHost}`);
   if (/\/[A-Za-z0-9_-]{20,}$/.test(new URL(RPC_URL).pathname)) {
@@ -888,15 +910,31 @@ async function main() {
     console.log(`Recommended Tetris on-chain config: framesPerTx=${recommended.framesPerTx}, maxInsns=${recommended.maxInsns}, cuLimit=${recommended.cuLimit} (worst-case batch ~${fmt(recommended.worstCaseBatchCu)} CU, headroom ~${fmt(recommended.headroom)} CU)`);
   }
   const rec = {};
-  if (localMinViable != null && localMinViable > 5000) {
-    warnings.push(`Tetris on-chain config (docs/app.js CARTRIDGES tetris onchain: framesPerTx=6, maxInsns=5000, cuLimit=1400000) stalls: docs/gb.js shows 0 framebuffer changes over 600 steps and LY stuck at 43 (needs >= ~${localMinViable} insns per stepFrame to reach VBlank).`);
+  if (localMinViable != null) {
+    const cfg = configuredTetrisOnchain;
+    const cfgMaxInsns = cfg && !cfg.error ? cfg.maxInsns : null;
+    const cfgStalls = cfgMaxInsns == null || cfgMaxInsns < localMinViable;
+    if (cfgStalls) {
+      if (cfg?.error) {
+        warnings.push(`Could not read Tetris on-chain config from docs/app.js: ${cfg.error} (docs/gb.js needs >= ~${localMinViable} insns per stepFrame to reach VBlank).`);
+      } else if (cfgMaxInsns == null) {
+        warnings.push(`docs/app.js CARTRIDGES tetris onchain has no numeric maxInsns; docs/gb.js needs >= ~${localMinViable} insns per stepFrame to reach VBlank.`);
+      } else {
+        const stallKey = local.progression[cfgMaxInsns] != null
+          ? cfgMaxInsns
+          : (local.progression[5000] != null ? 5000 : Number(Object.keys(local.progression)[0]));
+        const stall = local.progression[stallKey];
+        warnings.push(`Tetris on-chain config (docs/app.js CARTRIDGES tetris onchain: framesPerTx=${cfg.framesPerTx ?? '?'}, maxInsns=${cfgMaxInsns}, cuLimit=${cfg.cuLimit ?? '?'}) stalls: docs/gb.js shows ${stall.fbChanges} framebuffer change(s) over 600 steps and LY=${stall.ly} (needs >= ~${localMinViable} insns per stepFrame to reach VBlank).`);
+      }
+    }
     rec.minViableMaxInsns = localMinViable;
+    rec.configuredMaxInsns = cfgMaxInsns;
     rec.activeCuPerInsn = activeCuPerInsn;
     rec.activeRenderCost = activeRenderCost;
     rec.worstRenderCost = worstRender;
     rec.safeMaxInsns = safeMaxInsns;
     rec.recommended = recommended;
-    if (recommended) {
+    if (cfgStalls && recommended) {
       warnings.push(`Recommend changing Tetris on-chain config to framesPerTx=1, maxInsns=${recommended.maxInsns}, cuLimit=1400000 (matches local Simulate mode 25000 insns/frame; worst-case ~${fmt(recommended.worstCaseBatchCu)} CU incl +255 nonce; 2x16540 does not fit 1.4M CU).`);
     }
     rec.twoFrame16540Fits = { withoutNonce: twoFrame16540.ok, withNonce: twoFrame16540Nonce.ok, cuWithNonce: twoFrame16540Nonce.liveBatchEstCu };

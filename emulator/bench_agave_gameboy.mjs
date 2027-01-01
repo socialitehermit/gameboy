@@ -68,10 +68,10 @@ function createAccountIx(payerSigner, newAcctSigner, lamports, space, ownerAddr)
   };
 }
 
-function writeRomChunkIx(progAddr, romAddr, offset, bytes) {
+function writeRomChunkIx(progAddr, romSigner, offset, bytes) {
   return {
     programAddress: progAddr,
-    accounts: [{ address: romAddr, role: AccountRole.WRITABLE }],
+    accounts: [{ address: romSigner.address, role: AccountRole.WRITABLE_SIGNER, signer: romSigner }],
     data: concat(new Uint8Array([IX_WRITE_ROM_CHUNK]), u32le(offset), bytes),
   };
 }
@@ -137,12 +137,12 @@ function extractProgCU(logs, progAddr) {
   return matches.length ? matches[matches.length - 1] : -1;
 }
 
-async function uploadRom(progAddr, romAddr, romBytes) {
+async function uploadRom(progAddr, romSigner, romBytes) {
   // Pack up to 3,200 B per v1 tx (4,096 B wire limit) -> 11 txs for full 32 KB .gb ROM!
   const chunkSize = 3200;
   for (let off = 0; off < romBytes.length; off += chunkSize) {
     const slice = romBytes.subarray(off, Math.min(romBytes.length, off + chunkSize));
-    await sendTx([writeRomChunkIx(progAddr, romAddr, off, slice)], { cuLimit: 50_000 });
+    await sendTx([writeRomChunkIx(progAddr, romSigner, off, slice)], { cuLimit: 50_000 });
   }
 }
 
@@ -214,7 +214,7 @@ const dump = {
 // 4. Test 1: gb_isa_test.gb (31 on-ROM ISA/DAA/CB/DMA/VBlank asserts + 160x144 LCD)
 {
   const rom = new Uint8Array(fs.readFileSync(`${BUILD}/gb_isa_test.gb`));
-  await uploadRom(progAddr, romAcct.address, rom);
+  await uploadRom(progAddr, romAcct, rom);
   const initRes = await sendTx([initIx(progAddr, romAcct.address, stateAcct.address)], { cuLimit: 50_000 });
   const initCu = extractProgCU(initRes.logs, progAddr);
   const stepRes = await sendTx([stepFrameIx(progAddr, romAcct.address, stateAcct.address, 0, 20000, 1)], { cuLimit: 400_000 });
@@ -238,7 +238,7 @@ const dump = {
 // 5. Test 2: Hot-swap RomAcct -> gb_invaders.gb + run 12 live interactive gameplay frames!
 {
   const rom = new Uint8Array(fs.readFileSync(`${BUILD}/gb_invaders.gb`));
-  await uploadRom(progAddr, romAcct.address, rom);
+  await uploadRom(progAddr, romAcct, rom);
   const initRes = await sendTx([initIx(progAddr, romAcct.address, stateAcct.address)], { cuLimit: 50_000 });
   const initCu = extractProgCU(initRes.logs, progAddr);
   console.log(`\n  [PASS] gb_invaders.gb  | Hot-swapped 32 KB .gb ROM | Init=${initCu} CU`);
@@ -273,26 +273,26 @@ const dump = {
     },
     {
       name: 'oob_write_rom_chunk',
-      ixs: [writeRomChunkIx(progAddr, romAcct.address, ROM_SIZE - 4, new Uint8Array(8))],
+      ixs: [writeRomChunkIx(progAddr, romAcct, ROM_SIZE - 4, new Uint8Array(8))],
     },
     {
       name: 'bad_rom_checksum',
       ixs: [
-        writeRomChunkIx(progAddr, romAcct.address, 0x014d, new Uint8Array([0x00])),
+        writeRomChunkIx(progAddr, romAcct, 0x014d, new Uint8Array([0x00])),
         initIx(progAddr, romAcct.address, freshState.address),
       ],
     },
     {
       name: 'bad_nintendo_logo',
       ixs: [
-        writeRomChunkIx(progAddr, romAcct.address, 0x0104, new Uint8Array([0x00])),
+        writeRomChunkIx(progAddr, romAcct, 0x0104, new Uint8Array([0x00])),
         initIx(progAddr, romAcct.address, freshState.address),
       ],
     },
     {
       name: 'illegal_lr35902_0xD3',
       ixs: [
-        writeRomChunkIx(progAddr, romAcct.address, 0x0150, new Uint8Array([0xd3])),
+        writeRomChunkIx(progAddr, romAcct, 0x0150, new Uint8Array([0xd3])),
         initIx(progAddr, romAcct.address, freshState.address),
         stepFrameIx(progAddr, romAcct.address, freshState.address, 0, 100, 0),
       ],
