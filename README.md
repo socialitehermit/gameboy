@@ -2,6 +2,8 @@
 
 Hardware wallets routinely ask users to blind-sign multi-instruction Solana transactions because parsing variable-length Legacy, V0 Address Lookup Table (ALT), V1, and Post-Quantum V2 messages on constrained devices is error-prone. `lean-gb-signer` is a pure Lean 4 (`v4.37.1`, standard library only, zero external packages) compiler that emits standalone **32 KB MBC0** Nintendo Game Boy / ModRetro Chromatic (`.gb`) hardware-wallet cartridges with full multi-instruction clear-signing, **19 pure-kernel Lean 4 proofs**, and **clean-room 8-bit Sharp LR35902 RFC 8032 Ed25519 + SHA-512 signing** right inside the Game Boy CPU.
 
+Live interactive showcase: **https://gameboy.hrmt.cc/**
+
 The exact same unmodified 32 KB `.gb` cartridge boots on original 1989 Game Boy (DMG-01), runs at 8.38 MHz double-speed on Game Boy Color (CGB-001) and ModRetro Chromatic hardware, and executes live on-chain inside the included 22,544 B sBPFv3 Game Boy emulator ([emulator/build/gameboy.so](emulator/build/gameboy.so), supporting 32 KB MBC0 and 64 KB to 512 KB MBC1 cartridges) on unmodified Agave 4.5.0.
 
 The emulator also models scanline `LY` progression (456 T-cycles/line, 0..153), hardware VBlank interrupt delivery at `LY=144`, and an idle-loop fast-forward detector (repeated branch target with no memory write while interrupts are armed) that skips busy-wait spins straight to VBlank just like `HALT`. A real 32 KB **Tetris (World) (Rev A)** cartridge (`docs/roms/gb_tetris.gb`, CRC `46DF91AD`) runs in the showcase: steady frames cost ~84k CU with PPU render (~11× cheaper than executing the spin loop); on-chain it runs 6 frames per transaction.
