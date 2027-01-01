@@ -1361,7 +1361,7 @@ function makeCartButton(cart, variant) {
     ? `<span class="cart-demo-caption" title="Simulated demo fixture — public test keys, not a real transaction">SIMULATED</span>`
     : '';
   btn.innerHTML =
-    `<span class="cart-art-wrap"><img class="cart-art" src="assets/carts/${cart.id}.webp?v=2" alt="" width="440" height="520" decoding="async" /></span>` +
+    `<span class="cart-art-wrap"><img class="cart-art" src="assets/carts/${cart.id}.webp?v=4" alt="" width="440" height="520" decoding="async" /></span>` +
     demoBadge +
     `<span class="cart-meta"><span class="cart-title">${cart.title}${tagHtml}</span></span>`;
   btn.addEventListener('click', () => selectCartridge(cart, btn));
@@ -2016,7 +2016,7 @@ async function initViewer3D() {
   if (viewer || viewerLoading) return;
   viewerLoading = true;
   try {
-    const mod = await import('./viewer3d.js?v=16');
+    const mod = await import('./viewer3d.js?v=19');
     const instance = await mod.createModRetroViewer(viewer3dMount, canvas, {
       onButtonDown: (name) => {
         if (activeCart?.mode === 'game') handleGameHold(name, true);

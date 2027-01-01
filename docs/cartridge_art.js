@@ -375,8 +375,57 @@ function paintTexture(originalImage, spec, aoImage, normalImage) {
   // the cartridge's back-face UV quadrant (0..512). Coordinates align with the GLB normal map.
   drawBackShellDetails(g);
 
+  // ModRetro-style front header: raised MODRETRO wordmark above the recessed label window.
+  drawFrontHeader(g, spec);
+
   drawSticker(g, spec);
   return canvas;
+}
+
+function drawFrontHeader(g, spec) {
+  // The front shell UV island is vertically flipped; use the same transform as drawSticker so
+  // the header reads upright above the label window (local y < 0 = above the sticker).
+  g.save();
+  const cx = STICKER.x + STICKER.w / 2;
+  const cy = STICKER.y + STICKER.h / 2;
+  g.translate(cx, cy);
+  g.scale(1, -1);
+  g.translate(-cx, -cy);
+  g.translate(585, 94);
+
+  // Cover the whole top strip in the shell colour so the generic GAME BOY oval/ridge texture is
+  // replaced by the ModRetro raised header seen on Chromatic cartridges.
+  g.fillStyle = spec.shell;
+  g.fillRect(-78, -96, 524, 95);
+  // Header panel seam across the top of the front shell.
+  g.fillStyle = 'rgba(255,255,255,0.07)';
+  rr(g, -54, -80, 452, 72, 10);
+  g.fill();
+  g.strokeStyle = 'rgba(0,0,0,0.42)';
+  g.lineWidth = 4;
+  rr(g, -54, -80, 452, 72, 10);
+  g.stroke();
+  g.strokeStyle = 'rgba(255,255,255,0.26)';
+  g.lineWidth = 2;
+  rr(g, -47, -73, 438, 58, 8);
+  g.stroke();
+
+  // Embossed MODRETRO wordmark, centered above the label window.
+  const text = 'MODRETRO';
+  g.font = '700 50px "Space Grotesk", "Helvetica Neue", Arial, sans-serif';
+  g.textAlign = 'center';
+  g.textBaseline = 'middle';
+  try { g.letterSpacing = '6px'; } catch { /* older canvas */ }
+  const tx = 172;
+  const ty = -44;
+  g.fillStyle = 'rgba(255,255,255,0.42)';
+  g.fillText(text, tx - 2.5, ty - 2.5);
+  g.fillStyle = 'rgba(0,0,0,0.52)';
+  g.fillText(text, tx + 2, ty + 2);
+  g.fillStyle = 'rgba(0,0,0,0.30)';
+  g.fillText(text, tx, ty);
+  try { g.letterSpacing = '0px'; } catch { /* older canvas */ }
+  g.restore();
 }
 
 function drawBackShellDetails(g) {
@@ -508,8 +557,9 @@ export async function createCartridgeObject(cartId) {
   // occlusion map, but drop the metallic/roughness map so the tinted shell stays matte.
   material.aoMap = base.material.aoMap;
   material.aoMapIntensity = 0.85;
-  material.normalMap = base.material.normalMap;
-  if (material.normalScale) material.normalScale.set(0.85, 0.85);
+  // The GLB normal map carries the generic Nintendo GAME BOY oval/ridge emboss; the painted
+  // ModRetro header and moulded seam lines replace it, so drop the normal map.
+  material.normalMap = null;
   material.metalnessMap = null;
   material.roughnessMap = null;
   material.metalness = 0.05;
@@ -648,6 +698,7 @@ export async function renderCartridgeArt() {
     const originalImage = mesh.material.map.image;
     const material = mesh.material;
     material.envMapIntensity = 1.0;
+    material.normalMap = null;
     material.needsUpdate = true;
 
     const out = {};
