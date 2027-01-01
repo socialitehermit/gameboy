@@ -17,7 +17,7 @@
   }
   </script>
   <link rel="stylesheet" href="vendor/fonts/fonts.css?v=1" />
-  <link rel="stylesheet" href="style.css?v=28" />
+  <link rel="stylesheet" href="style.css?v=29" />
   <link rel="preload" href="assets/modretro.glb?v=4" as="fetch" crossorigin />
   <link rel="modulepreload" href="vendor/three/build/three.module.js" />
   <link rel="modulepreload" href="vendor/three/addons/loaders/GLTFLoader.js" />
@@ -57,29 +57,125 @@
   </header>
 
   <main class="workbench">
-    <aside class="col-left" aria-label="Cartridges">
+    <aside id="sigLeftCol" class="col-left" aria-label="Signature cartridges">
       <div id="cartGrid" class="cart-grid" role="group" aria-label="Select signature cartridge"></div>
-      <div id="tetrisSlot" class="invaders-slot"></div>
+    </aside>
+
+    <aside id="tetrisLeftCol" class="col-left" aria-label="Mainnet Tetris" hidden>
+      <div class="win">
+        <div class="win-bar">
+          <div class="win-dots" aria-hidden="true">
+            <span class="win-dot dot-r"></span>
+            <span class="win-dot dot-y"></span>
+            <span class="win-dot dot-g"></span>
+          </div>
+          <strong class="win-title">Mainnet Tetris</strong>
+          <span class="win-spacer" aria-hidden="true"></span>
+        </div>
+        <div class="win-body">
+          <div class="arcade-status-row">
+            <span id="tetrisAllowancePill" class="arcade-pill">Checking…</span>
+            <span id="tetrisCabinetPill" class="arcade-pill">5 / 5 cabinets open</span>
+            <span id="tetrisBestPill" class="arcade-best" hidden></span>
+          </div>
+
+          <div id="tetrisGameOverBanner" class="tetris-gameover" hidden>
+            <strong id="tetrisGameOverTitle">Game Over</strong>
+            <span id="tetrisGameOverMeta"></span>
+            <a id="tetrisGameOverLink" href="#" target="_blank" rel="noopener noreferrer" hidden></a>
+          </div>
+
+          <div id="tetrisStartBox" class="tetris-box" hidden>
+            <label class="field-row">
+              <span>Leaderboard name</span>
+              <input id="tetrisNameInput" type="text" maxlength="16" placeholder="Enter your name (1–16 chars)" autocomplete="off" spellcheck="false" />
+            </label>
+            <button type="button" id="startTetrisRunBtn" class="btn btn-primary">Start Mainnet Run</button>
+          </div>
+
+          <div id="tetrisLiveBox" class="tetris-box" hidden>
+            <div class="telemetry-row">
+              <div class="metric">
+                <span class="metric-k">Score</span>
+                <span id="tScore" class="metric-v">0</span>
+              </div>
+              <div class="metric">
+                <span class="metric-k">Lines · Lv</span>
+                <span id="tLines" class="metric-v">0 · Lv 1</span>
+              </div>
+              <div class="metric">
+                <span class="metric-k">Batch</span>
+                <span id="tBatch" class="metric-v">–</span>
+              </div>
+            </div>
+            <div class="tetris-live-meta">
+              <span>Playing as <strong id="tetrisHandle" class="tetris-handle">Player</strong></span>
+              <a id="tetrisLatestTx" href="#" target="_blank" rel="noopener noreferrer" hidden>Latest tx ↗</a>
+            </div>
+            <button type="button" id="leaveCabinetBtn" class="btn">Leave Cabinet</button>
+          </div>
+
+          <div id="tetrisMsg" class="arcade-msg" role="status"></div>
+
+          <details id="tetrisTopupDetails" class="topup-details" hidden>
+            <summary id="tetrisTopupSummary">Top up Compete… to play forever (0.01 SOL = 2,000 txs)</summary>
+            <div id="tetrisTopupBox" class="tetris-topup-box">
+              <section class="arcade-step">
+                <div class="arcade-step-head">
+                  <span class="arcade-step-num">1</span>
+                  <strong>Your sending wallet</strong>
+                </div>
+                <label class="field-row">
+                  <span>Sending wallet</span>
+                  <input id="arcadeWalletInput" type="text" placeholder="Paste wallet address you'll send from" autocomplete="off" spellcheck="false" />
+                </label>
+                <label class="field-row">
+                  <span>Leaderboard handle <em>(optional)</em></span>
+                  <input id="arcadeNameInput" type="text" maxlength="16" placeholder="Leaderboard name (optional)" autocomplete="off" spellcheck="false" />
+                </label>
+                <div class="btn-row">
+                  <button type="button" id="saveWalletBtn" class="btn btn-primary">Save Wallet</button>
+                  <button type="button" id="recoverWalletBtn" class="btn" hidden title="Sign a recovery message with your browser wallet to link this browser to an existing player">Verify &amp; Recover via Wallet Signature</button>
+                </div>
+              </section>
+
+              <div class="divider"></div>
+
+              <section class="arcade-step">
+                <div class="arcade-step-head">
+                  <span class="arcade-step-num">2</span>
+                  <strong>Send SOL to Compete…</strong>
+                  <span class="arcade-rate">0.01 SOL = 2,000 txs</span>
+                </div>
+                <div class="arcade-address-row">
+                  <code id="arcadeSponsorAddr" class="arcade-address">Competes2zprAMzXTGK5m8UG7pC9Cx5pGUJTfHgUNhcA</code>
+                  <button type="button" id="copySponsorBtn" class="btn">Copy Address</button>
+                </div>
+                <div class="btn-row">
+                  <button type="button" id="sendSolBtn" class="btn btn-primary" hidden>Send 0.01 SOL via Wallet</button>
+                  <button type="button" id="checkDepositBtn" class="btn">Check Deposit</button>
+                </div>
+                <div id="arcadeTopupStatus" class="arcade-topup-status">Save your sending wallet to auto-check deposits.</div>
+              </section>
+            </div>
+          </details>
+        </div>
+      </div>
     </aside>
 
     <section id="handheldCol" class="handheld-col" aria-label="Interactive ModRetro Chromatic">
-      <div class="control-dock" role="toolbar" aria-label="Mode and proofs controls">
-        <button type="button" id="modeSwitchBtn" class="mode-switch" data-mode="sim" role="switch" aria-checked="false" aria-label="Toggle between Simulate and Mainnet mode">
-          <span class="ms-opt ms-left">Simulate</span>
+      <div class="control-dock" role="toolbar" aria-label="View and proofs controls">
+        <button type="button" id="viewSwitchBtn" class="mode-switch" data-view="signatures" role="switch" aria-checked="false" aria-label="Switch between Signatures and Tetris views">
+          <span class="ms-opt ms-left" data-view="signatures">Signatures</span>
           <span class="ms-track" aria-hidden="true"><span class="ms-thumb"></span></span>
-          <span class="ms-opt ms-right">Mainnet</span>
+          <span class="ms-opt ms-right" data-view="tetris">Tetris</span>
         </button>
         <span class="dock-sep" aria-hidden="true"></span>
         <button type="button" id="openProofsBtn" class="dock-btn" aria-haspopup="dialog" aria-controls="proofsModal">
           <span>Lean proofs</span>
           <span id="proofsCountBadge" class="dock-count">26</span>
         </button>
-        <button type="button" id="openLeaderboardBtn" class="dock-btn" aria-haspopup="dialog" aria-controls="leaderboardModal">
-          <span>Leaderboard</span>
-        </button>
-        <button type="button" id="sessionDockBtn" class="dock-btn" hidden title="Open the Mainnet session panel (fund, backup, restore, close &amp; reclaim)">
-          <span>Session</span>
-        </button>
+        <span id="dockCabinetsBadge" class="arcade-pill" hidden>5 / 5 cabinets open</span>
       </div>
 
       <div id="stage3d" class="stage-3d" role="group" aria-label="Interactive 3D ModRetro Chromatic">
@@ -106,125 +202,17 @@
         <canvas id="lcd" width="480" height="432" aria-label="160 by 144 ModRetro Chromatic IPS display"></canvas>
       </div>
 
-      <div id="gameControls" class="game-controls" hidden>
-        <span id="gameControlsLabel" class="game-controls-label">Game · continuous</span>
-        <button type="button" id="gamePauseBtn" class="btn">Pause</button>
-      </div>
       <div id="gameHelp" class="game-help" hidden>
         <span class="game-help-item"><kbd>←</kbd><kbd>↑</kbd><kbd>↓</kbd><kbd>→</kbd> / <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> <em>D-pad</em></span>
         <span class="game-help-item"><kbd>Z</kbd> / <kbd>Space</kbd> <em>A</em></span>
         <span class="game-help-item"><kbd>X</kbd> <em>B</em></span>
         <span class="game-help-item"><kbd>Enter</kbd> <em>Start</em></span>
         <span class="game-help-item"><kbd>Q</kbd> / <kbd>Backspace</kbd> <em>Select</em></span>
-        <span class="game-help-item"><kbd>P</kbd> <em>Pause</em></span>
         <span class="game-help-item game-help-hint">or tap the handheld buttons</span>
-      </div>
-
-      <div id="sessionDrawer" class="win session-drawer" hidden>
-        <div class="win-bar">
-          <div class="win-dots" aria-hidden="true">
-            <span class="win-dot dot-r"></span>
-            <span class="win-dot dot-y"></span>
-            <span class="win-dot dot-g"></span>
-          </div>
-          <strong id="sessionDrawerTitle" class="win-title">Mainnet Arcade</strong>
-          <button type="button" id="closeSessionDrawerBtn" class="modal-close" aria-label="Close Mainnet panel">
-            <svg width="11" height="11" viewBox="0 0 12 12" fill="none" aria-hidden="true">
-              <path d="M2 2L10 10M10 2L2 10" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
-            </svg>
-          </button>
-        </div>
-        <div class="win-body">
-          <div id="arcadePane" class="arcade-pane" hidden>
-            <div class="arcade-status-row">
-              <span id="arcadeCreditsPill" class="arcade-pill">1 Free Attempt</span>
-              <span id="arcadeBestPill" class="arcade-best" hidden></span>
-            </div>
-
-            <section class="arcade-step">
-              <div class="arcade-step-head">
-                <span class="arcade-step-num">1</span>
-                <strong>Your sending wallet</strong>
-              </div>
-              <label class="session-dest-row">
-                <span>Sending wallet</span>
-                <input id="arcadeWalletInput" type="text" placeholder="Paste wallet address you'll send from" autocomplete="off" spellcheck="false" />
-              </label>
-              <label class="session-dest-row">
-                <span>Leaderboard handle <em>(optional)</em></span>
-                <input id="arcadeNameInput" type="text" maxlength="16" placeholder="Leaderboard name (optional)" autocomplete="off" spellcheck="false" />
-              </label>
-              <div class="session-btns">
-                <button type="button" id="saveWalletBtn" class="btn btn-primary">Save Wallet</button>
-                <button type="button" id="recoverWalletBtn" class="btn" hidden title="Sign a recovery message with your browser wallet to link this browser to an existing player">Verify &amp; Recover via Wallet Signature</button>
-              </div>
-            </section>
-
-            <div class="divider"></div>
-
-            <section class="arcade-step">
-              <div class="arcade-step-head">
-                <span class="arcade-step-num">2</span>
-                <strong>Send SOL to play forever</strong>
-                <span class="arcade-rate">0.01 SOL = 2,000 txs</span>
-              </div>
-              <div class="arcade-address-row">
-                <code id="arcadeSponsorAddr" class="arcade-address">Competes2zprAMzXTGK5m8UG7pC9Cx5pGUJTfHgUNhcA</code>
-                <button type="button" id="copySponsorBtn" class="btn">Copy Address</button>
-              </div>
-              <div class="session-btns">
-                <button type="button" id="sendSolBtn" class="btn btn-primary" hidden>Send 0.01 SOL via Wallet</button>
-                <button type="button" id="checkDepositBtn" class="btn">Check Deposit</button>
-              </div>
-              <div id="arcadeTopupStatus" class="arcade-topup-status">Checking every 5s…</div>
-            </section>
-
-            <div id="legacyReclaimWrap" class="arcade-legacy" hidden>
-              <button type="button" id="legacyReclaimToggle" class="link-btn arcade-legacy-toggle" aria-expanded="false" aria-controls="legacySessionBox">Have an older personal session? Reclaim rent</button>
-            </div>
-          </div>
-
-          <div id="legacyPane" class="legacy-pane" hidden>
-            <p class="note">
-              <strong>Mainnet Mode</strong> creates a personal <code>StateAcct</code> on <span id="sessionCluster">Solana Mainnet</span> (<span id="sessionRentNote">refundable rent</span>) and sends real transactions for every button press and Ed25519 signature.
-            </p>
-            <div class="session-btns">
-              <button type="button" id="fundWalletBtn" class="btn btn-primary" title="Connect a Solana wallet, sign twice to derive this browser's session keys, then approve the session funding transfer">Fund session wallet</button>
-              <button type="button" id="refreshBalBtn" class="btn" title="Re-check the session balance and boot the selected cartridge on Solana">Refresh balance &amp; boot</button>
-            </div>
-            <div class="session-btns">
-              <button type="button" id="backupSessionBtn" class="btn" title="Download a private-key backup file — keep it secret">Download session backup</button>
-              <button type="button" id="restoreSessionBtn" class="btn" title="Load a previously downloaded session backup file">Restore session backup</button>
-              <input type="file" id="restoreSessionFile" accept="application/json,.json" hidden />
-            </div>
-            <ul class="session-help">
-              <li><strong>Connect</strong> — link your wallet, sign twice to derive this browser's session keys, then send the exact SOL amount shown on the Fund button (StateAcct rent + ~0.02 SOL fee buffer).</li>
-              <li><strong>Refresh balance &amp; boot</strong> — re-check the balance and start the selected cartridge on-chain.</li>
-              <li><strong>Download session backup</strong> — save a private-key recovery file for this session (keep it secret).</li>
-              <li><strong>Restore session backup</strong> — load a backup file to recover a previous session.</li>
-            </ul>
-          </div>
-
-          <div id="legacySessionBox" class="arcade-legacy-box" hidden>
-            <div class="session-key-row">
-              <span>Session wallet: <code id="sessionPubkey">generating…</code></span>
-              <span id="sessionBalance" class="tag">0.0000 SOL</span>
-            </div>
-            <label class="session-dest-row">
-              <span>Refund address</span>
-              <input id="closeDestInput" type="text" placeholder="Solana address (required when no wallet is connected)" autocomplete="off" spellcheck="false" />
-            </label>
-            <div class="session-btns">
-              <button type="button" id="closeSessionBtn" class="btn" hidden title="Close the StateAcct and send remaining SOL to the refund address">Close &amp; reclaim rent</button>
-            </div>
-          </div>
-
-          <div id="sessionMsg" class="session-msg" role="status"></div>
-        </div>
       </div>
     </section>
 
-    <aside class="col-right" aria-label="Session status and transactions">
+    <aside id="sigRightCol" class="col-right" aria-label="Simulation status and transactions">
       <div class="win right-card">
         <div class="win-bar">
           <div class="win-dots" aria-hidden="true">
@@ -234,7 +222,6 @@
           </div>
           <strong id="chainLabel" class="win-title">Simulated</strong>
           <span class="win-bar-actions">
-            <button type="button" id="exportTxnsBtn" class="link-btn" hidden title="Download recorded mainnet transactions as JSON">Export txns</button>
             <button type="button" id="downloadRomBtn" class="link-btn" hidden>Download .gb</button>
           </span>
         </div>
@@ -287,6 +274,34 @@
         </div>
       </div>
     </aside>
+
+    <aside id="tetrisRightCol" class="col-right" aria-label="Mainnet leaderboard" hidden>
+      <div class="win">
+        <div class="win-bar">
+          <div class="win-dots" aria-hidden="true">
+            <span class="win-dot dot-r"></span>
+            <span class="win-dot dot-y"></span>
+            <span class="win-dot dot-g"></span>
+          </div>
+          <strong class="win-title">Mainnet Leaderboard</strong>
+          <div class="win-bar-actions">
+            <button type="button" id="refreshLeaderboardBtn" class="link-btn" title="Refresh leaderboard from Mainnet">Refresh</button>
+          </div>
+        </div>
+        <p class="leaderboard-sub">Verified on-chain inside <code>GameBoyCab…</code> &middot; 1 free run, top up <code>Compete…</code> to play forever</p>
+        <div class="leaderboard-body" role="region" aria-label="Mainnet Tetris leaderboard">
+          <div class="lb-row lb-head" aria-hidden="true">
+            <span>Rank</span>
+            <span>Player</span>
+            <span class="lb-score">Score</span>
+            <span class="lb-lines">Lines &middot; Lv</span>
+            <span class="lb-proof-h">Proof</span>
+          </div>
+          <div id="leaderboardEmpty" class="leaderboard-empty">Loading leaderboard…</div>
+          <div id="leaderboardRows" class="leaderboard-rows"></div>
+        </div>
+      </div>
+    </aside>
   </main>
 
   <div id="proofsModal" class="proofs-overlay" role="dialog" aria-modal="true" aria-labelledby="proofsModalTitle" hidden>
@@ -312,41 +327,6 @@
     </div>
   </div>
 
-  <div id="leaderboardModal" class="proofs-overlay" role="dialog" aria-modal="true" aria-labelledby="leaderboardModalTitle" hidden>
-    <div class="win proofs-sheet leaderboard-sheet">
-      <div class="win-bar">
-        <div class="win-dots">
-          <button type="button" id="closeLeaderboardDot" class="win-dot dot-r dot-btn" aria-label="Close Mainnet Tetris Leaderboard"></button>
-          <span class="win-dot dot-y" aria-hidden="true"></span>
-          <span class="win-dot dot-g" aria-hidden="true"></span>
-        </div>
-        <strong id="leaderboardModalTitle" class="win-title">Mainnet Tetris Leaderboard</strong>
-        <div class="win-bar-actions">
-          <button type="button" id="refreshLeaderboardBtn" class="link-btn" title="Refresh leaderboard from Mainnet">Refresh</button>
-          <button type="button" id="closeLeaderboardBtn" class="modal-close" aria-label="Close Mainnet Tetris Leaderboard">
-            <svg width="11" height="11" viewBox="0 0 12 12" fill="none" aria-hidden="true">
-              <path d="M2 2L10 10M10 2L2 10" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
-            </svg>
-          </button>
-        </div>
-      </div>
-      <div class="proofs-intro">
-        <p class="proofs-sub">Verified on-chain inside <code>GameBoyCab…</code> &middot; 1 free attempt, top up <code>Competes…</code> to play forever</p>
-      </div>
-      <div class="leaderboard-body" role="region" aria-label="Mainnet Tetris leaderboard">
-        <div class="lb-row lb-head" aria-hidden="true">
-          <span>Rank</span>
-          <span>Player</span>
-          <span class="lb-score">Score</span>
-          <span class="lb-lines">Lines &middot; Lv</span>
-          <span class="lb-proof-h">Proof</span>
-        </div>
-        <div id="leaderboardEmpty" class="leaderboard-empty">Loading leaderboard…</div>
-        <div id="leaderboardRows" class="leaderboard-rows"></div>
-      </div>
-    </div>
-  </div>
-
-  <script type="module" src="app.js?v=52"></script>
+  <script type="module" src="app.js?v=53"></script>
 </body>
 </html>

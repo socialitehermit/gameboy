@@ -197,10 +197,51 @@ try {
   assert(start !== -1 && end > start, 'arcade pure helper markers present in docs/app.js');
   const block = appSource.slice(appSource.indexOf('\n', start) + 1, end);
   const helpers = new Function(
-    `${block}\nreturn { ARCADE_STORAGE_TOKEN_KEY, ARCADE_SPONSOR_PUBKEY, arcadeTokenFromStorage, arcadeApiHeaders, arcadeDockLabelFor, arcadeCreditsLabel, arcadeRecoverMessage, arcadeTopupLamports, arcadeNeedsTopup, buildArcadeFrameBatch, buildArcadeSignBurst };`,
+    `${block}\nreturn { ARCADE_STORAGE_TOKEN_KEY, ARCADE_SPONSOR_PUBKEY, ARCADE_NAME_STORAGE_KEY, ARCADE_NAME_MAX, ARCADE_NAME_REQUIRED_MSG, ARCADE_COMPETE_NAME, arcadeTokenFromStorage, arcadeApiHeaders, arcadeCleanName, arcadeNameValid, arcadeAllowanceLabel, arcadeCabinetLabel, arcadeBestLabel, arcadeTopupSummary, arcadeViewFromLocation, arcadeRecoverMessage, arcadeTopupLamports, arcadeNeedsTopup, buildArcadeFrameBatch, buildArcadeSignBurst };`,
   )();
   assert(helpers.ARCADE_STORAGE_TOKEN_KEY === 'leangb_arcade_token_v1', 'arcade token storage key');
   assert(helpers.ARCADE_SPONSOR_PUBKEY === 'Competes2zprAMzXTGK5m8UG7pC9Cx5pGUJTfHgUNhcA', 'sponsor pubkey');
+  assert(helpers.ARCADE_NAME_STORAGE_KEY === 'leangb_player_name_v1', 'player name storage key');
+  assert(helpers.ARCADE_NAME_MAX === 16, 'name max length 16');
+  assert(helpers.ARCADE_NAME_REQUIRED_MSG === 'Enter your leaderboard name first so your score can be recorded.', 'name-required message');
+  assert(helpers.ARCADE_COMPETE_NAME === 'Compete…', 'short wallet label is Compete…');
+
+  // View switch: default Signatures; #tetris hash or ?view=tetris opens Tetris directly.
+  assert(helpers.arcadeViewFromLocation('', '') === 'signatures', 'default view is signatures');
+  assert(helpers.arcadeViewFromLocation('#signatures', '') === 'signatures', 'hash #signatures stays signatures');
+  assert(helpers.arcadeViewFromLocation('#tetris', '') === 'tetris', 'hash #tetris opens tetris');
+  assert(helpers.arcadeViewFromLocation('', '?view=tetris') === 'tetris', '?view=tetris opens tetris');
+  assert(helpers.arcadeViewFromLocation('#TETRIS', '') === 'tetris', 'view hash is case-insensitive');
+  assert(helpers.arcadeViewFromLocation('', '?view=signatures') === 'signatures', '?view=signatures stays signatures');
+
+  // Leaderboard name required: trim, 1..16 chars, control chars stripped.
+  assert(helpers.arcadeCleanName('  Ada  ') === 'Ada', 'name trims whitespace');
+  assert(helpers.arcadeCleanName('   ') === '', 'blank name cleans to empty');
+  assert(helpers.arcadeNameValid('') === false, 'empty name invalid');
+  assert(helpers.arcadeNameValid('   ') === false, 'whitespace name invalid');
+  assert(helpers.arcadeNameValid('A') === true, '1-char name valid');
+  const sixteen = 'abcdefghijklmnop';
+  assert(helpers.arcadeCleanName(`${sixteen}xyz`) === sixteen, 'name capped at 16 chars');
+  assert(helpers.arcadeNameValid(`${sixteen}xyz`) === true, 'over-long name trims to 16 and is valid');
+  assert(helpers.arcadeCleanName('a\u0007b') === 'ab', 'control chars stripped from name');
+
+  // Allowance pill: 1 Free Run for freeState 0/1, tx credits when paid, else Top-up needed.
+  assert(helpers.arcadeAllowanceLabel({ freeState: 0, txCredits: 0 }) === '1 Free Run', 'allowance free unused');
+  assert(helpers.arcadeAllowanceLabel({ freeState: 1, txCredits: 0 }) === '1 Free Run', 'allowance free active');
+  assert(helpers.arcadeAllowanceLabel({ freeState: 2, txCredits: 2000 }) === '2,000 tx credits', 'allowance paid credits');
+  assert(helpers.arcadeAllowanceLabel({ freeState: 2, txCredits: 0 }) === 'Top-up needed', 'allowance exhausted');
+  assert(helpers.arcadeAllowanceLabel(null) === 'Top-up needed', 'allowance missing player');
+
+  // Cabinet availability + personal best labels.
+  assert(helpers.arcadeCabinetLabel(5, 5) === '5 / 5 cabinets open', 'cabinets all open');
+  assert(helpers.arcadeCabinetLabel(3, 5) === '3 / 5 cabinets open', 'cabinets partial');
+  assert(helpers.arcadeCabinetLabel(0, 5) === '0 / 5 cabinets open', 'cabinets none open');
+  assert(helpers.arcadeCabinetLabel(4) === '4 / 5 cabinets open', 'cabinet label defaults total to 5');
+  assert(helpers.arcadeBestLabel(1240) === 'Best: 1,240', 'best score label');
+  assert(helpers.arcadeBestLabel(0) === '', 'best score hidden at zero');
+
+  // Compete… top-up copy.
+  assert(helpers.arcadeTopupSummary() === 'Top up Compete… to play forever (0.01 SOL = 2,000 txs)', 'top-up summary copy');
 
   // playerToken: 64-char hex from crypto.getRandomValues, persisted and reused.
   const store = new Map();
@@ -227,14 +268,6 @@ try {
   const headers = helpers.arcadeApiHeaders(token);
   assert(headers.Authorization === `Bearer ${token}`, 'Authorization Bearer header');
   assert(headers['Content-Type'] === 'application/json', 'Content-Type json header');
-
-  // Dock + credits labels from freeState and txCredits.
-  assert(helpers.arcadeDockLabelFor({ freeState: 0, txCredits: 0 }) === '1 Free Run', 'dock label free unused');
-  assert(helpers.arcadeDockLabelFor({ freeState: 1, txCredits: 0 }) === 'Free Run', 'dock label free active');
-  assert(helpers.arcadeDockLabelFor({ freeState: 2, txCredits: 2000 }) === '2,000 txs', 'dock label paid credits');
-  assert(helpers.arcadeDockLabelFor({ freeState: 2, txCredits: 0 }) === 'Top Up', 'dock label top up');
-  assert(helpers.arcadeCreditsLabel({ freeState: 0, txCredits: 0 }) === '1 Free Attempt', 'credits pill free attempt');
-  assert(helpers.arcadeCreditsLabel({ freeState: 2, txCredits: 2000 }) === '2,000 tx credits', 'credits pill paid credits');
 
   // Recovery message, top-up amount (0.01 SOL = 2,000 txs), NEED_TOPUP detection.
   assert(helpers.arcadeRecoverMessage('WalletA', 1700000000) === 'gameboy.hrmt.cc recover WalletA 1700000000', 'recovery message format');
@@ -266,6 +299,42 @@ try {
   assert(done.items.length === 0 && done.burstInsns === 0, 'no burst once target reached');
   const queued = helpers.buildArcadeSignBurst({ landedInsns: 0, queuedInsns: 700_000, nonce: 1, targetInsns: 17_550_000, maxBurst: 8 });
   assert(queued.items.length === 8, 'queued insns accounted in burst window');
+}
+
+// (e) Two-view page structure: Signatures simulation + Tetris Mainnet arcade,
+// no legacy drawer/modal/mode toggle, Compete… shorthand naming, full address intact.
+{
+  const html = readFileSync(resolve(here, '../docs/index.html'), 'utf8');
+  const app = readFileSync(resolve(here, '../docs/app.js'), 'utf8');
+  const css = readFileSync(resolve(here, '../docs/style.css'), 'utf8');
+  const badShort = `Competes${String.fromCharCode(0x2026)}`;
+
+  assert(html.includes('data-view="signatures"') && html.includes('data-view="tetris"'), 'view switch offers Signatures and Tetris');
+  assert(html.includes('id="viewSwitchBtn"'), 'view switch button present');
+  assert(html.includes('id="sigLeftCol"') && html.includes('id="sigRightCol"'), 'signatures columns present');
+  assert(html.includes('id="tetrisLeftCol"') && html.includes('id="tetrisRightCol"'), 'tetris columns present');
+  assert(html.includes('id="tetrisStartBox"') && html.includes('id="tetrisLiveBox"') && html.includes('id="tetrisTopupDetails"'), 'tetris start/live/topup boxes present');
+  assert(html.includes('id="tetrisNameInput"') && html.includes('maxlength="16"') && html.includes('placeholder="Enter your name (1–16 chars)"'), 'required leaderboard name input present');
+  assert(html.includes('id="startTetrisRunBtn"') && html.includes('id="leaveCabinetBtn"'), 'start and leave cabinet buttons present');
+  assert(html.includes('id="dockCabinetsBadge"') && html.includes('id="leaderboardRows"') && html.includes('id="refreshLeaderboardBtn"'), 'dock cabinet badge and integrated leaderboard present');
+  assert(html.includes('style.css?v=29') && html.includes('app.js?v=53'), 'cache busters bumped');
+  assert(html.includes('Competes2zprAMzXTGK5m8UG7pC9Cx5pGUJTfHgUNhcA'), 'full 44-char sponsor address preserved');
+  assert(html.includes('Compete…') && !html.includes(badShort), 'index.html uses Compete… shorthand only');
+
+  for (const removed of ['modeSwitchBtn', 'sessionDrawer', 'legacyPane', 'openLeaderboardBtn', 'leaderboardModal', 'tetrisSlot', 'exportTxnsBtn', 'gameControls']) {
+    assert(!html.includes(removed), `index.html must not contain removed ${removed}`);
+    assert(!app.includes(removed), `app.js must not contain removed ${removed}`);
+  }
+  for (const removedFn of ['ensureOnChainStateAccount', 'activateLiveSession', 'runOnChainEd25519Signing', 'runArcadeEd25519Signing', 'sendOnChainButton', 'sendArcadeButton', 'runOnChainGameLoop', 'openLeaderboardModal', 'closeLeaderboardModal']) {
+    assert(!app.includes(removedFn), `app.js must not contain removed ${removedFn}`);
+  }
+  assert(!app.includes(badShort), 'app.js has zero references to removed wallet shorthand');
+  assert(app.includes("from './web3_loader.js"), 'web3_loader kept for wallet SOL top-up');
+  assert(app.includes('sendSolBtn') && app.includes('recoverWalletBtn'), 'wallet top-up and recovery kept');
+  assert(app.includes("navigator.sendBeacon('/api/release'"), 'pagehide release beacon wired');
+  assert(app.includes("body: { cartId: 'tetris', displayName: name }"), 'boot posts cartId tetris + displayName');
+  assert(app.includes("arcadeApi('release'"), 'Leave Cabinet calls POST /api/release');
+  assert(css.includes('.mode-switch[data-view="tetris"] .ms-thumb'), 'css switch styling keyed on data-view');
 }
 
 console.log(`checks passed: ${passed}`);
