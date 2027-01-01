@@ -16,13 +16,13 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="style.css?v=19" />
+  <link rel="stylesheet" href="style.css?v=21" />
   <link rel="preload" href="assets/modretro.glb?v=4" as="fetch" crossorigin />
   <link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js" />
   <link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/loaders/GLTFLoader.js" />
   <link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/controls/OrbitControls.js" />
   <link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/environments/RoomEnvironment.js" />
-  <link rel="modulepreload" href="viewer3d.js?v=9" />
+  <link rel="modulepreload" href="viewer3d.js?v=11" />
 </head>
 <body>
   <header class="topbar">
@@ -98,6 +98,20 @@
         <canvas id="lcd" width="480" height="432" aria-label="160 by 144 ModRetro Chromatic IPS display"></canvas>
       </div>
 
+      <div id="gameControls" class="game-controls" hidden>
+        <span id="gameControlsLabel" class="game-controls-label">Game · continuous</span>
+        <button type="button" id="gamePauseBtn" class="btn">Pause</button>
+      </div>
+      <div id="gameHelp" class="game-help" hidden>
+        <span class="game-help-item"><kbd>←</kbd><kbd>↑</kbd><kbd>↓</kbd><kbd>→</kbd> / <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> <em>D-pad</em></span>
+        <span class="game-help-item"><kbd>Z</kbd> / <kbd>Space</kbd> <em>A</em></span>
+        <span class="game-help-item"><kbd>X</kbd> <em>B</em></span>
+        <span class="game-help-item"><kbd>Enter</kbd> <em>Start</em></span>
+        <span class="game-help-item"><kbd>Q</kbd> / <kbd>Backspace</kbd> <em>Select</em></span>
+        <span class="game-help-item"><kbd>P</kbd> <em>Pause</em></span>
+        <span class="game-help-item game-help-hint">or tap the handheld buttons</span>
+      </div>
+
       <div id="sessionDrawer" class="win session-drawer" hidden>
         <div class="win-bar">
           <div class="win-dots" aria-hidden="true">
@@ -126,7 +140,7 @@
       </div>
     </section>
 
-    <aside class="col-right" aria-label="Cluster status and transactions">
+    <aside class="col-right" aria-label="Session status and transactions">
       <div class="win right-card">
         <div class="win-bar">
           <div class="win-dots" aria-hidden="true">
@@ -134,7 +148,7 @@
             <span class="win-dot dot-y"></span>
             <span class="win-dot dot-g"></span>
           </div>
-          <strong id="chainLabel" class="win-title">Devnet</strong>
+          <strong id="chainLabel" class="win-title">Simulated</strong>
           <button type="button" id="downloadRomBtn" class="link-btn" hidden>Download .gb</button>
         </div>
 
@@ -155,20 +169,6 @@
         </div>
 
         <div class="divider"></div>
-
-        <div id="gameControls" class="game-controls" hidden>
-          <span id="gameControlsLabel" class="game-controls-label">Game · continuous</span>
-          <button type="button" id="gamePauseBtn" class="btn">Pause</button>
-        </div>
-        <div id="gameHelp" class="game-help" hidden>
-          <span><kbd>←</kbd><kbd>↑</kbd><kbd>↓</kbd><kbd>→</kbd> or <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> &middot; D-pad</span>
-          <span><kbd>Z</kbd> / <kbd>Space</kbd> &middot; A</span>
-          <span><kbd>X</kbd> &middot; B</span>
-          <span><kbd>Enter</kbd> &middot; Start</span>
-          <span><kbd>Q</kbd> / <kbd>Backspace</kbd> &middot; Select</span>
-          <span><kbd>P</kbd> &middot; Pause</span>
-          <span>or click the buttons on the handheld</span>
-        </div>
 
         <div id="sigBlock" class="sig-block" hidden>
           <div class="sig-head">
@@ -225,6 +225,6 @@
     </div>
   </div>
 
-  <script type="module" src="app.js?v=21"></script>
+  <script type="module" src="app.js?v=23"></script>
 </body>
 </html>

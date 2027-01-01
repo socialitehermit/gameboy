@@ -139,6 +139,8 @@ let sessionKp = null;
 let stateKp = null;
 let liveSessionActive = false;
 let connectedWalletPubkey = null;
+let clusterShortLabel = 'Devnet';
+let clusterPrettyLabel = 'Solana Devnet';
 
 // 3D Viewer state
 let viewer = null;
@@ -170,10 +172,30 @@ function setSigningVisual(on) {
   if (viewer) viewer.setSigning(on);
 }
 
+function updateModeLabels() {
+  if (!chainLabel) return;
+  const isLive = modeSwitchBtn.dataset.mode === 'live';
+  chainLabel.textContent = isLive ? clusterShortLabel : 'Simulated';
+}
+
+function updateCartDemoMode() {
+  const live = modeSwitchBtn.dataset.mode === 'live';
+  const mainnet = deployment?.cluster === 'mainnet-beta';
+  const muted = live || mainnet;
+  document.querySelectorAll('.cart-btn[data-id]').forEach((btn) => {
+    if (btn.dataset.mode === 'game') return;
+    btn.classList.toggle('cart-demo-muted', muted);
+    const badge = btn.querySelector('.cart-demo-badge');
+    if (badge) badge.textContent = muted ? 'DEMO · TEST KEYS' : 'SIMULATED';
+  });
+}
+
 function setModeSwitch(mode) {
   const isLive = mode === 'live';
   modeSwitchBtn.dataset.mode = isLive ? 'live' : 'sim';
   modeSwitchBtn.setAttribute('aria-checked', String(isLive));
+  updateModeLabels();
+  updateCartDemoMode();
 }
 
 function pushTxRow({ title, tag = 'SIM', tagCls = 'tag-ok', meta = '', txSig = null, addr = null, progress = null }) {
@@ -1116,6 +1138,7 @@ async function selectCartridge(cart, sourceBtn = null) {
   if (busy) return;
   busy = true;
   let bootOk = false;
+  const prevCartId = activeCart?.id ?? null;
   try {
     await haltGameLoop();
     heldGameMask = 0;
@@ -1129,7 +1152,9 @@ async function selectCartridge(cart, sourceBtn = null) {
     localGb = null;
     applyCartridgeModeUI(cart);
     syncCartSelection();
-    playCartridgeInsertFor(cart, sourceBtn);
+    // Only animate an actual cartridge change triggered from a cart card; mode toggles,
+    // boot refreshes and re-selecting the active cart must not replay the insertion.
+    if (sourceBtn && cart.id !== prevCartId) playCartridgeInsertFor(cart, sourceBtn);
 
     if (liveSessionActive) {
       await bootCurrentCartridgeOnChain();
@@ -1204,10 +1229,14 @@ function makeCartButton(cart, variant) {
   btn.className = 'cart-btn';
   if (variant === 'invaders') btn.classList.add('cart-invaders');
   btn.dataset.id = cart.id;
+  btn.dataset.mode = cart.mode || '';
   btn.setAttribute('aria-label', cart.fullTitle);
   const tagHtml = cart.tag ? `<span class="tag ${cart.tagCls}">${cart.tag}</span>` : '';
+  const demoBadge = cart.mode !== 'game'
+    ? `<span class="cart-demo-badge" title="Simulated demo fixture — public test keys, not a real transaction">SIMULATED</span>`
+    : '';
   btn.innerHTML =
-    `<span class="cart-art-wrap"><img class="cart-art" src="assets/carts/${cart.id}.webp" alt="" width="440" height="520" decoding="async" /></span>` +
+    `<span class="cart-art-wrap">${demoBadge}<img class="cart-art" src="assets/carts/${cart.id}.webp" alt="" width="440" height="520" decoding="async" /></span>` +
     `<span class="cart-meta"><span class="cart-title">${cart.title}${tagHtml}</span></span>`;
   btn.addEventListener('click', () => selectCartridge(cart, btn));
   return btn;
@@ -1217,6 +1246,7 @@ for (const c of CARTRIDGES.slice(0, 4)) {
   cartGrid.appendChild(makeCartButton(c));
 }
 tetrisSlot.appendChild(makeCartButton(CARTRIDGES[4], 'invaders'));
+updateCartDemoMode();
 
 const proofsModal = document.getElementById('proofsModal');
 const openProofsBtn = document.getElementById('openProofsBtn');
@@ -1539,7 +1569,7 @@ async function initViewer3D() {
   if (viewer || viewerLoading) return;
   viewerLoading = true;
   try {
-    const mod = await import('./viewer3d.js?v=9');
+    const mod = await import('./viewer3d.js?v=11');
     const instance = await mod.createModRetroViewer(viewer3dMount, canvas, {
       onButtonDown: (name) => {
         if (activeCart?.mode === 'game') handleGameHold(name, true);
@@ -1582,10 +1612,11 @@ async function bootstrap() {
     deployment = await res.json();
 
     rpc = new SolanaRpc(deployment.rpcUrl);
-    const shortCluster = deployment.cluster === 'mainnet-beta' ? 'Mainnet' : 'Devnet';
-    const prettyCluster = deployment.cluster === 'mainnet-beta' ? 'Solana Mainnet' : 'Solana Devnet';
-    chainLabel.textContent = shortCluster;
-    sessionCluster.textContent = prettyCluster;
+    clusterShortLabel = deployment.cluster === 'mainnet-beta' ? 'Mainnet' : 'Devnet';
+    clusterPrettyLabel = deployment.cluster === 'mainnet-beta' ? 'Solana Mainnet' : 'Solana Devnet';
+    sessionCluster.textContent = clusterPrettyLabel;
+    updateModeLabels();
+    updateCartDemoMode();
 
     explorerProgramLink.href = explorerAddress(deployment.programId);
     mStatus.textContent = 'STANDBY';

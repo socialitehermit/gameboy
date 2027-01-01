@@ -184,10 +184,48 @@ a:hover { color: var(--aqua-lo); }
 }
 
 .cart-art-wrap {
+  position: relative;
   width: 100%;
   display: flex;
   align-items: center;
   justify-content: center;
+}
+
+/* Demo-fixture badge for the four transaction cartridges */
+.cart-demo-badge {
+  position: absolute;
+  top: 4px;
+  right: 2px;
+  z-index: 1;
+  padding: 1px 5px;
+  border-radius: 999px;
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 0.5rem;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  line-height: 1.45;
+  text-transform: uppercase;
+  white-space: nowrap;
+  color: #5b4a12;
+  background: rgba(255, 241, 178, 0.96);
+  border: 1px solid rgba(154, 91, 8, 0.38);
+  box-shadow: 0 2px 5px rgba(17, 19, 14, 0.12);
+  pointer-events: none;
+}
+
+.cart-btn.cart-demo-muted .cart-art {
+  filter: grayscale(1) contrast(0.92) brightness(1.04) opacity(0.58);
+}
+
+.cart-btn.cart-demo-muted .cart-meta {
+  filter: grayscale(1);
+  opacity: 0.68;
+}
+
+.cart-btn.cart-demo-muted .cart-demo-badge {
+  color: #ffffff;
+  background: #6b6f76;
+  border-color: rgba(17, 19, 14, 0.55);
 }
 
 .cart-art {
@@ -238,6 +276,12 @@ a:hover { color: var(--aqua-lo); }
   filter: drop-shadow(0 20px 26px rgba(22, 104, 235, 0.3));
 }
 
+.cart-btn.cart-demo-muted .cart-art,
+.cart-btn.cart-demo-muted:hover .cart-art,
+.cart-btn.cart-demo-muted.active .cart-art {
+  filter: grayscale(1) contrast(0.92) brightness(1.04) opacity(0.58);
+}
+
 .cart-btn.active .cart-meta {
   border-color: var(--aqua-border);
   background: linear-gradient(180deg, #eaf4ff 0%, #d2e7ff 100%);
@@ -246,26 +290,54 @@ a:hover { color: var(--aqua-lo); }
 
 .cart-invaders { width: auto; }
 
+/* Compact keyboard legend shown directly under the Chromatic for game cartridges */
 .game-help {
+  width: 100%;
   display: flex;
   flex-wrap: wrap;
-  gap: 4px 12px;
-  margin: 6px 0 2px;
-  font-size: 0.72rem;
-  line-height: 1.5;
-  color: var(--ink-soft, #475569);
+  align-items: center;
+  justify-content: center;
+  gap: 5px 9px;
+  margin: -4px 0 0;
+  padding: 9px 12px;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.62);
+  border: 1px solid rgba(17, 19, 14, 0.14);
+  box-shadow: 0 4px 12px rgba(17, 19, 14, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  font-size: 0.71rem;
+  line-height: 1.35;
+  color: var(--ink-muted);
 }
+
+.game-help[hidden] { display: none; }
+
+.game-help-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  white-space: nowrap;
+}
+
+.game-help-item em {
+  font-style: normal;
+  font-weight: 600;
+  color: var(--ink);
+  margin-left: 2px;
+}
+
+.game-help-hint { color: var(--ink-muted); opacity: 0.8; }
 
 .game-help kbd {
   display: inline-block;
-  min-width: 1.35em;
-  padding: 0 4px;
+  min-width: 1.45em;
+  padding: 1px 4px;
   border: 1px solid rgba(15, 23, 42, 0.22);
   border-bottom-width: 2px;
   border-radius: 4px;
-  background: rgba(255, 255, 255, 0.75);
+  background: rgba(255, 255, 255, 0.9);
   font-family: var(--font-mono, ui-monospace, monospace);
-  font-size: 0.7rem;
+  font-size: 0.68rem;
+  line-height: 1.35;
   text-align: center;
   color: #1e293b;
 }
@@ -301,7 +373,7 @@ a:hover { color: var(--aqua-lo); }
 .stage-3d {
   position: relative;
   width: 100%;
-  height: 520px;
+  height: 620px;
   user-select: none;
   -webkit-user-select: none;
 }
@@ -609,18 +681,25 @@ a:hover { color: var(--aqua-lo); }
   gap: 10px;
 }
 
-/* Continuous game controls */
+/* Continuous game controls sit under the Chromatic stage */
 .game-controls {
+  width: 100%;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 10px;
+  margin: -4px 0 0;
+  padding: 6px 8px 6px 14px;
+  border-radius: 999px;
+  background: linear-gradient(180deg, #ffffff 0%, #eaecee 100%);
+  border: 1px solid rgba(17, 19, 14, 0.26);
+  box-shadow: 0 5px 14px rgba(17, 19, 14, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.96);
 }
 
 .game-controls[hidden] { display: none; }
 
 .game-controls-label {
-  font-size: 0.78rem;
+  font-size: 0.76rem;
   font-weight: 500;
   color: var(--ink-muted);
 }
@@ -1115,7 +1194,7 @@ a:hover { color: var(--aqua-lo); }
   .menubar-icons,
   .menubar-clock { display: none; }
   .handheld-col { max-width: 360px; }
-  .stage-3d { height: 440px; }
+  .stage-3d { height: 540px; }
   .cart-art { width: 104px; }
   .control-dock {
     min-width: 0;

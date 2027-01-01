@@ -59,15 +59,18 @@ const CART_HEIGHT = 0.94;
 const SLOT_Z = -0.12;
 const DESCENT_START_Y = 2.85;
 const MOUTH_Y = 1.56;
-const FINAL_Y = 0.42;
+const SEATED_Y = 1.08;
 const CARD_ART_FILL = 0.725;
+// Extra canvas space above the normal Chromatic view so the inserted cartridge can protrude
+// above the console's top edge without being clipped by the stage box.
+const STAGE_HEADROOM_PX = 100;
+const FLY_GROWTH = 1.6;
 const INSERT_FLY_END = 0.70;
 const INSERT_WHIP_END = 0.72;
 const INSERT_SEAT_START = 1.50;
-const INSERT_SEAT_END = 1.80;
+const INSERT_SEAT_END = 1.78;
 const INSERT_TOTAL = 2.10;
 const FLY_START_DIST = 3.4;
-const FLY_END_DIST = 0.9;
 const CARD_VIEW_OFFSET = new THREE.Quaternion().setFromEuler(new THREE.Euler(0.10, 0.30, 0));
 
 function clamp01(v) {
@@ -497,7 +500,7 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
     if (controls && onControlsEnd) controls.removeEventListener('end', onControlsEnd);
     if (controls) controls.dispose();
     if (cartHolder) {
-      if (scene) scene.remove(cartHolder);
+      if (cartHolder.parent) cartHolder.parent.remove(cartHolder);
       cartHolder = null;
       cartPivot = null;
     }
@@ -869,6 +872,17 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
     document.addEventListener('mouseleave', onGlobalPointerLeave);
     window.addEventListener('blur', onGlobalPointerLeave);
 
+    function applyStageProjection(width, height) {
+      if (!camera) return;
+      const headroom = Math.min(STAGE_HEADROOM_PX, Math.max(0, height - 80));
+      const viewHeight = Math.max(height - headroom, 1);
+      const fovRad = 2 * Math.atan(Math.tan(THREE.MathUtils.degToRad(CAMERA_FOV) / 2) * (height / viewHeight));
+      camera.fov = THREE.MathUtils.radToDeg(fovRad);
+      camera.aspect = width / height;
+      camera.setViewOffset(width, height, 0, -headroom / 2, width, height);
+      camera.updateProjectionMatrix();
+    }
+
     function resize() {
       if (cleanedUp || insert) return;
       const width = containerEl.clientWidth;
@@ -876,8 +890,7 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
       if (!width || !height) return;
       renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
       renderer.setSize(width, height, false);
-      camera.aspect = width / height;
-      camera.updateProjectionMatrix();
+      applyStageProjection(width, height);
     }
 
     resizeObserver = new ResizeObserver(resize);
@@ -978,15 +991,23 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
       if (controls) controls.enabled = !activePointer;
     }
 
+    function detachInsertedCart() {
+      if (!cartHolder) return;
+      if (cartHolder.parent && cartHolder.parent !== scene) cartHolder.parent.remove(cartHolder);
+      if (cartHolder.parent !== scene) scene.add(cartHolder);
+    }
+
     function finishInsert(a) {
       if (insert === a) insert = null;
-      if (cartHolder) {
-        cartHolder.visible = false;
-        cartHolder.position.set(0, 0, 0);
-        cartHolder.quaternion.identity();
-        cartHolder.scale.setScalar(1);
-      }
       restoreAfterInsert(a);
+      if (cartHolder) {
+        // Leave the cartridge visibly seated, parented to the console so it follows orbit/tilt.
+        cartHolder.visible = true;
+        cartHolder.position.set(0, SEATED_Y, SLOT_Z);
+        cartHolder.quaternion.identity();
+        cartHolder.scale.setScalar(CART_HEIGHT);
+        if (tiltGroup) tiltGroup.add(cartHolder);
+      }
     }
 
     function cancelInsert() {
@@ -1016,6 +1037,7 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
         cartHolder.name = 'CartridgeFly';
         scene.add(cartHolder);
       }
+      detachInsertedCart();
       if (cartPivot && cartPivot !== cartObj.group) cartHolder.remove(cartPivot);
       cartPivot = cartObj.group;
       if (cartObj.group.parent !== cartHolder) cartHolder.add(cartObj.group);
@@ -1051,10 +1073,12 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
       // stage-sized canvas normally draws it (same pixel scale, same screen rect).
       const stageCx = stageRect.left + stageRect.width / 2;
       const stageCy = stageRect.top + stageRect.height / 2;
-      const fovFullRad = 2 * Math.atan(Math.tan(THREE.MathUtils.degToRad(CAMERA_FOV) / 2) * (H / stageRect.height));
+      const headroom = Math.min(STAGE_HEADROOM_PX, Math.max(0, stageRect.height - 80));
+      const viewHeight = Math.max(stageRect.height - headroom, 1);
+      const fovFullRad = 2 * Math.atan(Math.tan(THREE.MathUtils.degToRad(CAMERA_FOV) / 2) * (H / viewHeight));
       camera.fov = THREE.MathUtils.radToDeg(fovFullRad);
       camera.aspect = W / H;
-      camera.setViewOffset(W, H, W / 2 - stageCx, H / 2 - stageCy, W, H);
+      camera.setViewOffset(W, H, W / 2 - stageCx, H / 2 - stageCy - headroom / 2, W, H);
       camera.updateProjectionMatrix();
       renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
       renderer.setSize(W, H, false);
@@ -1150,29 +1174,24 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
 
       if (cartHolder) {
         if (t < INSERT_FLY_END) {
-          // Phase 1: launch from the clicked card's screen rect, scale up and fly past the camera.
+          // Phase 1: launch from the clicked card's screen rect, enlarge moderately and exit out the top.
           cartHolder.visible = true;
           const tA = clamp01(t / INSERT_FLY_END);
           const cardCx = a.rect.left + a.rect.width / 2;
           const cardCy = a.rect.top + a.rect.height / 2;
-          const ctrlX = a.stageCx - 40;
-          const ctrlY = a.stageCy - 140;
-          const exitX = -0.60 * a.W;
-          const exitY = -0.65 * a.H;
-          const inv = 1 - tA;
-          const anchorX = inv * inv * cardCx + 2 * inv * tA * ctrlX + tA * tA * exitX;
-          const anchorY = inv * inv * cardCy + 2 * inv * tA * ctrlY + tA * tA * exitY;
+          const rise = Math.pow(tA, 2.2);
+          const anchorX = cardCx + (a.stageCx - cardCx) * 0.10 * rise;
+          const anchorY = cardCy + (-0.28 * a.H - cardCy) * rise;
           const ndcX = (anchorX / a.W) * 2 - 1;
           const ndcY = -(anchorY / a.H) * 2 + 1;
           tmpVecA.set(ndcX, ndcY, 0.5).unproject(camera);
           tmpVecA.sub(camera.position).normalize();
-          const eFly = easeOutCubic(tA);
-          const d = FLY_START_DIST + (FLY_END_DIST - FLY_START_DIST) * eFly;
+          const d = FLY_START_DIST;
           cartHolder.position.copy(camera.position).addScaledVector(tmpVecA, d);
-          const growth = 1 + 7 * tA * tA;
+          const growth = 1 + FLY_GROWTH * tA;
           const worldH = (a.rect.height * CARD_ART_FILL / a.H) * growth * 2 * d * a.tanHalf;
           cartHolder.scale.setScalar(worldH);
-          const roll = -0.35 * tA * tA + 0.10 * Math.sin(tA * Math.PI * 2);
+          const roll = 0.12 * Math.sin(tA * Math.PI * 1.1);
           cartHolder.quaternion.copy(camera.quaternion).multiply(CARD_VIEW_OFFSET).multiply(tmpQuat.setFromAxisAngle(AXIS_Z, roll));
         } else if (t < INSERT_SEAT_END) {
           // Phase 2/3: drop in from off-screen above and slide into the top-back slot.
@@ -1194,8 +1213,8 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
             rotZ = 0.05 * (1 - eB);
           } else {
             const tC = clamp01((t - INSERT_SEAT_START) / (INSERT_SEAT_END - INSERT_SEAT_START));
-            const eC = Math.pow(tC, 1.8);
-            y = MOUTH_Y + (FINAL_Y - MOUTH_Y) * eC;
+            const eC = easeOutBack(tC, 1.6);
+            y = MOUTH_Y + (SEATED_Y - MOUTH_Y) * eC;
             x = 0;
             rotX = -0.10 * (1 - eC);
             rotY = 0;
@@ -1205,7 +1224,11 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
           cartHolder.quaternion.setFromEuler(tmpEuler.set(rotX, rotY, rotZ));
           cartHolder.scale.setScalar(CART_HEIGHT);
         } else {
-          cartHolder.visible = false;
+          // Phase 4: the cartridge stays visibly seated in the slot.
+          cartHolder.visible = true;
+          cartHolder.position.set(0, SEATED_Y, SLOT_Z);
+          cartHolder.quaternion.identity();
+          cartHolder.scale.setScalar(CART_HEIGHT);
         }
       }
 
