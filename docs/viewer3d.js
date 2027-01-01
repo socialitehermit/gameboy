@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
-import { preloadCartridgeModel, createCartridgeObject } from './cartridge_art.js?v=2';
+import { preloadCartridgeModel, createCartridgeObject } from './cartridge_art.js?v=3';
 
 // Single official ModRetro Chromatic "Cloud" colorway (satin white magnesium + lavender-violet A/B + charcoal controls)
 const SHELL_WHITE = '#F5F6F9';
@@ -59,11 +59,11 @@ const CART_HEIGHT = 0.94;
 const SLOT_Z = -0.12;
 const DESCENT_START_Y = 2.85;
 const MOUTH_Y = 1.56;
-const SEATED_Y = 1.08;
+const SEATED_Y = 0.91;
 const CARD_ART_FILL = 0.725;
 // Extra canvas space above the normal Chromatic view so the inserted cartridge can protrude
 // above the console's top edge without being clipped by the stage box.
-const STAGE_HEADROOM_PX = 100;
+const STAGE_HEADROOM_PX = 80;
 const FLY_GROWTH = 1.6;
 const INSERT_FLY_END = 0.70;
 const INSERT_WHIP_END = 0.72;
@@ -908,7 +908,6 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
     const tmpVecA = new THREE.Vector3();
     const tmpTarget = new THREE.Vector3();
     const tmpQuat = new THREE.Quaternion();
-    const tmpEuler = new THREE.Euler();
 
     function snapControlsToHero() {
       if (!controls || !camera) return;
@@ -1194,34 +1193,23 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
           const roll = 0.12 * Math.sin(tA * Math.PI * 1.1);
           cartHolder.quaternion.copy(camera.quaternion).multiply(CARD_VIEW_OFFSET).multiply(tmpQuat.setFromAxisAngle(AXIS_Z, roll));
         } else if (t < INSERT_SEAT_END) {
-          // Phase 2/3: drop in from off-screen above and slide into the top-back slot.
+          // Phase 2/3: drop straight down from off-screen above, vertically aligned with the
+          // top-back slot (x=0, yaw/roll=0, label facing front), then seat with a small bounce.
           cartHolder.visible = true;
-          let x;
           let y;
-          let rotX;
-          let rotY;
-          let rotZ;
           if (t < INSERT_SEAT_START) {
             const tB = clamp01((t - INSERT_FLY_END) / (INSERT_SEAT_START - INSERT_FLY_END));
             const eB = 1 - Math.pow(1 - tB, 3);
             y = DESCENT_START_Y + (MOUTH_Y - DESCENT_START_Y) * eB;
             const bounce = clamp01((tB - 0.84) / 0.16);
             y -= 0.055 * Math.sin(bounce * Math.PI);
-            x = -0.26 * (1 - eB) + 0.04 * Math.sin(tB * Math.PI * 2) * (1 - tB);
-            rotX = -0.10 * (1 - eB);
-            rotY = 0.16 * (1 - eB) * Math.sin(tB * Math.PI);
-            rotZ = 0.05 * (1 - eB);
           } else {
             const tC = clamp01((t - INSERT_SEAT_START) / (INSERT_SEAT_END - INSERT_SEAT_START));
             const eC = easeOutBack(tC, 1.6);
             y = MOUTH_Y + (SEATED_Y - MOUTH_Y) * eC;
-            x = 0;
-            rotX = -0.10 * (1 - eC);
-            rotY = 0;
-            rotZ = 0;
           }
-          cartHolder.position.set(x, y, SLOT_Z);
-          cartHolder.quaternion.setFromEuler(tmpEuler.set(rotX, rotY, rotZ));
+          cartHolder.position.set(0, y, SLOT_Z);
+          cartHolder.quaternion.identity();
           cartHolder.scale.setScalar(CART_HEIGHT);
         } else {
           // Phase 4: the cartridge stays visibly seated in the slot.

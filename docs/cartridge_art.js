@@ -230,7 +230,7 @@ const SPECS = {
   },
 
   tetris: {
-    shell: '#1b1d27',
+    shell: '#5c616b',
     bg: '#07120c',
     paint(g) {
       const light = '#c8e83c';
@@ -275,7 +275,9 @@ function paintTexture(originalImage, spec) {
   g.fillStyle = spec.shell;
   g.fillRect(0, 0, TEX_SIZE, TEX_SIZE);
 
-  // Composite gold PCB contacts and bronze screw from the original 512 baseColor map.
+  // Composite only the gold PCB contacts and the bronze screw from the original 512 baseColor
+  // map. Everything else (the original back plate, dark outlines and shadows) is dropped so
+  // the shell's own colour covers the back and sides cleanly.
   const src = document.createElement('canvas');
   src.width = 512;
   src.height = 512;
@@ -284,8 +286,8 @@ function paintTexture(originalImage, spec) {
   const sd = sg.getImageData(0, 0, 512, 512).data;
   const out = g.getImageData(0, 0, TEX_SIZE, TEX_SIZE);
   const rects = [
-    [283, 300, 506, 413], // gold pins + back plate edge
-    [95, 56, 156, 107],   // bronze screw
+    [286, 303, 500, 338], // gold PCB contact fingers only
+    [95, 56, 156, 107],   // bronze screw only
   ];
   for (const [x0, y0, x1, y1] of rects) {
     for (let y = y0; y < y1; y++) {
@@ -295,6 +297,11 @@ function paintTexture(originalImage, spec) {
         const gg = sd[o + 1];
         const b = sd[o + 2];
         if (Math.max(Math.abs(r - 240), Math.abs(gg - 240), Math.abs(b - 240)) <= 6) continue;
+        // Preserve warm metal tones only; skip dark outlines, neutral back-plate shading and
+        // anything that would smear a black/dark patch onto the shell when rendered.
+        const bright = Math.max(r, gg, b);
+        if (bright < 104) continue;
+        if (r - b < 22 || gg - b < 12 || r < gg - 4) continue;
         for (let dy = 0; dy < 2; dy++) {
           for (let dx = 0; dx < 2; dx++) {
             const oo = ((y * 2 + dy) * TEX_SIZE + (x * 2 + dx)) * 4;

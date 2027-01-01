@@ -5,9 +5,9 @@ import {
   initIx, stepFrameIx, createAccountIx, closeAcctIx, transferSolIx,
   parseStateAccount, renderFbToRgba,
   generateKeypair, importKeypairFromJwk, keypairFromSeed, signLegacyTx, detectBrowserWallet,
-  setComputeUnitLimitIx, concat,
-} from './solana_gb.js?v=11';
-import { loadWeb3 } from './web3_loader.js?v=1';
+  setComputeUnitLimitIx, concat, b58decode,
+} from './solana_gb.js?v=13';
+import { loadWeb3 } from './web3_loader.js?v=2';
 import { GameBoy } from './gb.js?v=1';
 
 const REPO = 'https://github.com/socialitehermit/gameboy/blob/main/';
@@ -191,8 +191,6 @@ function updateCartDemoMode() {
   document.querySelectorAll('.cart-btn[data-id]').forEach((btn) => {
     if (btn.dataset.mode === 'game') return;
     btn.classList.toggle('cart-demo-muted', muted);
-    const badge = btn.querySelector('.cart-demo-badge');
-    if (badge) badge.textContent = muted ? 'DEMO · TEST KEYS' : 'SIMULATED';
   });
 }
 
@@ -282,34 +280,6 @@ function updateTxRow(row, { title, tag, tagCls, meta, txSig, progress }) {
     const fill = row.querySelector('.tx-progress-fill');
     if (fill) fill.style.width = `${progress}%`;
   }
-}
-
-const B58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
-const B58_MAP = new Int16Array(128).fill(-1);
-for (let i = 0; i < B58_ALPHABET.length; i++) B58_MAP[B58_ALPHABET.charCodeAt(i)] = i;
-
-function decodeBase58(str) {
-  const bytes = [];
-  for (let i = 0; i < str.length; i++) {
-    const c = str.charCodeAt(i);
-    const val = c < 128 ? B58_MAP[c] : -1;
-    if (val < 0) throw new Error(`Invalid base58 character: ${str[i]}`);
-    let carry = val;
-    for (let j = 0; j < bytes.length; j++) {
-      carry += bytes[j] * 58;
-      bytes[j] = carry & 0xff;
-      carry >>= 8;
-    }
-    while (carry > 0) {
-      bytes.push(carry & 0xff);
-      carry >>= 8;
-    }
-  }
-  let zeros = 0;
-  while (zeros < str.length && str[zeros] === '1') zeros++;
-  const out = new Uint8Array(zeros + bytes.length);
-  for (let i = 0; i < bytes.length; i++) out[zeros + i] = bytes[bytes.length - 1 - i];
-  return out;
 }
 
 function normalizeWalletSignature(result) {
@@ -1293,10 +1263,11 @@ function makeCartButton(cart, variant) {
   btn.setAttribute('aria-label', cart.fullTitle);
   const tagHtml = cart.tag ? `<span class="tag ${cart.tagCls}">${cart.tag}</span>` : '';
   const demoBadge = cart.mode !== 'game'
-    ? `<span class="cart-demo-badge" title="Simulated demo fixture — public test keys, not a real transaction">SIMULATED</span>`
+    ? `<span class="cart-demo-caption" title="Simulated demo fixture — public test keys, not a real transaction">SIMULATED</span>`
     : '';
   btn.innerHTML =
-    `<span class="cart-art-wrap">${demoBadge}<img class="cart-art" src="assets/carts/${cart.id}.webp" alt="" width="440" height="520" decoding="async" /></span>` +
+    `<span class="cart-art-wrap"><img class="cart-art" src="assets/carts/${cart.id}.webp" alt="" width="440" height="520" decoding="async" /></span>` +
+    demoBadge +
     `<span class="cart-meta"><span class="cart-title">${cart.title}${tagHtml}</span></span>`;
   btn.addEventListener('click', () => selectCartridge(cart, btn));
   return btn;
@@ -1473,6 +1444,95 @@ gamePauseBtn.addEventListener('click', () => {
   updateGameControlUI();
 });
 
+// ---------------------------------------------------------------------------
+// Floating On-Chain session window (centered on open, draggable by its title bar)
+// ---------------------------------------------------------------------------
+function clampSessionDrawerPosition(left, top) {
+  const margin = 8;
+  const w = sessionDrawer.offsetWidth || 320;
+  const h = sessionDrawer.offsetHeight || 120;
+  const maxLeft = Math.max(margin, window.innerWidth - w - margin);
+  const maxTop = Math.max(margin, window.innerHeight - h - margin);
+  return {
+    left: Math.min(Math.max(margin, left), maxLeft),
+    top: Math.min(Math.max(margin, top), maxTop),
+  };
+}
+
+function centerSessionDrawer() {
+  const rect = sessionDrawer.getBoundingClientRect();
+  const w = rect.width || sessionDrawer.offsetWidth;
+  const h = rect.height || sessionDrawer.offsetHeight;
+  const pos = clampSessionDrawerPosition(
+    Math.round((window.innerWidth - w) / 2),
+    Math.round((window.innerHeight - h) / 2),
+  );
+  sessionDrawer.style.left = `${pos.left}px`;
+  sessionDrawer.style.top = `${pos.top}px`;
+}
+
+let sessionDrawerMoved = false;
+
+function showSessionDrawer() {
+  sessionDrawer.hidden = false;
+  sessionDrawer.classList.remove('dragging');
+  sessionDrawerMoved = false;
+  sessionDrawer.style.left = '0px';
+  sessionDrawer.style.top = '0px';
+  centerSessionDrawer();
+  requestAnimationFrame(() => {
+    if (!sessionDrawer.hidden && !sessionDrawerMoved) centerSessionDrawer();
+  });
+}
+
+if (typeof ResizeObserver !== 'undefined') {
+  // Content (wallet/balance/messages) arrives asynchronously after opening: keep the popup
+  // centered while it grows, until the user drags it.
+  const sessionResizeObserver = new ResizeObserver(() => {
+    if (!sessionDrawer.hidden && !sessionDrawerMoved) centerSessionDrawer();
+  });
+  sessionResizeObserver.observe(sessionDrawer);
+}
+
+let sessionDrag = null;
+const sessionDragBar = sessionDrawer ? sessionDrawer.querySelector('.win-bar') : null;
+if (sessionDrawer && sessionDragBar) {
+  sessionDragBar.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    if (e.target && e.target.closest && e.target.closest('button')) return;
+    const rect = sessionDrawer.getBoundingClientRect();
+    sessionDrawerMoved = true;
+    sessionDrag = { pointerId: e.pointerId, dx: e.clientX - rect.left, dy: e.clientY - rect.top };
+    sessionDrawer.classList.add('dragging');
+    try { sessionDragBar.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+    e.preventDefault();
+  });
+  sessionDragBar.addEventListener('pointermove', (e) => {
+    if (!sessionDrag || e.pointerId !== sessionDrag.pointerId) return;
+    const pos = clampSessionDrawerPosition(e.clientX - sessionDrag.dx, e.clientY - sessionDrag.dy);
+    sessionDrawer.style.left = `${pos.left}px`;
+    sessionDrawer.style.top = `${pos.top}px`;
+  });
+  const endSessionDrag = (e) => {
+    if (!sessionDrag) return;
+    if (e && e.pointerId !== undefined && e.pointerId !== sessionDrag.pointerId) return;
+    const id = sessionDrag.pointerId;
+    sessionDrag = null;
+    sessionDrawer.classList.remove('dragging');
+    try { if (sessionDragBar.hasPointerCapture(id)) sessionDragBar.releasePointerCapture(id); } catch { /* ignore */ }
+  };
+  sessionDragBar.addEventListener('pointerup', endSessionDrag);
+  sessionDragBar.addEventListener('pointercancel', endSessionDrag);
+  sessionDragBar.addEventListener('lostpointercapture', endSessionDrag);
+}
+window.addEventListener('resize', () => {
+  if (!sessionDrawer || sessionDrawer.hidden) return;
+  const rect = sessionDrawer.getBoundingClientRect();
+  const pos = clampSessionDrawerPosition(rect.left, rect.top);
+  sessionDrawer.style.left = `${pos.left}px`;
+  sessionDrawer.style.top = `${pos.top}px`;
+});
+
 // Left-to-right mode toggle: Simulate <-> On-Chain
 modeSwitchBtn.addEventListener('click', async () => {
   if (busy) return;
@@ -1485,13 +1545,14 @@ modeSwitchBtn.addEventListener('click', async () => {
   const wantLive = modeSwitchBtn.dataset.mode !== 'live';
   if (!wantLive) {
     sessionDrawer.hidden = true;
+    sessionDrawer.classList.remove('dragging');
     liveSessionActive = false;
     setModeSwitch('sim');
     if (activeCart) await selectCartridge(activeCart);
     return;
   }
 
-  sessionDrawer.hidden = false;
+  showSessionDrawer();
   setModeSwitch('live');
   if (!globalThis.crypto?.subtle) {
     sessionPubkeyEl.textContent = 'unavailable on HTTP';
@@ -1558,7 +1619,7 @@ fundWalletBtn.addEventListener('click', async () => {
     sessionMsg.textContent = `Approve signature 2 of 2 in ${detected.name} to derive your session keys…`;
     const sigB = normalizeWalletSignature(await detected.provider.signMessage(msgBytes, 'utf8'));
 
-    const walletPubBytes = decodeBase58(walletPk);
+    const walletPubBytes = b58decode(walletPk);
     if (walletPubBytes.length !== 32) throw new Error('Wallet public key is not a valid 32-byte Ed25519 key.');
     const [okA, okB] = await Promise.all([
       verifyWalletSignature(walletPubBytes, msgBytes, sigA),
@@ -1569,6 +1630,17 @@ fundWalletBtn.addEventListener('click', async () => {
     let deterministic = true;
     for (let i = 0; i < 64; i++) {
       if (sigA[i] !== sigB[i]) { deterministic = false; break; }
+    }
+
+    // A funded random session from before this wallet connected would be orphaned if we overwrote its keys.
+    if (deterministic && !cachedWallet && localStorage.getItem(STORAGE_KP_KEY)) {
+      await ensureSessionKeypairs();
+      const oldBal = await rpc.getBalance(sessionKp.pubkey);
+      const oldState = await rpc.getAccountBytes(stateKp.pubkey);
+      if (oldBal > 0 || oldState) {
+        sessionMsg.textContent = `This browser already has a funded session wallet (${shortPk(sessionKp.pubkey)}). Use Close & Reclaim or move its SOL out before connecting ${detected.name}.`;
+        return;
+      }
     }
 
     if (deterministic) {
@@ -1712,7 +1784,7 @@ async function initViewer3D() {
   if (viewer || viewerLoading) return;
   viewerLoading = true;
   try {
-    const mod = await import('./viewer3d.js?v=11');
+    const mod = await import('./viewer3d.js?v=12');
     const instance = await mod.createModRetroViewer(viewer3dMount, canvas, {
       onButtonDown: (name) => {
         if (activeCart?.mode === 'game') handleGameHold(name, true);

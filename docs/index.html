@@ -17,13 +17,13 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="style.css?v=21" />
+  <link rel="stylesheet" href="style.css?v=22" />
   <link rel="preload" href="assets/modretro.glb?v=4" as="fetch" crossorigin />
   <link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js" />
   <link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/loaders/GLTFLoader.js" />
   <link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/controls/OrbitControls.js" />
   <link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/environments/RoomEnvironment.js" />
-  <link rel="modulepreload" href="viewer3d.js?v=11" />
+  <link rel="modulepreload" href="viewer3d.js?v=12" />
 </head>
 <body>
   <header class="topbar">
@@ -206,7 +206,7 @@
 
   <div id="proofsModal" class="proofs-overlay" role="dialog" aria-modal="true" aria-labelledby="proofsModalTitle" hidden>
     <div class="win proofs-sheet">
-      <div class="win-bar win-bar-notes">
+      <div class="win-bar">
         <div class="win-dots">
           <button type="button" id="closeProofsDot" class="win-dot dot-r dot-btn" aria-label="Close Lean proofs"></button>
           <span class="win-dot dot-y" aria-hidden="true"></span>
@@ -220,13 +220,13 @@
         </button>
       </div>
       <div class="proofs-intro">
-        <p class="proofs-sub">Lean 4.37.1 &middot; <mark class="hl">zero sorry &middot; zero custom axioms</mark> &middot; zero <code>native_decide</code> / <code>bv_decide</code> &middot; <code>[propext, Classical.choice, Quot.sound]</code></p>
+        <p class="proofs-sub"><span class="proofs-meta-label">Lean 4.37.1</span> &middot; <span class="proofs-accent">zero sorry &middot; zero custom axioms</span> &middot; zero <code>native_decide</code> / <code>bv_decide</code> &middot; <code>[propext, Classical.choice, Quot.sound]</code></p>
         <div id="proofsFilters" class="segmented" role="tablist" aria-label="Filter proofs by file"></div>
       </div>
       <div id="proofsList" class="proofs-list" role="region" aria-label="Verified theorems"></div>
     </div>
   </div>
 
-  <script type="module" src="app.js?v=24"></script>
+  <script type="module" src="app.js?v=26"></script>
 </body>
 </html>

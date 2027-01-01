@@ -89,7 +89,7 @@ function b58encode(bytes) {
   return out;
 }
 
-function b58decode(str) {
+export function b58decode(str) {
   if (!str) return new Uint8Array(0);
   const bytes = [];
   for (let i = 0; i < str.length; i++) {
