@@ -1,6 +1,6 @@
 {
   "cluster": "mainnet-beta",
-  "rpcUrl": "https://api.mainnet-beta.solana.com",
+  "rpcUrl": "https://solana-rpc.publicnode.com",
   "explorerCluster": "",
   "deployedAt": "2027-01-01T04:20:10.140Z",
   "programId": "GameBoyCabB2d46jYHJtLF9njCQjzHFNd2KDZzEXBTwv",
