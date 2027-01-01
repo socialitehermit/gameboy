@@ -5,7 +5,7 @@
 //   out: { type: 'progress', totalInsns }
 //        { type: 'error', message }
 //        { type: 'done', state: Uint8Array, elapsedMs }
-import { GameBoy, OFF_WRAM } from './gb.js?v=1';
+import { GameBoy, OFF_WRAM } from './gb.js?v=2';
 
 const OFF_STATUS = OFF_WRAM; // 8320
 const SIGNED_STATUS = 0xa1;

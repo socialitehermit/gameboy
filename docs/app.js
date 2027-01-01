@@ -8,7 +8,7 @@ import {
   setComputeUnitLimitIx, concat, b58decode, ConfirmTimeoutError,
 } from './solana_gb.js?v=15';
 import { loadWeb3 } from './web3_loader.js?v=3';
-import { GameBoy } from './gb.js?v=1';
+import { GameBoy } from './gb.js?v=2';
 
 const REPO = 'https://github.com/socialitehermit/gameboy/blob/main/';
 const STORAGE_KP_KEY = 'leangb_solana_session_jwk_v1';

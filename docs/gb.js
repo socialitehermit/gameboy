@@ -213,6 +213,7 @@ export class GameBoy {
     if (addr < 0xfe00) return s[OFF_WRAM + (addr - 0xe000)];
     if (addr < 0xfea0) return s[OFF_OAM + (addr - 0xfe00)];
     if (addr < 0xff00) return 0x00;
+    this.state[OFF_LOOP_READ] = 1;
     if (addr < 0xff80) return this._readIO(addr, executed);
     if (addr < 0xffff) return s[OFF_HRAM + (addr - 0xff80)];
     return s[OFF_IE];
@@ -390,12 +391,14 @@ export class GameBoy {
     };
     const maybeVblank = (newPc) => {
       if (s[OFF_EI_DELAY] !== 3) return newPc;
+      const lr = s[OFF_LOOP_READ];
       const lw = s[OFF_LOOP_WRITE];
+      s[OFF_LOOP_READ] = 0;
       s[OFF_LOOP_WRITE] = 0;
-      if (newPc === loopTgt && lw === 0) loopCnt++;
+      if (newPc === loopTgt && lr !== 0 && lw === 0) loopCnt++;
       else loopCnt = 0;
       loopTgt = newPc;
-      if (loopCnt >= 2 && lw === 0 && vbFired === 0
+      if (loopCnt >= 2 && lr !== 0 && lw === 0 && vbFired === 0
           && executed < 16416 && (s[OFF_LCDC] & 0x80) !== 0) {
         const skip = 16416 - executed;
         if (stepsLeft >= skip) {
