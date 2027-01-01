@@ -133,6 +133,7 @@ let busy = false;
 let signingAbort = false;
 let signingRowEl = null;
 let demoKeyRunning = false;
+let pressWaiting = false;
 let scrubStripToken = 0;
 
 // Continuous game loop state
@@ -1316,10 +1317,30 @@ async function selectCartridge(cart, sourceBtn = null) {
   }
 }
 
+async function waitForIdle(timeoutMs = 15000) {
+  const deadline = Date.now() + timeoutMs;
+  while (busy) {
+    if (Date.now() >= deadline) throw new Error('Still busy with the previous action, try again');
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+}
+
 async function handleButtonPress(name) {
   const bit = BTN_MAP[name];
-  if (!bit || !deployment || !activeRomPubkey || busy) return;
+  if (!bit || !deployment || !activeRomPubkey) return;
   if (activeCart?.mode === 'game') return;
+  if (busy) {
+    if (pressWaiting) return;
+    pressWaiting = true;
+    try {
+      await waitForIdle();
+    } catch (err) {
+      pushTxRow({ title: 'Busy', tag: 'WAIT', tagCls: 'tag-game', meta: err.message });
+      return;
+    } finally {
+      pressWaiting = false;
+    }
+  }
   busy = true;
   try {
     if (liveSessionActive) {
@@ -1340,16 +1361,20 @@ async function handleButtonPress(name) {
 }
 
 async function tapDemoKey() {
-  if (busy || demoKeyRunning || !deployment || !activeRomPubkey) return;
+  if (demoKeyRunning || !deployment || !activeRomPubkey) return;
   const startLen = Math.min(4, lastState?.scrub?.passLen ?? 0);
   if (startLen >= 4) return;
   demoKeyRunning = true;
   demoKeyBtn.disabled = true;
   try {
+    await waitForIdle();
     for (let i = startLen; i < DEMO_KEY_NAMES.length; i++) {
       if (!lastState || lastState.wram[0] !== 0x50) break;
+      await waitForIdle();
       await handleButtonPress(DEMO_KEY_NAMES[i]);
     }
+  } catch (err) {
+    pushTxRow({ title: 'Busy', tag: 'WAIT', tagCls: 'tag-game', meta: err.message });
   } finally {
     demoKeyRunning = false;
     demoKeyBtn.disabled = lastState?.wram?.[0] === 0x50 && (lastState.scrub?.passLen ?? 0) >= 4;
