@@ -4,7 +4,11 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 import { SolanaRpc, parseStateAccount, STATE_SIZE } from '../docs/solana_gb.js';
-import { GameBoy } from '../docs/gb.js';
+import {
+  GameBoy, COMPACT_STATE_SIZE, OFF_FB, FB_SIZE,
+  packCompactState, unpackStateBytes, renderPpuInPlace,
+  BTN_A, BTN_UP, BTN_DOWN, BTN_LEFT, BTN_RIGHT,
+} from '../docs/gb.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const romPath = resolve(here, '../docs/roms/gb_tetris.gb');
@@ -122,6 +126,66 @@ try {
   assert(parsed.lastInsns === 4321, `crafted lastInsns=${parsed.lastInsns}, expected 4321`);
   assert(parsed.haltFf === 1, `crafted haltFf=${parsed.haltFf}, expected 1`);
   assert(parsed.initialized === 1, `crafted initialized=${parsed.initialized}, expected 1`);
+}
+
+// (d) Compact 8,192 B Zero-RLE StateAcct: round-trip + local PPU render pixel-exactness.
+{
+  const verifyCompactRoundTrip = (label, gb) => {
+    const orig = gb.state;
+    const packed = packCompactState(orig, COMPACT_STATE_SIZE);
+    assert(packed.length === COMPACT_STATE_SIZE, `${label}: packed length ${packed.length} !== ${COMPACT_STATE_SIZE}`);
+    for (let i = 0; i < 128; i++) {
+      if (packed[i] !== orig[i]) throw new Error(`ASSERT FAILED: ${label}: header byte ${i} changed by packCompactState`);
+    }
+    let origFbNz = 0;
+    for (let i = OFF_FB; i < OFF_FB + FB_SIZE; i++) if (orig[i] !== 0) origFbNz++;
+    assert(origFbNz > 0, `${label}: original framebuffer is blank, PPU check would be vacuous`);
+
+    const unpacked = unpackStateBytes(packed);
+    assert(unpacked instanceof Uint8Array && unpacked.length === STATE_SIZE, `${label}: unpacked length ${unpacked.length}`);
+    assert(unpacked.wasCompact === true, `${label}: wasCompact must be true`);
+    let fbNonZeroBeforeRender = 0;
+    for (let i = OFF_FB; i < OFF_FB + FB_SIZE; i++) if (unpacked[i] !== 0) fbNonZeroBeforeRender++;
+    assert(fbNonZeroBeforeRender === 0, `${label}: compact RLE must omit OFF_FB (${fbNonZeroBeforeRender} nonzero bytes)`);
+
+    renderPpuInPlace(unpacked);
+    let diffs = 0;
+    let firstDiff = -1;
+    for (let i = 0; i < STATE_SIZE; i++) {
+      if (unpacked[i] !== orig[i]) {
+        diffs++;
+        if (firstDiff === -1) firstDiff = i;
+      }
+    }
+    assert(diffs === 0, `${label}: ${diffs}/${STATE_SIZE} byte diffs vs original after renderPpuInPlace (first at ${firstDiff})`);
+
+    // parseStateAccount auto-unpacks compact states and renders the DMG framebuffer locally.
+    const parsed = parseStateAccount(packed);
+    assert(parsed.raw.length === STATE_SIZE && parsed.compact === true, `${label}: parseStateAccount compact unpack failed`);
+    assert(Buffer.compare(Buffer.from(parsed.fb), Buffer.from(orig.subarray(OFF_FB, OFF_FB + FB_SIZE))) === 0, `${label}: parseStateAccount fb not pixel-exact`);
+    assert(parsed.frameCount === Number(new DataView(orig.buffer, orig.byteOffset, orig.byteLength).getBigUint64(48, true)), `${label}: parseStateAccount frameCount mismatch`);
+    assert(parsed.totalInsns === Number(new DataView(orig.buffer, orig.byteOffset, orig.byteLength).getBigUint64(56, true)), `${label}: parseStateAccount totalInsns mismatch`);
+  };
+
+  // gb_tetris.gb: title screen rendered after boot (non-blank framebuffer).
+  const tetris = new GameBoy(rom);
+  assert(tetris.init() === 0, 'compact tetris init failed');
+  for (let i = 0; i < 15; i++) assert(tetris.stepFrame(0, 17000, 1) === 0, `compact tetris frame ${i + 1} failed`);
+  verifyCompactRoundTrip('gb_tetris', tetris);
+
+  // signer_multi4.gb: boot -> A -> keyless passphrase prompt (status 0x51).
+  const signerRom = readFileSync(resolve(here, '../docs/roms/signer_multi4.gb'));
+  const signer = new GameBoy(signerRom);
+  assert(signer.init() === 0, 'compact signer init failed');
+  assert(signer.stepFrame(0, 25000, 1) === 0, 'compact signer boot failed');
+  assert(signer.stepFrame(BTN_A, 20000, 1) === 0, 'compact signer A failed');
+  assert(signer.stepFrame(0, 5000, 1) === 0, 'compact signer release failed');
+  for (const bit of [BTN_UP, BTN_DOWN, BTN_LEFT, BTN_RIGHT]) {
+    assert(signer.stepFrame(bit, 20000, 1) === 0, 'compact signer passphrase step failed');
+    if (signer.state[8320] !== 0x51) assert(signer.stepFrame(0, 5000, 1) === 0, 'compact signer passphrase release failed');
+  }
+  assert(signer.state[8320] === 0x51, `compact signer status 0x${signer.state[8320].toString(16)} !== 0x51`);
+  verifyCompactRoundTrip('signer_multi4', signer);
 }
 
 // (c) Sponsored Mainnet arcade pure helpers: player token, API headers, labels,

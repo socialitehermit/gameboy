@@ -4,6 +4,10 @@
  * Simulate mode runs the same on-chain ROM bytes locally via gb.js.
  */
 
+import { COMPACT_STATE_SIZE, unpackStateBytes, renderPpuInPlace } from './gb.js?v=3';
+
+export { COMPACT_STATE_SIZE };
+
 export const SYSTEM_PROGRAM_ID = '11111111111111111111111111111111';
 export const COMPUTE_BUDGET_ID = 'ComputeBudget111111111111111111111111111111';
 
@@ -203,23 +207,28 @@ export function inspectSigningRam(buf) {
 }
 
 export function parseStateAccount(buf) {
-  if (!buf || buf.length < STATE_SIZE) {
-    throw new Error(`Invalid StateAcct length: ${buf ? buf.length : 0} (expected ${STATE_SIZE})`);
+  const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+  if (!bytes || bytes.length < COMPACT_STATE_SIZE) {
+    throw new Error(`Invalid StateAcct length: ${bytes ? bytes.length : 0} (expected ${COMPACT_STATE_SIZE} or ${STATE_SIZE})`);
   }
-  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  const compact = bytes.length < STATE_SIZE;
+  const raw = compact ? unpackStateBytes(bytes) : bytes;
+  if (compact) renderPpuInPlace(raw);
+  const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
   return {
-    raw: buf,
+    raw,
+    compact,
     frameCount: Number(dv.getBigUint64(OFF_FRAME_COUNT, true)),
     totalInsns: Number(dv.getBigUint64(OFF_TOTAL_INSNS, true)),
     lastInsns: dv.getUint32(OFF_LAST_INSNS, true),
-    haltFf: buf[OFF_LAST_HALT_FF],
-    initialized: buf[OFF_INITIALIZED],
-    romPubkeyBytes: buf.subarray(OFF_ROM_PUBKEY, OFF_ROM_PUBKEY + 32),
-    auth16Bytes: buf.subarray(OFF_AUTH_16, OFF_AUTH_16 + 16),
-    wram: buf.subarray(OFF_WRAM, OFF_WRAM + 96),
-    sig: buf.subarray(OFF_SIG, OFF_SIG + 64),
-    fb: buf.subarray(OFF_FB, OFF_FB + FB_SIZE),
-    scrub: inspectSigningRam(buf),
+    haltFf: raw[OFF_LAST_HALT_FF],
+    initialized: raw[OFF_INITIALIZED],
+    romPubkeyBytes: raw.subarray(OFF_ROM_PUBKEY, OFF_ROM_PUBKEY + 32),
+    auth16Bytes: raw.subarray(OFF_AUTH_16, OFF_AUTH_16 + 16),
+    wram: raw.subarray(OFF_WRAM, OFF_WRAM + 96),
+    sig: raw.subarray(OFF_SIG, OFF_SIG + 64),
+    fb: raw.subarray(OFF_FB, OFF_FB + FB_SIZE),
+    scrub: inspectSigningRam(raw),
   };
 }
 

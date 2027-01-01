@@ -21,8 +21,11 @@ export const LEASE_TTL_SEC = 180;
 export const COMPUTE_BUDGET_ID = 'ComputeBudget111111111111111111111111111111';
 export const SYSTEM_PROGRAM_ID = '11111111111111111111111111111111';
 
-// StateAcct layout (22,560 bytes).
+// StateAcct layout: full = 22,560 B, compact Zero-RLE = 8,192 B (header 0..128 +
+// RLE of raw[128..16800]; framebuffer 16800..22560 omitted on-chain).
 export const STATE_SIZE = 22560;
+export const COMPACT_STATE_SIZE = 8192;
+export const OFF_FB = 16800;
 export const OFF_ROM_PUBKEY = 80; // 80..112 = pinned 32-byte RomAcct pubkey
 export const OFF_FRAME_COUNT = 48;
 export const OFF_TOTAL_INSNS = 56;
@@ -664,13 +667,51 @@ export class SolanaRpc {
 // ---------------------------------------------------------------------------
 // StateAcct & Tetris BCD parsers
 // ---------------------------------------------------------------------------
+
+/**
+ * Unpack a full 22,560 B StateAcct or a compact 8,192..22,559 B Zero-RLE StateAcct
+ * into a fresh 22,560 B Uint8Array (header 0..128 + RLE of raw[128..16800]; FB omitted).
+ * The returned array carries `.wasCompact`.
+ */
+export function unpackStateBytes(input) {
+  const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+  if (!bytes || bytes.length < COMPACT_STATE_SIZE) {
+    throw new Error(`Invalid StateAcct length: ${bytes ? bytes.length : 0} (expected ${COMPACT_STATE_SIZE} or ${STATE_SIZE})`);
+  }
+  const out = new Uint8Array(STATE_SIZE);
+  if (bytes.length >= STATE_SIZE) {
+    out.set(bytes.subarray(0, STATE_SIZE), 0);
+    out.wasCompact = false;
+    return out;
+  }
+  out.set(bytes.subarray(0, 128), 0);
+  let pos = 128;
+  let dst = 128;
+  while (pos < bytes.length && dst < OFF_FB) {
+    const b = bytes[pos++];
+    if (b !== 0) {
+      out[dst++] = b;
+    } else {
+      if (pos >= bytes.length) throw new Error('Truncated compact StateAcct RLE');
+      const run = bytes[pos++];
+      if (run === 0) break;
+      if (dst + run > OFF_FB) throw new Error('Compact StateAcct RLE overflow');
+      dst += run;
+    }
+  }
+  out.wasCompact = true;
+  return out;
+}
+
 export function parseStateAccount(input) {
   const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
-  if (!bytes || bytes.length < STATE_SIZE) {
-    throw new Error(`Invalid StateAcct length: ${bytes ? bytes.length : 0} (expected ${STATE_SIZE})`);
+  if (!bytes || bytes.length < COMPACT_STATE_SIZE) {
+    throw new Error(`Invalid StateAcct length: ${bytes ? bytes.length : 0} (expected ${COMPACT_STATE_SIZE} or ${STATE_SIZE})`);
   }
-  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const romPubkeyBytes = bytes.subarray(OFF_ROM_PUBKEY, OFF_ROM_PUBKEY + 32);
+  const compact = bytes.length < STATE_SIZE;
+  const raw = compact ? unpackStateBytes(bytes) : bytes;
+  const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+  const romPubkeyBytes = raw.subarray(OFF_ROM_PUBKEY, OFF_ROM_PUBKEY + 32);
   let romNonZero = false;
   for (let i = 0; i < 32; i++) {
     if (romPubkeyBytes[i] !== 0) {
@@ -679,12 +720,13 @@ export function parseStateAccount(input) {
     }
   }
   return {
-    raw: bytes,
+    raw,
+    compact,
     frameCount: Number(dv.getBigUint64(OFF_FRAME_COUNT, true)),
     totalInsns: Number(dv.getBigUint64(OFF_TOTAL_INSNS, true)),
     lastInsns: dv.getUint32(OFF_LAST_INSNS, true),
-    haltFf: bytes[OFF_LAST_HALT_FF],
-    initialized: bytes[OFF_INITIALIZED],
+    haltFf: raw[OFF_LAST_HALT_FF],
+    initialized: raw[OFF_INITIALIZED],
     romPubkeyBytes,
     romPubkey: romNonZero ? b58encode(romPubkeyBytes) : null,
   };

@@ -3,8 +3,9 @@
 //
 // Uses Node's built-in node:sqlite DatabaseSync wrapped in an exact D1-compatible
 // adapter, a deterministic mock Solana JSON-RPC (verifies real Ed25519 signatures on
-// every game tx and executes the 3-account Init/StepFrame ABI against a 22,560 B
-// StateAcct), and calls the actual functions/api/*.js handlers.
+// every game tx and executes the 3-account Init/StepFrame ABI against 8,192 B compact
+// Zero-RLE StateAccts and 22,560 B full StateAccts), and calls the actual
+// functions/api/*.js handlers.
 //
 // Run: node tests/test_arcade_api.mjs
 
@@ -36,13 +37,17 @@ import {
   FREE_ATTEMPT_MAX_TXS,
   LEASE_TTL_SEC,
   STATE_SIZE,
+  COMPACT_STATE_SIZE,
+  OFF_FB,
   OFF_ROM_PUBKEY,
   OFF_FRAME_COUNT,
   OFF_TOTAL_INSNS,
   OFF_LAST_INSNS,
   OFF_LAST_HALT_FF,
   OFF_INITIALIZED,
+  unpackStateBytes,
 } from '../functions/_lib/solana.js';
+import { packCompactState } from '../docs/gb.js';
 
 import { onRequestGet as statusGet } from '../functions/api/status.js';
 import { onRequestPost as registerWalletPost } from '../functions/api/register-wallet.js';
@@ -305,11 +310,12 @@ class MockRpcError extends Error {
 }
 
 class MockSolanaRpc {
-  constructor({ sponsorPubkey, programId, tetrisRomPubkey, signerRomPubkey }) {
+  constructor({ sponsorPubkey, programId, tetrisRomPubkey, signerRomPubkey, stateSize = COMPACT_STATE_SIZE }) {
     this.sponsorPubkey = sponsorPubkey;
     this.programId = programId;
     this.tetrisRomPubkey = tetrisRomPubkey;
     this.signerRomPubkey = signerRomPubkey;
+    this.stateSize = stateSize;
     this.accounts = new Map();
     this.accounts.set(sponsorPubkey, { owner: SYSTEM_PROGRAM, lamports: 50_000_000_000, data: new Uint8Array(0) });
     this.txs = new Map();
@@ -501,34 +507,45 @@ class MockSolanaRpc {
         if (!this.accounts.has(romPk)) throw new MockRpcError(-32002, 'rom account missing');
         let acct = this.accounts.get(statePk);
         if (!acct) {
-          acct = { owner: this.programId, lamports: 158_000_000, data: new Uint8Array(STATE_SIZE) };
+          acct = { owner: this.programId, lamports: 158_000_000, data: new Uint8Array(this.stateSize) };
           this.accounts.set(statePk, acct);
         }
-        if (acct.owner !== this.programId || acct.data.length !== STATE_SIZE) {
+        if (acct.owner !== this.programId
+          || (acct.data.length !== COMPACT_STATE_SIZE && acct.data.length !== STATE_SIZE)) {
           throw new MockRpcError(-32002, 'state account owner/size mismatch');
         }
-        acct.data.fill(0);
-        acct.data.set(new TextEncoder().encode('GBDMG001'), 0);
-        acct.data[OFF_INITIALIZED] = 1;
-        acct.data.set(b58decode(romPk), OFF_ROM_PUBKEY);
-        acct.data.set(b58decode(this.sponsorPubkey), 112); // OFF_AUTH_16
+        const compactAcct = acct.data.length === COMPACT_STATE_SIZE;
+        const full = new Uint8Array(STATE_SIZE);
+        full.set(new TextEncoder().encode('GBDMG001'), 0);
+        full[OFF_INITIALIZED] = 1;
+        full.set(b58decode(romPk), OFF_ROM_PUBKEY);
+        full.set(b58decode(this.sponsorPubkey), 112); // OFF_AUTH_16
+        acct.data = compactAcct ? packCompactState(full, COMPACT_STATE_SIZE) : full;
       } else if (op === 0x02) {
         if (ix.data.length !== 5) throw new MockRpcError(-32002, 'bad StepFrame data length');
         const acct = this.accounts.get(statePk);
-        if (!acct || acct.owner !== this.programId || acct.data.length !== STATE_SIZE) {
+        const compactAcct = Boolean(acct) && acct.data.length === COMPACT_STATE_SIZE;
+        if (!acct || acct.owner !== this.programId || (!compactAcct && acct.data.length !== STATE_SIZE)) {
           throw new MockRpcError(-32002, 'state account missing');
         }
-        const pinned = b58encode(acct.data.subarray(OFF_ROM_PUBKEY, OFF_ROM_PUBKEY + 32));
+        let full;
+        try {
+          full = compactAcct ? unpackStateBytes(acct.data) : acct.data;
+        } catch (err) {
+          throw new MockRpcError(-32002, `invalid StateAcct RLE: ${err && err.message ? err.message : err}`);
+        }
+        const pinned = b58encode(full.subarray(OFF_ROM_PUBKEY, OFF_ROM_PUBKEY + 32));
         if (pinned !== romPk) throw new MockRpcError(-32002, 'rom mismatch');
         const joypadMask = ix.data[1];
         const maxInsns = ix.data[2] | (ix.data[3] << 8);
         const renderPpu = ix.data[4];
-        const dv = new DataView(acct.data.buffer, acct.data.byteOffset, acct.data.byteLength);
+        const dv = new DataView(full.buffer, full.byteOffset, full.byteLength);
         const frame = Number(dv.getBigUint64(OFF_FRAME_COUNT, true)) + 1;
         dv.setBigUint64(OFF_FRAME_COUNT, BigInt(frame), true);
         if (this.onStep) {
-          this.onStep({ state: acct.data, statePubkey: statePk, rom: romPk, joypadMask, maxInsns, renderPpu, frame });
+          this.onStep({ state: full, statePubkey: statePk, rom: romPk, joypadMask, maxInsns, renderPpu, frame });
         }
+        if (compactAcct) acct.data = packCompactState(full, COMPACT_STATE_SIZE);
       } else {
         throw new MockRpcError(-32002, `bad instruction opcode ${op}`);
       }
@@ -656,7 +673,7 @@ function slotPubkeyFor(i) {
   return b58encode(new Uint8Array(crypto.createHash('sha256').update(`pool-slot:${i}`).digest()));
 }
 
-function freshEnv({ poolSize = 6, ipSalt = 'test-salt', withSecret = true } = {}) {
+function freshEnv({ poolSize = 6, ipSalt = 'test-salt', withSecret = true, stateSize = COMPACT_STATE_SIZE } = {}) {
   const sqlite = new DatabaseSync(':memory:');
   sqlite.exec(readFileSync(MIGRATION_PATH, 'utf8'));
   const db = new D1Database(sqlite);
@@ -668,6 +685,7 @@ function freshEnv({ poolSize = 6, ipSalt = 'test-salt', withSecret = true } = {}
     programId: DEFAULT_PROGRAM_ID,
     tetrisRomPubkey: TETRIS_ROM_PUBKEY,
     signerRomPubkey: DEFAULT_SIGNER_ROM_PUBKEY,
+    stateSize,
   });
   mock.addRomAccount(TETRIS_ROM_PUBKEY);
   mock.addRomAccount(DEFAULT_SIGNER_ROM_PUBKEY);
@@ -837,8 +855,11 @@ await section('2. free boot claims slot 0', async () => {
   check(typeof bootSig === 'string' && b58decode(bootSig).length === 64, 'boot signature is a 64-byte base58 signature');
 
   const stateBytes = fromBase64(r.json?.stateBase64 || '');
-  eq(stateBytes.length, STATE_SIZE, 'boot stateBase64 decodes to 22,560 bytes');
+  eq(stateBytes.length, COMPACT_STATE_SIZE, 'boot stateBase64 decodes to 8,192 B compact Zero-RLE StateAcct');
+  eq(mainMock.accounts.get(SLOT0)?.data.length, COMPACT_STATE_SIZE, 'on-chain slot0 account is 8,192 B compact');
   const parsed = parseStateAccount(stateBytes);
+  eq(parsed.compact, true, 'boot StateAcct compact=true');
+  eq(parsed.raw.length, STATE_SIZE, 'parseStateAccount unpacks compact state to 22,560 B');
   eq(parsed.initialized, 1, 'boot StateAcct initialized=1');
   eq(parsed.frameCount, 1, 'boot StateAcct frameCount=1');
   eq(parsed.romPubkey, TETRIS_ROM_PUBKEY, 'boot StateAcct pins TETRIS_ROM_PUBKEY at offset 80');
@@ -1543,6 +1564,55 @@ await section('8. BCD + StateAcct parser edge cases', async () => {
 
   throwsLike(() => parseTetrisMetrics(new Uint8Array(STATE_SIZE - 1)), /Invalid StateAcct length/, 'parseTetrisMetrics rejects short buffer');
   throwsLike(() => parseStateAccount(new Uint8Array(100)), /Invalid StateAcct length/, 'parseStateAccount rejects short buffer');
+  throwsLike(() => parseStateAccount(new Uint8Array(COMPACT_STATE_SIZE - 1)), /Invalid StateAcct length/, 'parseStateAccount rejects buffer below 8,192 B');
+
+  // Compact Zero-RLE StateAcct: pack/unpack header + 128..16800, omit OFF_FB, reject malformed RLE.
+  {
+    const full = make();
+    full[5] = 0x5a;
+    full[128] = 0xaa;
+    full[131] = 0xbb;
+    for (let off = 132; off < 432; off++) full[off] = 0x01;
+    full[OFF_FB - 1] = 0xcc;
+    full[OFF_FB + 10] = 0xde; // framebuffer must be omitted on-chain
+    const packed = packCompactState(full, COMPACT_STATE_SIZE);
+    eq(packed.length, COMPACT_STATE_SIZE, 'packCompactState returns 8,192 B');
+    let headerDiffs = 0;
+    for (let i = 0; i < 128; i++) if (packed[i] !== full[i]) headerDiffs++;
+    eq(headerDiffs, 0, 'compact RLE preserves header bytes 0..128');
+    const unpacked = unpackStateBytes(packed);
+    eq(unpacked.length, STATE_SIZE, 'unpackStateBytes returns 22,560 B');
+    eq(unpacked.wasCompact, true, 'compact unpack reports wasCompact=true');
+    let preFbDiffs = 0;
+    for (let i = 0; i < OFF_FB; i++) if (unpacked[i] !== full[i]) preFbDiffs++;
+    eq(preFbDiffs, 0, 'compact RLE round-trips bytes 0..16800 exactly');
+    eq(unpacked[OFF_FB + 10], 0, 'compact unpack leaves omitted framebuffer zero');
+
+    const fullDirect = make();
+    fullDirect[130] = 9;
+    fullDirect[OFF_FB + 1] = 0x77;
+    const fromFull = unpackStateBytes(fullDirect);
+    eq(fromFull.length, STATE_SIZE, 'full unpack returns 22,560 B');
+    eq(fromFull.wasCompact, false, 'full unpack reports wasCompact=false');
+    check(Buffer.compare(Buffer.from(fromFull), Buffer.from(fullDirect)) === 0, 'full unpack preserves all 22,560 bytes');
+
+    throwsLike(() => packCompactState(new Uint8Array(STATE_SIZE - 1)), /Invalid StateAcct length/, 'packCompactState rejects short input');
+    throwsLike(() => unpackStateBytes(new Uint8Array(COMPACT_STATE_SIZE - 1)), /Invalid StateAcct length/, 'unpackStateBytes rejects < 8,192 B');
+    throwsLike(() => parseStateAccount(new Uint8Array(COMPACT_STATE_SIZE - 1)), /Invalid StateAcct length/, 'parseStateAccount rejects < 8,192 B');
+
+    const truncated = new Uint8Array(COMPACT_STATE_SIZE).fill(0xff);
+    truncated[COMPACT_STATE_SIZE - 1] = 0x00;
+    throwsLike(() => unpackStateBytes(truncated), /Truncated compact StateAcct RLE/, 'unpackStateBytes rejects truncated compact RLE');
+    throwsLike(() => parseStateAccount(truncated), /Truncated compact StateAcct RLE/, 'parseStateAccount rejects truncated compact RLE');
+
+    const overflow = new Uint8Array(COMPACT_STATE_SIZE);
+    for (let i = 0; i < 200; i++) {
+      overflow[128 + i * 2] = 0;
+      overflow[128 + i * 2 + 1] = 0xff;
+    }
+    throwsLike(() => unpackStateBytes(overflow), /Compact StateAcct RLE overflow/, 'unpackStateBytes rejects overflow compact RLE');
+    throwsLike(() => parseStateAccount(overflow), /Compact StateAcct RLE overflow/, 'parseStateAccount rejects overflow compact RLE');
+  }
 
   const st = make();
   new DataView(st.buffer).setBigUint64(OFF_FRAME_COUNT, 42n, true);
@@ -1560,6 +1630,39 @@ await section('8. BCD + StateAcct parser edge cases', async () => {
   eq(parsed.romPubkey, TETRIS_ROM_PUBKEY, 'parseStateAccount romPubkey');
   const zeroRom = make();
   eq(parseStateAccount(zeroRom).romPubkey, null, 'parseStateAccount zero ROM pubkey -> null');
+});
+
+// ===========================================================================
+// 8b. Full 22,560 B StateAcct pool account (SLOT_BYTES=22560 compatibility)
+// ===========================================================================
+await section('8b. full 22,560 B StateAcct pool account', async () => {
+  const F = freshEnv({ poolSize: 1, stateSize: STATE_SIZE });
+  const tokenF = 'f'.repeat(64);
+  const slot0 = slotPubkeyFor(0);
+  F.mock.onStep = ({ state }) => writeTetrisState(state, {
+    score: [0x42, 0x24, 0x01], lines: [0x12, 0x00], level: 0x03, hramC0: 0x37, ffe1: 0x00,
+  });
+  const boot = await call(bootPost, makeCtx(F.env, {
+    method: 'POST', path: '/api/boot', token: tokenF, ip: IP_C, body: { cartId: 'tetris' },
+  }));
+  eq(boot.status, 200, 'full-account boot -> 200');
+  const bootBytes = fromBase64(boot.json?.stateBase64 || '');
+  eq(bootBytes.length, STATE_SIZE, 'full boot stateBase64 decodes to 22,560 bytes');
+  eq(F.mock.accounts.get(slot0)?.data.length, STATE_SIZE, 'on-chain slot0 account is 22,560 B full');
+  const bootParsed = parseStateAccount(bootBytes);
+  eq(bootParsed.compact, false, 'full parseStateAccount compact=false');
+  eq(bootParsed.frameCount, 1, 'full boot StateAcct frameCount=1');
+  eq(bootParsed.romPubkey, TETRIS_ROM_PUBKEY, 'full boot StateAcct romPubkey');
+
+  const step = await call(stepPost, makeCtx(F.env, {
+    method: 'POST', path: '/api/step', token: tokenF, ip: IP_C,
+    body: { slotPubkey: slot0, frames: [{ joypadMask: 0x80, maxInsns: 25000, renderPpu: 1 }] },
+  }));
+  eq(step.status, 200, 'full-account step -> 200');
+  deepEq(step.json?.tetris, { score: 12442, lines: 12, level: 3, gameOver: false, freeRunJustEnded: false }, 'full-account tetris metrics decoded from 22,560 B state');
+  const stepBytes = fromBase64(step.json?.stateBase64 || '');
+  eq(stepBytes.length, STATE_SIZE, 'full step stateBase64 decodes to 22,560 bytes');
+  eq(parseStateAccount(stepBytes).frameCount, 2, 'full step StateAcct frameCount=2');
 });
 
 // ===========================================================================

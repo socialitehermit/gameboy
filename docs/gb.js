@@ -74,6 +74,7 @@ export const OFF_OAM = OFF_WRAM + WRAM_SIZE;  // 16512
 export const OFF_HRAM = OFF_OAM + OAM_SIZE;   // 16672
 export const OFF_FB = OFF_HRAM + HRAM_SIZE;   // 16800
 export const STATE_SIZE = OFF_FB + FB_SIZE;   // 22560
+export const COMPACT_STATE_SIZE = 8192;
 
 export const BTN_RIGHT = 0x01;
 export const BTN_LEFT = 0x02;
@@ -902,4 +903,100 @@ export class GameBoy {
   getTotalInsns() {
     return Number(this.view.getBigUint64(OFF_TOTAL_INSNS, true));
   }
+}
+
+// ---------------------------------------------------------------------------
+// Compact Zero-RLE StateAcct wire format: 128 B header + RLE(raw[128..16800]).
+// The 5,760 B framebuffer (OFF_FB..STATE_SIZE) is omitted on-chain and rebuilt
+// locally from VRAM/OAM/LCD registers by renderPpuInPlace().
+// ---------------------------------------------------------------------------
+
+/**
+ * Unpack a full 22,560 B StateAcct or a compact 8,192..22,559 B Zero-RLE StateAcct
+ * into a fresh 22,560 B Uint8Array. The returned array carries `.wasCompact`.
+ */
+export function unpackStateBytes(input) {
+  const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+  if (!bytes || bytes.length < COMPACT_STATE_SIZE) {
+    throw new Error(`Invalid StateAcct length: ${bytes ? bytes.length : 0} (expected ${COMPACT_STATE_SIZE} or ${STATE_SIZE})`);
+  }
+  const out = new Uint8Array(STATE_SIZE);
+  if (bytes.length >= STATE_SIZE) {
+    out.set(bytes.subarray(0, STATE_SIZE), 0);
+    out.wasCompact = false;
+    return out;
+  }
+  out.set(bytes.subarray(0, 128), 0);
+  let pos = 128;
+  let dst = 128;
+  while (pos < bytes.length && dst < OFF_FB) {
+    const b = bytes[pos++];
+    if (b !== 0) {
+      out[dst++] = b;
+    } else {
+      if (pos >= bytes.length) throw new Error('Truncated compact StateAcct RLE');
+      const run = bytes[pos++];
+      if (run === 0) break;
+      if (dst + run > OFF_FB) throw new Error('Compact StateAcct RLE overflow');
+      dst += run;
+    }
+  }
+  out.wasCompact = true;
+  return out;
+}
+
+/**
+ * Pack a full 22,560 B StateAcct into a compact Zero-RLE buffer (default 8,192 B).
+ * Header 0..128 is copied verbatim; raw[128..16800] is run-length encoded with
+ * `[0, run]` escapes (run 1..255), terminated by `[0, 0]` when trailing zeros exist.
+ */
+export function packCompactState(input, outSize = COMPACT_STATE_SIZE) {
+  const raw = input instanceof Uint8Array ? input : new Uint8Array(input);
+  if (!raw || raw.length < STATE_SIZE) {
+    throw new Error(`Invalid StateAcct length: ${raw ? raw.length : 0} (expected ${STATE_SIZE})`);
+  }
+  const out = new Uint8Array(outSize);
+  out.set(raw.subarray(0, 128), 0);
+  let end = OFF_FB;
+  while (end > 128 && raw[end - 1] === 0) end--;
+  let src = 128;
+  let pos = 128;
+  while (src < end) {
+    if (pos >= outSize) throw new Error('Compact StateAcct RLE overflow');
+    const b = raw[src];
+    if (b !== 0) {
+      out[pos++] = b;
+      src++;
+    } else {
+      let run = 1;
+      while (run < 255 && src + run < end && raw[src + run] === 0) run++;
+      if (pos + 1 >= outSize) throw new Error('Compact StateAcct RLE overflow');
+      out[pos++] = 0;
+      out[pos++] = run;
+      src += run;
+    }
+  }
+  if (end < OFF_FB || pos + 2 <= outSize) {
+    if (pos + 2 > outSize) throw new Error('Compact StateAcct RLE overflow');
+    out[pos++] = 0;
+    out[pos++] = 0;
+  }
+  return out;
+}
+
+let ppuScratchGb = null;
+
+/**
+ * Rebuild the exact 5,760 B DMG LCD framebuffer in `state22560[OFF_FB..OFF_FB+FB_SIZE]`
+ * from VRAM/OAM/LCD registers using the single GameBoy.renderPpu implementation.
+ * Used for compact StateAccts whose framebuffer is omitted on-chain.
+ */
+export function renderPpuInPlace(state22560) {
+  if (!(state22560 instanceof Uint8Array) || state22560.length !== STATE_SIZE) {
+    throw new Error(`renderPpuInPlace requires a ${STATE_SIZE}-byte Uint8Array`);
+  }
+  if (!ppuScratchGb) ppuScratchGb = new GameBoy(new Uint8Array(0));
+  ppuScratchGb.state = state22560;
+  ppuScratchGb.renderPpu();
+  return state22560;
 }

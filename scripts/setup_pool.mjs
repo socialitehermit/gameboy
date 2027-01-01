@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
- * Provision persistent 22,560 B StateAcct pool accounts for the Competes... sponsored
- * Mainnet arcade and print a ready-to-run D1 SQL seed for `pool_slots`.
+ * Provision persistent 8,192 B compact (Zero-RLE) StateAcct pool accounts for the
+ * Competes... sponsored Mainnet arcade and print a ready-to-run D1 SQL seed for `pool_slots`.
  *
  * Env:
  *   RPC_URL                 Solana JSON-RPC URL (required)
@@ -10,6 +10,9 @@
  *   PROGRAM_ID              gameboy.so program ID (default: GameBoyCabB2d46jYHJtLF9njCQjzHFNd2KDZzEXBTwv)
  *   TETRIS_ROM              pinned Tetris RomAcct pubkey (default: 5kXQHvdejMopY7P84RjdgZo8VdDCNPxZmCN8EWRqa1bu)
  *   POOL_SIZE               number of slots to provision (default: 6)
+ *   SLOT_BYTES              StateAcct size for newly created slots: 8192 (default, compact
+ *                           Zero-RLE, ~0.0216 SOL rent) or 22560 (full, ~0.0585 SOL rent).
+ *                           Existing accounts of either size are accepted and reused.
  *   POOL_KEYPAIR_DIR        persistent directory for slot_0.keypair.json .. slot_{N-1}.keypair.json
  *                           (alias: POOL_DIR). REQUIRED for any non-local RPC so the rent
  *                           locked in every StateAcct stays recoverable. Defaults to
@@ -19,10 +22,10 @@
  *                           (default: Competes2zprAMzXTGK5m8UG7pC9Cx5pGUJTfHgUNhcA)
  *   ALLOW_NON_SPONSOR_PAYER set to 1 to permit a different payer on non-local RPC
  *
- * Each slot: System CreateAccount(22,560 B, owner = PROGRAM_ID) if missing, then the
+ * Each slot: System CreateAccount(SLOT_BYTES, owner = PROGRAM_ID) if missing, then the
  * 3-account IX_INIT(TETRIS_ROM, slot, sponsor) that pins the ROM pubkey and locks the
  * slot authority (OFF_AUTH_16) to the sponsor wallet. Re-running is safe: existing
- * accounts are reused and re-initialized to a fresh Tetris boot state.
+ * 8,192 B or 22,560 B accounts are reused and re-initialized to a fresh Tetris boot state.
  */
 import {
   createSolanaRpc, createKeyPairSignerFromBytes, pipe,
@@ -40,6 +43,8 @@ const DEFAULT_PROGRAM_ID = 'GameBoyCabB2d46jYHJtLF9njCQjzHFNd2KDZzEXBTwv';
 const DEFAULT_TETRIS_ROM = '5kXQHvdejMopY7P84RjdgZo8VdDCNPxZmCN8EWRqa1bu';
 const DEFAULT_SPONSOR_PUBKEY = 'Competes2zprAMzXTGK5m8UG7pC9Cx5pGUJTfHgUNhcA';
 const STATE_SIZE = 22560n;
+const COMPACT_STATE_SIZE = 8192n;
+const SLOT_BYTES = BigInt(process.env.SLOT_BYTES || '8192');
 const IX_INIT = 0;
 const SYSTEM = '11111111111111111111111111111111';
 const COMPUTE_BUDGET = 'ComputeBudget111111111111111111111111111111';
@@ -59,6 +64,9 @@ if (!RPC_URL) throw new Error('Set RPC_URL to a Solana JSON-RPC endpoint');
 if (!PAYER_PATH) throw new Error('Set PAYER_PATH (or SPONSOR_KEYPAIR_PATH) to the sponsor keypair JSON');
 if (!Number.isInteger(POOL_SIZE) || POOL_SIZE < 1 || POOL_SIZE > 64) {
   throw new Error(`POOL_SIZE must be an integer in 1..64 (got ${process.env.POOL_SIZE})`);
+}
+if (SLOT_BYTES !== COMPACT_STATE_SIZE && SLOT_BYTES !== STATE_SIZE) {
+  throw new Error(`SLOT_BYTES must be 8192 (compact Zero-RLE) or 22560 (full), got ${SLOT_BYTES}`);
 }
 if (!POOL_DIR) {
   throw new Error(
@@ -209,7 +217,7 @@ console.log(`Pool dir   : ${POOL_DIR} (${POOL_SIZE} slot keypair files)`);
 console.log(`Sponsor is ${sponsor.address === DEFAULT_SPONSOR_PUBKEY ? 'the Competes... sponsor' : 'NOT the Competes... sponsor (local/dev run)'}`);
 
 const balance = (await rpc.getBalance(sponsor.address, { commitment: 'confirmed' }).send()).value;
-const stateRent = await rpc.getMinimumBalanceForRentExemption(STATE_SIZE).send();
+const stateRent = await rpc.getMinimumBalanceForRentExemption(SLOT_BYTES).send();
 
 // Pre-pass: verify existing accounts and compute how much rent is needed before sending anything.
 let missingCount = 0;
@@ -224,8 +232,10 @@ for (const slot of slots) {
     throw new Error(`slot ${slot.slotId} ${slot.signer.address} exists but is owned by ${info.owner}, expected ${programAddr}`);
   }
   const dataLen = Buffer.from(info.data[0], 'base64').length;
-  if (dataLen !== Number(STATE_SIZE)) {
-    throw new Error(`slot ${slot.slotId} ${slot.signer.address} exists with ${dataLen} B, expected ${Number(STATE_SIZE)} B`);
+  if (dataLen !== Number(COMPACT_STATE_SIZE) && dataLen !== Number(STATE_SIZE)) {
+    throw new Error(
+      `slot ${slot.slotId} ${slot.signer.address} exists with ${dataLen} B, expected ${Number(COMPACT_STATE_SIZE)} B (compact) or ${Number(STATE_SIZE)} B (full)`,
+    );
   }
   slot.exists = true;
 }
@@ -233,7 +243,7 @@ for (const slot of slots) {
 const estimatedFees = BigInt(missingCount + POOL_SIZE) * 10_000n;
 const needed = stateRent * BigInt(missingCount) + estimatedFees;
 console.log(`Balance    : ${Number(balance) / 1e9} SOL (${balance} lamports)`);
-console.log(`State rent : ${Number(stateRent) / 1e9} SOL per 22,560 B account (${missingCount} to create, ${POOL_SIZE - missingCount} existing)`);
+console.log(`State rent : ${Number(stateRent) / 1e9} SOL per ${Number(SLOT_BYTES)} B account (${missingCount} to create, ${POOL_SIZE - missingCount} existing)`);
 if (balance < needed) {
   throw new Error(
     `Insufficient sponsor balance: need ~${Number(needed) / 1e9} SOL for ${missingCount} new slot(s) + fees, `
@@ -248,9 +258,9 @@ let createdCount = 0;
 let initializedCount = 0;
 for (const slot of slots) {
   if (!slot.exists) {
-    console.log(`slot ${slot.slotId}: creating ${slot.signer.address} (22,560 B)...`);
+    console.log(`slot ${slot.slotId}: creating ${slot.signer.address} (${Number(SLOT_BYTES)} B)...`);
     const createSig = await sendTx(
-      [createAccountIx(sponsor, slot.signer, stateRent, STATE_SIZE, programAddr)],
+      [createAccountIx(sponsor, slot.signer, stateRent, SLOT_BYTES, programAddr)],
       { cuLimit: 100_000 },
     );
     console.log(`slot ${slot.slotId}: created (tx ${createSig})`);

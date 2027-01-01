@@ -11,7 +11,9 @@ import {
   FREE_ATTEMPT_MAX_TXS,
   LEASE_TTL_SEC,
   STATE_SIZE,
+  COMPACT_STATE_SIZE,
   OFF_ROM_PUBKEY,
+  unpackStateBytes,
   SolanaRpc,
   TxTimeoutError,
   resolveConfig,
@@ -716,7 +718,8 @@ export async function apiBoot(context) {
     const fetched = await fetchStateBase64(rpc, slot.state_pubkey);
     if (!fetched.stateBase64) throw new Error('StateAcct missing after boot confirmation');
     const bytes = fromBase64(fetched.stateBase64);
-    if (bytes.length < STATE_SIZE) throw new Error(`StateAcct too small (${bytes.length} bytes)`);
+    if (bytes.length < COMPACT_STATE_SIZE) throw new Error(`StateAcct too small (${bytes.length} bytes)`);
+    if (bytes.length < STATE_SIZE) unpackStateBytes(bytes); // validate compact Zero-RLE
     stateBase64 = fetched.stateBase64;
   } catch (err) {
     console.error('boot tx failed:', err && err.message ? err.message : err);
@@ -954,7 +957,13 @@ export async function apiStep(context) {
       throw new ApiError(502, 'Transaction landed but the cabinet state was unavailable; retry the step.');
     }
     const stateBytes = fromBase64(fetched.stateBase64);
-    if (stateBytes.length < STATE_SIZE) {
+    if (stateBytes.length < COMPACT_STATE_SIZE) {
+      throw new ApiError(502, 'Cabinet state returned by RPC is malformed.');
+    }
+    let fullState;
+    try {
+      fullState = stateBytes.length >= STATE_SIZE ? stateBytes : unpackStateBytes(stateBytes);
+    } catch {
       throw new ApiError(502, 'Cabinet state returned by RPC is malformed.');
     }
 
@@ -963,7 +972,7 @@ export async function apiStep(context) {
       if (fetched.acct.owner !== config.programId) {
         throw new ApiError(502, 'Cabinet state owner does not match the arcade program.');
       }
-      const onchainRom = stateBytes.subarray(OFF_ROM_PUBKEY, OFF_ROM_PUBKEY + 32);
+      const onchainRom = fullState.subarray(OFF_ROM_PUBKEY, OFF_ROM_PUBKEY + 32);
       let romNonZero = false;
       for (let i = 0; i < 32; i++) {
         if (onchainRom[i] !== 0) {
@@ -975,7 +984,7 @@ export async function apiStep(context) {
         throw new ApiError(502, 'Cabinet state is pinned to a different ROM than the Tetris cartridge.');
       }
 
-      const metrics = parseTetrisMetrics(stateBytes);
+      const metrics = parseTetrisMetrics(fullState);
       const outcome = await recordTetrisOutcome(env, {
         slot, player, tokenHash, metrics, signature, now: nowSec(),
       });

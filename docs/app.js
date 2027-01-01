@@ -1,14 +1,14 @@
 import {
   SolanaRpc,
-  STATE_SIZE,
+  STATE_SIZE, COMPACT_STATE_SIZE,
   BTN_RIGHT, BTN_LEFT, BTN_UP, BTN_DOWN, BTN_A, BTN_B, BTN_SELECT, BTN_START,
   initIx, stepFrameIx, createAccountIx, closeAcctIx, transferSolIx,
   parseStateAccount, renderFbToRgba,
   generateKeypair, importKeypairFromJwk, keypairFromSeed, signLegacyTx, detectBrowserWallet,
   setComputeUnitLimitIx, concat, b58decode, ConfirmTimeoutError,
-} from './solana_gb.js?v=17';
+} from './solana_gb.js?v=18';
 import { loadWeb3 } from './web3_loader.js?v=3';
-import { GameBoy } from './gb.js?v=2';
+import { GameBoy } from './gb.js?v=3';
 
 const REPO = 'https://github.com/socialitehermit/gameboy/blob/main/';
 const STORAGE_KP_KEY = 'leangb_solana_session_jwk_v1';
@@ -2012,7 +2012,7 @@ async function refreshSessionBalance() {
 
 async function ensureOnChainStateAccount() {
   const existing = await rpc.getAccountBytes(stateKp.pubkey);
-  if (existing && existing.length >= STATE_SIZE) return false;
+  if (existing && existing.length >= COMPACT_STATE_SIZE) return false;
   const rent = await ensureStateRent();
   const bal = await rpc.getBalance(sessionKp.pubkey);
   if (bal < rent + 500_000) {
