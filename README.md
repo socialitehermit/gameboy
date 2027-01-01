@@ -136,9 +136,9 @@ Generated visual artifacts:
 - **Signing algorithms:** Post-Quantum V2 (`0x82`) transactions are clear-signed and Ed25519-signed; ML-DSA-44 on-device signing is outside this cartridge's instruction set.
 - **Web showcase:** On-Chain mode binds wallet-derived session keys to `origin + cluster + programId + nonce`, supports browser-stored session keys plus private-key backup/restore, verifies RPC genesis hash and ROM SHA-256 before use, pins the vendored `@solana/web3.js` bundle by SHA-256, and enforces a self-only Content-Security-Policy.
 
-## Honest Scope & Caveats
+## Scope & Security Model
 
-- **Keyless passphrase strength:** The 4-press keyless demo passphrase accepts six buttons per press (`R`, `L`, `U`, `D`, `A`, `B`), so single-button sequences total 6^4 = 1,296 (63^4 stored sequences if simultaneous button chords are counted). The wallet public key is in the ROM at `0x3FDC..0x3FFB`, so anyone holding the cartridge or knowing the address can brute-force the passphrase. The demo key is public and must never hold funds.
+- **Keyless passphrase entropy:** The 4-press keyless demo passphrase accepts six buttons per press (`R`, `L`, `U`, `D`, `A`, `B`), so single-button sequences total 6^4 = 1,296 (63^4 stored sequences if simultaneous button chords are counted). The wallet public key is in the ROM at `0x3FDC..0x3FFB`, so anyone holding the cartridge or knowing the address can brute-force the passphrase. The demo passphrase is public and the derived address is not intended for custody of funds.
 - **Scrub excludes the stack:** The scrub range (`0xC600..0xCEFF` and `0xFF80..0xFF9F`) does not include the CPU stack at `0xDF80..0xDFFF`, which the SHA-512 and Ed25519 code pushes to.
 - **Proof coverage boundary:** The machine-code-level proofs cover the core routines (version dispatch, config mask, compact-u16, checked advance, exact end, approval gate, and scrub). The trailing-byte rejection theorem is on the Lean reference parser, not the ROM's machine code.
 

@@ -15,10 +15,13 @@ const STORAGE_KP_KEY = 'leangb_solana_session_jwk_v1';
 const STORAGE_STATE_KEY = 'leangb_solana_state_jwk_v1';
 const STORAGE_WALLET_KEY = 'leangb_session_wallet_v1';
 const STORAGE_NONCE_KEY = 'leangb_session_nonce_v1';
+const STORAGE_TX_LOG_KEY = 'leangb_tx_log_v1';
 const MAX_FEED_ROWS = 60;
+const MAX_TX_LOG = 3000;
+const FUNDING_FEE_BUFFER_LAMPORTS = 20_000_000; // 0.02 SOL over StateAcct rent for tx fees
+const FUNDING_MIN_BUFFER_LAMPORTS = 5_000_000;  // 0.005 SOL over rent counts as a funded session wallet
 const SESSION_KEY_MESSAGE_PREFIX = 'hrmt.cc/gameboy session key v1';
 const NON_DETERMINISTIC_WALLET_MSG = "Your wallet signs non-deterministically, so this session can't be recovered after clearing browser data. Use Backup session or Close & Reclaim before leaving.";
-const NO_WALLET_MSG = 'No Solana wallet extension found. This session wallet is stored only in this browser — clearing browser data loses it and any SOL sent to it. Use Backup session to save a private-key backup file, send ~0.10 SOL to the session address above, then enter a refund address above before using Close & Reclaim.';
 const EXPECTED_GENESIS = {
   'mainnet-beta': '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d',
   devnet: 'EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG',
@@ -30,7 +33,7 @@ const CARTRIDGES = [
   { id: 'legacy_multi_danger', title: 'Legacy 3-ix', fullTitle: 'Legacy, 3 instructions', tag: 'DANGER', tagCls: 'tag-danger', mode: 'signer' },
   { id: 'v0_alt', title: 'V0 + ALT', fullTitle: 'V0 + Lookup Table', tag: null, tagCls: '', mode: 'signer' },
   { id: 'v1', title: 'V1 TX', fullTitle: 'V1 (0x81) Transfer', tag: null, tagCls: '', mode: 'signer' },
-  { id: 'tetris', title: 'Tetris', fullTitle: 'Tetris', tag: 'GAME', tagCls: 'tag-game', mode: 'game', onchain: { framesPerTx: 6, maxInsns: 5000, cuLimit: 1400000 } },
+  { id: 'tetris', title: 'Tetris', fullTitle: 'Tetris', tag: 'GAME', tagCls: 'tag-game', mode: 'game', onchain: { framesPerTx: 6, maxInsns: 25000, cuLimit: 1400000 } },
 ];
 
 const PROOFS = [
@@ -117,6 +120,8 @@ const restoreSessionBtn = document.getElementById('restoreSessionBtn');
 const restoreSessionFile = document.getElementById('restoreSessionFile');
 const sessionMsg = document.getElementById('sessionMsg');
 const downloadRomBtn = document.getElementById('downloadRomBtn');
+const exportTxnsBtn = document.getElementById('exportTxnsBtn');
+const sessionRentNote = document.getElementById('sessionRentNote');
 const gameControls = document.getElementById('gameControls');
 const gamePauseBtn = document.getElementById('gamePauseBtn');
 
@@ -149,14 +154,16 @@ const GAME_HOLD_KEYS = new Set(['left', 'right', 'up', 'down', 'a', 'start']);
 const LOCAL_GAME_FRAME_MS = 1000 / 60;
 const ONCHAIN_GAME_FRAMES_PER_TX = 6;
 
-// Live On-Chain Session state
+// Live Mainnet session state
 let sessionKp = null;
 let stateKp = null;
 let liveSessionActive = false;
 let connectedWalletPubkey = null;
 let sessionNotice = '';
-let clusterShortLabel = 'Devnet';
-let clusterPrettyLabel = 'Solana Devnet';
+let clusterShortLabel = 'Mainnet';
+let clusterPrettyLabel = 'Solana Mainnet';
+let stateRentLamports = null;
+let txLog = loadTxLog();
 
 // 3D Viewer state
 let viewer = null;
@@ -182,6 +189,120 @@ function toHex(bytes) {
   return s;
 }
 
+// ---------------------------------------------------------------------------
+// Mainnet transaction log: every confirmed on-chain tx, persisted for export
+// ---------------------------------------------------------------------------
+function loadTxLog() {
+  try {
+    const raw = localStorage.getItem(STORAGE_TX_LOG_KEY);
+    if (!raw) return [];
+    const arr = JSON.parse(raw);
+    if (!Array.isArray(arr)) return [];
+    return arr.filter((e) => e && typeof e === 'object' && typeof e.signature === 'string').slice(-MAX_TX_LOG);
+  } catch {
+    return [];
+  }
+}
+
+function persistTxLog() {
+  if (!txLog.length) {
+    try { localStorage.removeItem(STORAGE_TX_LOG_KEY); } catch { /* ignore */ }
+    return;
+  }
+  while (txLog.length) {
+    try {
+      localStorage.setItem(STORAGE_TX_LOG_KEY, JSON.stringify(txLog));
+      return;
+    } catch {
+      // Quota exceeded: keep compact fields and drop the oldest quarter, then retry.
+      txLog.splice(0, Math.max(1, Math.floor(txLog.length / 4)));
+    }
+  }
+  try { localStorage.removeItem(STORAGE_TX_LOG_KEY); } catch { /* ignore */ }
+}
+
+function makeTxEntry({ kind, title, signature, cu = null, insns = null, frame = null, frameFrom = null, slot = null }) {
+  if (!signature) return null;
+  const entry = {
+    ts: new Date().toISOString(),
+    cluster: deployment?.cluster || '',
+    programId: deployment?.programId || '',
+    kind,
+    title,
+    signature,
+  };
+  if (cu != null) entry.cu = cu;
+  if (insns != null) entry.insns = insns;
+  if (frame != null) entry.frame = frame;
+  if (frameFrom != null) entry.frameFrom = frameFrom;
+  if (slot != null) entry.slot = slot;
+  return entry;
+}
+
+function appendTxEntries(entries) {
+  let changed = false;
+  for (const entry of entries) {
+    if (!entry) continue;
+    const last = txLog[txLog.length - 1];
+    if (last && last.signature === entry.signature) {
+      // Same confirmed tx reported by two flows (e.g. an input tx that starts signing): merge, never duplicate.
+      for (const key of ['cu', 'insns', 'frame', 'frameFrom', 'slot']) {
+        if (last[key] == null && entry[key] != null) { last[key] = entry[key]; changed = true; }
+      }
+      continue;
+    }
+    txLog.push(entry);
+    changed = true;
+  }
+  if (!changed) return;
+  if (txLog.length > MAX_TX_LOG) txLog.splice(0, txLog.length - MAX_TX_LOG);
+  persistTxLog();
+  updateExportBtn();
+}
+
+function recordTx(fields) {
+  appendTxEntries([makeTxEntry(fields)]);
+}
+
+function recordTxs(fieldsList) {
+  appendTxEntries(fieldsList.map(makeTxEntry));
+}
+
+function updateExportBtn() {
+  if (!exportTxnsBtn) return;
+  exportTxnsBtn.hidden = !(modeSwitchBtn.dataset.mode === 'live' || txLog.length > 0);
+  exportTxnsBtn.title = `Download ${txLog.length} recorded mainnet transaction${txLog.length === 1 ? '' : 's'} as JSON`;
+}
+
+function exportTxLog() {
+  if (!deployment) return;
+  const exportedAt = new Date().toISOString();
+  const payload = {
+    cluster: deployment.cluster,
+    programId: deployment.programId,
+    exportedAt,
+    count: txLog.length,
+    txs: txLog,
+  };
+  const filename = `gameboy-txns-${deployment.cluster}-${exportedAt.replace(/[:.]/g, '-')}.json`;
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  pushTxRow({
+    title: `Exported ${txLog.length} txns`,
+    tag: 'EXPORT',
+    tagCls: 'tag-ok',
+    meta: filename,
+  });
+  if (!sessionDrawer.hidden) sessionMsg.textContent = `Exported ${txLog.length} transactions to ${filename}.`;
+}
+
 
 function setSigningVisual(on) {
   signingActive = on;
@@ -205,6 +326,7 @@ function setModeSwitch(mode) {
   modeSwitchBtn.setAttribute('aria-checked', String(isLive));
   updateModeLabels();
   updateCartDemoMode();
+  updateExportBtn();
 }
 
 function pushTxRow({ title, tag = 'SIM', tagCls = 'tag-ok', meta = '', txSig = null, addr = null, progress = null }) {
@@ -819,7 +941,7 @@ async function stepLocalButton(bit) {
 }
 
 // ---------------------------------------------------------------------------
-// Mode 2: Live On-Chain Session
+// Mode 2: Live Mainnet Session
 // ---------------------------------------------------------------------------
 async function ensureSessionKeypairs() {
   if (!sessionKp) {
@@ -854,30 +976,78 @@ async function ensureSessionKeypairs() {
   sessionPubkeyEl.textContent = sessionKp.pubkey;
 }
 
+async function ensureStateRent() {
+  if (stateRentLamports == null) {
+    stateRentLamports = await rpc.getMinimumBalanceForRentExemption(STATE_SIZE);
+  }
+  return stateRentLamports;
+}
+
+function fundingLamports() {
+  return (stateRentLamports ?? 0) + FUNDING_FEE_BUFFER_LAMPORTS;
+}
+
+function fundingMinLamports() {
+  return (stateRentLamports ?? 0) + FUNDING_MIN_BUFFER_LAMPORTS;
+}
+
+function solAmount(lamports, digits = 4) {
+  return (lamports / 1e9).toFixed(digits).replace(/\.?0+$/, '');
+}
+
+function noWalletMsg() {
+  const amount = stateRentLamports != null ? `~${solAmount(fundingLamports(), 4)} SOL` : 'the required SOL amount';
+  return `No Solana wallet extension found. This session wallet is stored only in this browser — clearing browser data loses it and any SOL sent to it. Use Backup session to save a private-key backup file, send ${amount} to the session address above, then enter a refund address above before using Close & Reclaim.`;
+}
+
+function updateFundingUI(detected) {
+  if (sessionRentNote && stateRentLamports != null) {
+    sessionRentNote.textContent = `~${solAmount(stateRentLamports, 4)} SOL refundable rent`;
+  }
+  if (!fundWalletBtn) return;
+  const exact = stateRentLamports != null ? solAmount(fundingLamports(), 4) : null;
+  const label = stateRentLamports != null ? solAmount(fundingLamports(), 3) : null;
+  if (detected) {
+    fundWalletBtn.textContent = label ? `Fund ${label} SOL via ${detected.name}` : `Fund session wallet via ${detected.name}`;
+    fundWalletBtn.title = exact
+      ? `Connect ${detected.name}, sign twice to derive this browser's session keys, then approve ${exact} SOL funding`
+      : "Connect a Solana wallet, sign twice to derive this browser's session keys, then approve the session funding transfer";
+  } else {
+    fundWalletBtn.textContent = label ? `Fund ${label} SOL manually` : 'Fund session wallet';
+    fundWalletBtn.title = exact
+      ? `No wallet extension found — send ${exact} SOL to the session address above, then use Refresh balance & boot`
+      : 'No wallet extension found — send the session rent plus fee amount to the session address above';
+  }
+}
+
 async function refreshSessionBalance() {
   await ensureSessionKeypairs();
   const lamports = await rpc.getBalance(sessionKp.pubkey);
   const sol = lamports / 1e9;
   sessionBalanceEl.textContent = `${sol.toFixed(4)} SOL`;
-  sessionBalanceEl.className = sol >= 0.07 ? 'tag tag-ok' : 'tag';
+  if (stateRentLamports == null) {
+    try { await ensureStateRent(); } catch { /* keep neutral tag when rent is unavailable */ }
+  }
+  sessionBalanceEl.className = stateRentLamports != null && lamports >= fundingMinLamports() ? 'tag tag-ok' : 'tag';
   return lamports;
 }
 
 async function ensureOnChainStateAccount() {
   const existing = await rpc.getAccountBytes(stateKp.pubkey);
   if (existing && existing.length >= STATE_SIZE) return false;
-  const rent = await rpc.getMinimumBalanceForRentExemption(STATE_SIZE);
+  const rent = await ensureStateRent();
   const bal = await rpc.getBalance(sessionKp.pubkey);
   if (bal < rent + 500_000) {
-    throw new Error(`Need at least ${((rent + 500_000) / 1e9).toFixed(4)} SOL in session wallet (have ${(bal / 1e9).toFixed(4)} SOL)`);
+    throw new Error(`Need at least ${solAmount(rent + 500_000, 4)} SOL in session wallet (have ${solAmount(bal, 4)} SOL)`);
   }
   sessionMsg.textContent = 'Creating personal StateAcct on Solana…';
-  await rpc.sendAndConfirm(
+  const sig = await rpc.sendAndConfirm(
     sessionKp,
     [stateKp],
     [createAccountIx(sessionKp.pubkey, stateKp.pubkey, rent, STATE_SIZE, deployment.programId)],
     { cuLimit: 100_000 },
   );
+  recordTx({ kind: 'init', title: 'Create StateAcct', signature: sig, cu: 100_000 });
   return true;
 }
 
@@ -892,10 +1062,10 @@ async function activateLiveSession() {
     }
     await ensureSessionKeypairs();
     const bal = await refreshSessionBalance();
-    const rent = await rpc.getMinimumBalanceForRentExemption(STATE_SIZE);
+    await ensureStateRent();
     const existing = await rpc.getAccountBytes(stateKp.pubkey);
-    if (!existing && bal < rent + 500_000) {
-      sessionMsg.textContent = `Fund ${shortPk(sessionKp.pubkey)} with ≥0.08 ${deployment.cluster} SOL, then click Refresh & Boot.`;
+    if (!existing && bal < fundingMinLamports()) {
+      sessionMsg.textContent = `Fund ${shortPk(sessionKp.pubkey)} with ≥${solAmount(fundingMinLamports(), 4)} ${deployment.cluster} SOL, then click Refresh & Boot.`;
       setModeSwitch('sim');
       return;
     }
@@ -932,6 +1102,14 @@ async function bootCurrentCartridgeOnChain() {
   const st = parseStateAccount(raw);
   const bootCu = deployment.roms[activeCart.id]?.bootCu ?? null;
   renderSolanaState(st, { cu: bootCu });
+  recordTx({
+    kind: 'boot',
+    title: `Boot ${activeCart.title}`,
+    signature: sig,
+    cu: bootCu,
+    insns: st.totalInsns,
+    frame: activeCart.mode === 'game' ? st.frameCount : null,
+  });
   pushTxRow({
     title: `Boot ${activeCart.title}`,
     tag: 'CONFIRMED',
@@ -958,9 +1136,16 @@ async function sendOnChainButton(bit) {
   renderSolanaState(st);
 
   if (st.wram[0] === 0x51) {
-    await runOnChainEd25519Signing(st.totalInsns, sig);
+    await runOnChainEd25519Signing(st.totalInsns, sig, 1_400_000);
     return;
   }
+  recordTx({
+    kind: 'input',
+    title: `${activeCart.title} · ${btnName}`,
+    signature: sig,
+    cu: 1_400_000,
+    insns: st.totalInsns,
+  });
 
   const relSig = await rpc.sendAndConfirm(
     sessionKp,
@@ -971,9 +1156,16 @@ async function sendOnChainButton(bit) {
   st = parseStateAccount(await rpc.getAccountBytes(stateKp.pubkey));
   renderSolanaState(st);
   if (st.wram[0] === 0x51) {
-    await runOnChainEd25519Signing(st.totalInsns, relSig || sig);
+    await runOnChainEd25519Signing(st.totalInsns, relSig || sig, 400_000);
     return;
   }
+  recordTx({
+    kind: 'input',
+    title: `${activeCart.title} · ${btnName} release`,
+    signature: relSig,
+    cu: 400_000,
+    insns: st.totalInsns,
+  });
   pushTxRow({
     title: `${activeCart.title} · ${btnName}`,
     tag: 'CONFIRMED',
@@ -983,7 +1175,7 @@ async function sendOnChainButton(bit) {
   });
 }
 
-async function runOnChainEd25519Signing(insnsStart, startSig) {
+async function runOnChainEd25519Signing(insnsStart, startSig, startCu = null) {
   signingAbort = false;
   setSigningVisual(true);
   verifyBadge.textContent = 'Running ~1,120 live txs';
@@ -998,6 +1190,13 @@ async function runOnChainEd25519Signing(insnsStart, startSig) {
     meta: '1 tx confirmed · 1%',
     txSig: startSig,
     progress: 1,
+  });
+  recordTx({
+    kind: 'sign-start',
+    title: 'On-chain Ed25519 signing start',
+    signature: startSig,
+    cu: startCu,
+    insns: insnsStart,
   });
 
   const prog = deployment.programId;
@@ -1022,6 +1221,7 @@ async function runOnChainEd25519Signing(insnsStart, startSig) {
       const count = Math.min(batchSize, remEst);
       const bh = await rpc.getLatestBlockhash();
       const sigs = [];
+      const batchEntries = [];
       for (let i = 0; i < count; i++) {
         const maxInsns = 35000 + ((nonce + i) & 0xff);
         const ixs = [
@@ -1031,15 +1231,19 @@ async function runOnChainEd25519Signing(insnsStart, startSig) {
         const { b64 } = await signLegacyTx(sessionKp, [], bh, ixs);
         const s = await rpc.call('sendTransaction', [b64, { encoding: 'base64', skipPreflight: true }]);
         sigs.push(s);
+        batchEntries.push({ kind: 'sign', title: 'On-chain Ed25519 sign batch', signature: s, cu: 1_400_000, insns: maxInsns });
         lastSig = s;
         if (paceMs > 0) await new Promise((r) => setTimeout(r, paceMs));
       }
+      let confirmed = false;
       try {
         await rpc.confirmSignatures(sigs, 20000);
+        confirmed = true;
       } catch (err) {
         // A dropped tx just means fewer frames ran; progress is read back from the StateAcct, so keep going.
         if (!(err instanceof ConfirmTimeoutError)) throw err;
       }
+      if (confirmed) recordTxs(batchEntries);
       sentTxs += sigs.length;
       nonce += sigs.length;
       mStatus.textContent = `SIGNING ${pct}%`;
@@ -1059,6 +1263,13 @@ async function runOnChainEd25519Signing(insnsStart, startSig) {
       );
       const finalState = parseStateAccount(await rpc.getAccountBytes(stateKp.pubkey));
       renderSolanaState(finalState);
+      recordTx({
+        kind: 'sign',
+        title: 'On-chain Ed25519 final frame',
+        signature: finalSig,
+        cu: 400_000,
+        insns: finalState.totalInsns,
+      });
       updateTxRow(signingRowEl, {
         title: 'On-chain Ed25519 signed',
         tag: 'SIGNED',
@@ -1180,12 +1391,20 @@ async function runOnChainGameLoop(epoch) {
   }
   let tickNonce = 0;
   const gameCfg = activeCart.onchain || {};
-  const frameInsns = gameCfg.maxInsns ?? 15000;
+  const frameInsns = gameCfg.maxInsns ?? 25000;
   const txCuLimit = gameCfg.cuLimit ?? 800_000;
-  let framesPerTx = gameCfg.framesPerTx ?? ONCHAIN_GAME_FRAMES_PER_TX;
+  const maxFramesPerTx = Math.max(1, gameCfg.framesPerTx ?? ONCHAIN_GAME_FRAMES_PER_TX);
+  const LIGHT_FRAME_INSNS = 6000;
+  const VERY_LIGHT_FRAME_INSNS = 2000;
+  let framesPerTx = maxFramesPerTx;
+  let prevTotalInsns = lastState?.totalInsns ?? null;
   while (epoch === gameLoopEpoch && gameLoopActive && !gamePaused) {
-    const mask = heldGameMask | tapGameMask;
+    // Consume the tap bits for this batch; a CU overflow restores them so the tap is retried,
+    // and a tap pressed while the batch is in flight stays queued for the next batch.
+    const sentTap = tapGameMask;
     tapGameMask = 0;
+    const mask = heldGameMask | sentTap;
+    const prevFrame = lastState?.frameCount ?? 0;
     const ixs = [];
     const nonce = tickNonce++ & 0xff;
     for (let i = 0; i < framesPerTx; i++) {
@@ -1206,8 +1425,10 @@ async function runOnChainGameLoop(epoch) {
       if (err instanceof ConfirmTimeoutError) continue;
       const msg = err instanceof Error ? err.message : '';
       if (framesPerTx > 1 && (msg.includes('ProgramFailedToComplete') || msg.includes('exceeded CUs') || msg.includes('ComputationalBudgetExceeded'))) {
-        // A batch blew the compute budget: send fewer stepFrame instructions per tx from now on.
+        // A batch blew the compute budget: halve framesPerTx and retry with the same mask
+        // (the failed tx rolled back, so the tap must not be lost).
         framesPerTx = Math.max(1, Math.floor(framesPerTx / 2));
+        tapGameMask |= sentTap;
         continue;
       }
       throw err;
@@ -1216,6 +1437,26 @@ async function runOnChainGameLoop(epoch) {
       return;
     }
     const st = parseStateAccount(await rpc.getAccountBytes(stateKp.pubkey, 'processed'));
+    if (prevTotalInsns != null) {
+      const delta = st.totalInsns - prevTotalInsns;
+      if (framesPerTx < maxFramesPerTx) {
+        const avg = delta / framesPerTx;
+        if (avg < LIGHT_FRAME_INSNS) {
+          // Steady frames finish early (VBlank fast-forward): grow the batch back toward maxFramesPerTx.
+          framesPerTx = Math.min(maxFramesPerTx, avg < VERY_LIGHT_FRAME_INSNS ? framesPerTx * 2 : framesPerTx + 1);
+        }
+      }
+    }
+    prevTotalInsns = st.totalInsns;
+    recordTx({
+      kind: 'game',
+      title: `${title} · frames ${prevFrame + 1}–${st.frameCount}`,
+      signature: sig,
+      cu: txCuLimit,
+      insns: st.totalInsns,
+      frame: st.frameCount,
+      frameFrom: prevFrame + 1,
+    });
     if (epoch !== gameLoopEpoch) {
       return;
     }
@@ -1575,7 +1816,7 @@ gamePauseBtn.addEventListener('click', () => {
 });
 
 // ---------------------------------------------------------------------------
-// Floating On-Chain session window (centered on open, draggable by its title bar)
+// Floating Mainnet session window (centered on open, draggable by its title bar)
 // ---------------------------------------------------------------------------
 function clampSessionDrawerPosition(left, top) {
   const margin = 8;
@@ -1663,7 +1904,7 @@ window.addEventListener('resize', () => {
   sessionDrawer.style.top = `${pos.top}px`;
 });
 
-// Left-to-right mode toggle: Simulate <-> On-Chain
+// Left-to-right mode toggle: Simulate <-> Mainnet
 modeSwitchBtn.addEventListener('click', async () => {
   if (busy) return;
   await haltGameLoop();
@@ -1691,6 +1932,7 @@ modeSwitchBtn.addEventListener('click', async () => {
   }
   try {
     await verifyRpcTrust();
+    try { await ensureStateRent(); } catch { /* neutral funding label until rent is available */ }
     const detected = detectBrowserWallet();
     if (detected) bindWalletAccountEvents(detected.provider);
     const hasCachedKeys = Boolean(localStorage.getItem(STORAGE_KP_KEY) && localStorage.getItem(STORAGE_STATE_KEY));
@@ -1698,8 +1940,8 @@ modeSwitchBtn.addEventListener('click', async () => {
       sessionPubkeyEl.textContent = 'connect wallet';
       sessionBalanceEl.textContent = '0.0000 SOL';
       sessionBalanceEl.className = 'tag';
-      fundWalletBtn.textContent = `Connect ${detected.name}`;
-      sessionMsg.textContent = `Connect ${detected.name} to derive your recoverable session wallet (2 signatures).`;
+      updateFundingUI(detected);
+      sessionMsg.textContent = `Connect ${detected.name} to derive your recoverable session wallet (2 signatures), then approve ${solAmount(fundingLamports(), 4)} SOL funding.`;
       return;
     }
     await ensureSessionKeypairs();
@@ -1710,15 +1952,15 @@ modeSwitchBtn.addEventListener('click', async () => {
     } catch {
       closeSessionBtn.hidden = true;
     }
-    fundWalletBtn.textContent = detected ? `Connect ${detected.name}` : 'Connect Solana Wallet';
+    updateFundingUI(detected);
     if (!detected) {
-      sessionNotice = NO_WALLET_MSG;
+      sessionNotice = noWalletMsg();
       sessionMsg.textContent = sessionNotice;
     } else if (sessionNotice !== NON_DETERMINISTIC_WALLET_MSG) {
       sessionNotice = '';
       sessionMsg.textContent = localStorage.getItem(STORAGE_WALLET_KEY)
         ? ''
-        : `Connect ${detected.name} to derive your recoverable session wallet (2 signatures).`;
+        : `Connect ${detected.name} to derive your recoverable session wallet (2 signatures), then approve ${solAmount(fundingLamports(), 4)} SOL funding.`;
     }
     try { await refreshSessionBalance(); } catch { /* ignore */ }
   } catch (err) {
@@ -1732,10 +1974,12 @@ fundWalletBtn.addEventListener('click', async () => {
   fundWalletBtn.disabled = true;
   try {
     await verifyRpcTrust();
+    await ensureStateRent();
     const detected = detectBrowserWallet();
     if (detected) bindWalletAccountEvents(detected.provider);
     if (!detected) {
-      sessionNotice = NO_WALLET_MSG;
+      updateFundingUI(null);
+      sessionNotice = noWalletMsg();
       sessionMsg.textContent = sessionNotice;
       return;
     }
@@ -1842,10 +2086,9 @@ fundWalletBtn.addEventListener('click', async () => {
       sessionMsg.textContent = sessionNotice;
     }
 
-    const rent = await rpc.getMinimumBalanceForRentExemption(STATE_SIZE);
     const bal = await rpc.getBalance(sessionKp.pubkey);
     const existing = await rpc.getAccountBytes(stateKp.pubkey);
-    if (existing || bal >= rent + 500_000) {
+    if (existing || bal >= fundingMinLamports()) {
       await activateLiveSession();
       try {
         const stateExists = await rpc.getAccountBytes(stateKp.pubkey);
@@ -1857,13 +2100,15 @@ fundWalletBtn.addEventListener('click', async () => {
       return;
     }
 
-    sessionMsg.textContent = `Approve 0.10 SOL transfer to session wallet in ${detected.name}…`;
+    const amountLamports = fundingLamports();
+    const amountSol = solAmount(amountLamports, 4);
+    sessionMsg.textContent = `Approve ${amountSol} SOL transfer to session wallet in ${detected.name}…`;
     const web3 = await loadWeb3();
     const bh = await rpc.getLatestBlockhash();
     const fromPub = new web3.PublicKey(walletPk);
     const toPub = new web3.PublicKey(sessionKp.pubkey);
     const tx = new web3.Transaction({ recentBlockhash: bh, feePayer: fromPub }).add(
-      web3.SystemProgram.transfer({ fromPubkey: fromPub, toPubkey: toPub, lamports: 100_000_000 }),
+      web3.SystemProgram.transfer({ fromPubkey: fromPub, toPubkey: toPub, lamports: amountLamports }),
     );
     let sig;
     if (typeof detected.provider.signAndSendTransaction === 'function') {
@@ -1880,6 +2125,7 @@ fundWalletBtn.addEventListener('click', async () => {
     if (b58decode(sig).length !== 64) throw new Error(`${detected.name} returned an invalid transaction signature.`);
     sessionMsg.textContent = `Confirming ${shortPk(sig)}…`;
     await rpc.confirmSignatures([sig]);
+    recordTx({ kind: 'fund', title: `Fund session wallet ${amountSol} SOL`, signature: sig });
     await activateLiveSession();
   } catch (err) {
     sessionMsg.textContent = err.message || String(err);
@@ -2003,13 +2249,15 @@ closeSessionBtn.addEventListener('click', async () => {
     if (stateExists) {
       const closeIxs = [closeAcctIx(deployment.programId, stateKp.pubkey, dest)];
       sig = await rpc.sendAndConfirm(sessionKp, [stateKp], closeIxs, { cuLimit: 50_000 });
+      recordTx({ kind: 'close', title: 'Close StateAcct', signature: sig, cu: 50_000 });
     }
     // Sweep any leftover session SOL back to the destination wallet (leaving 5,000 lamports for the sweep tx fee)
     if (dest && dest !== sessionKp.pubkey) {
       try {
         const rem = await rpc.getBalance(sessionKp.pubkey);
         if (rem > 10_000) {
-          await rpc.sendAndConfirm(sessionKp, [], [transferSolIx(sessionKp.pubkey, dest, rem - 5_000)], { cuLimit: 50_000 });
+          const sweepSig = await rpc.sendAndConfirm(sessionKp, [], [transferSolIx(sessionKp.pubkey, dest, rem - 5_000)], { cuLimit: 50_000 });
+          recordTx({ kind: 'sweep', title: 'Sweep session balance', signature: sweepSig, cu: 50_000 });
         }
       } catch { /* rent already reclaimed */ }
     }
@@ -2044,6 +2292,8 @@ closeSessionBtn.addEventListener('click', async () => {
     busy = false;
   }
 });
+
+if (exportTxnsBtn) exportTxnsBtn.addEventListener('click', exportTxLog);
 
 // Download standalone 32 KB .gb from on-chain RomAcct
 downloadRomBtn.addEventListener('click', async () => {
@@ -2127,6 +2377,7 @@ async function bootstrap() {
 
     explorerProgramLink.href = explorerAddress(deployment.programId);
     mStatus.textContent = 'STANDBY';
+    updateExportBtn();
   } catch (err) {
     mStatus.textContent = 'OFFLINE';
     mStatus.className = 'metric-v danger';

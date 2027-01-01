@@ -637,6 +637,13 @@ a:hover { color: var(--aqua-lo); }
 .link-btn:hover { filter: brightness(0.97); }
 .link-btn[hidden] { display: none; }
 
+.win-bar-actions {
+  justify-self: end;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
 .telemetry-row {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

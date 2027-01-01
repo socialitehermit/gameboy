@@ -17,7 +17,7 @@
   }
   </script>
   <link rel="stylesheet" href="vendor/fonts/fonts.css?v=1" />
-  <link rel="stylesheet" href="style.css?v=25" />
+  <link rel="stylesheet" href="style.css?v=26" />
   <link rel="preload" href="assets/modretro.glb?v=4" as="fetch" crossorigin />
   <link rel="modulepreload" href="vendor/three/build/three.module.js" />
   <link rel="modulepreload" href="vendor/three/addons/loaders/GLTFLoader.js" />
@@ -126,7 +126,7 @@
         </div>
         <div class="win-body">
           <p class="note">
-            <strong>Mainnet Mode</strong> creates a personal <code>StateAcct</code> on <span id="sessionCluster">Solana Devnet</span> (~0.058 SOL refundable rent) and sends real transactions for every button press and Ed25519 signature.
+            <strong>Mainnet Mode</strong> creates a personal <code>StateAcct</code> on <span id="sessionCluster">Solana Mainnet</span> (<span id="sessionRentNote">refundable rent</span>) and sends real transactions for every button press and Ed25519 signature.
           </p>
           <div class="session-key-row">
             <span>Session wallet: <code id="sessionPubkey">generating…</code></span>
@@ -137,7 +137,7 @@
             <input id="closeDestInput" type="text" placeholder="Solana address (required when no wallet is connected)" autocomplete="off" spellcheck="false" />
           </label>
           <div class="session-btns">
-            <button type="button" id="fundWalletBtn" class="btn btn-primary" title="Connect a Solana wallet, sign twice to derive this browser's session keys, then approve 0.10 SOL funding">Fund 0.10 SOL via Wallet</button>
+            <button type="button" id="fundWalletBtn" class="btn btn-primary" title="Connect a Solana wallet, sign twice to derive this browser's session keys, then approve the session funding transfer">Fund session wallet</button>
             <button type="button" id="refreshBalBtn" class="btn" title="Re-check the session balance and boot the selected cartridge on Solana">Refresh balance &amp; boot</button>
             <button type="button" id="closeSessionBtn" class="btn" hidden title="Close the StateAcct and send remaining SOL to the refund address">Close &amp; reclaim rent</button>
           </div>
@@ -147,7 +147,7 @@
             <input type="file" id="restoreSessionFile" accept="application/json,.json" hidden />
           </div>
           <ul class="session-help">
-            <li><strong>Connect</strong> — link your wallet, sign twice to derive this browser's session keys, then send 0.10 SOL.</li>
+            <li><strong>Connect</strong> — link your wallet, sign twice to derive this browser's session keys, then send the exact SOL amount shown on the Fund button (StateAcct rent + ~0.02 SOL fee buffer).</li>
             <li><strong>Refresh balance &amp; boot</strong> — re-check the balance and start the selected cartridge on-chain.</li>
             <li><strong>Download session backup</strong> — save a private-key recovery file for this session (keep it secret).</li>
             <li><strong>Restore session backup</strong> — load a backup file to recover a previous session.</li>
@@ -166,7 +166,10 @@
             <span class="win-dot dot-g"></span>
           </div>
           <strong id="chainLabel" class="win-title">Simulated</strong>
-          <button type="button" id="downloadRomBtn" class="link-btn" hidden>Download .gb</button>
+          <span class="win-bar-actions">
+            <button type="button" id="exportTxnsBtn" class="link-btn" hidden title="Download recorded mainnet transactions as JSON">Export txns</button>
+            <button type="button" id="downloadRomBtn" class="link-btn" hidden>Download .gb</button>
+          </span>
         </div>
 
         <div class="win-body">
@@ -242,6 +245,6 @@
     </div>
   </div>
 
-  <script type="module" src="app.js?v=43"></script>
+  <script type="module" src="app.js?v=45"></script>
 </body>
 </html>
