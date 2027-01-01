@@ -794,12 +794,12 @@ function outOfCreditsMessage(player) {
  * Returns { gameOver, freeRunJustEnded }.
  */
 async function recordTetrisOutcome(env, { slot, player, tokenHash, metrics, signature, now }) {
-  const inGameNow = metrics.ffe1 === 0x00;
+  const inGameNow = Boolean(metrics.inActiveGameplay);
   const wasInGame = slot.in_game_seen === 1;
   const seenNow = wasInGame || inGameNow;
-  const gameOver = seenNow && !inGameNow;
+  const gameOver = seenNow && Boolean(metrics.isGameOverScreen);
 
-  const nextInGameSeen = inGameNow ? 1 : wasInGame;
+  const nextInGameSeen = seenNow ? 1 : 0;
   let runBestScore = slot.run_best_score;
   let runBestLines = slot.run_best_lines;
   let runBestLevel = slot.run_best_level;
@@ -930,9 +930,14 @@ export async function apiStep(context) {
         timeoutMs: 25000,
       });
     } catch (err) {
-      console.error('step tx failed:', err && err.message ? err.message : err);
+      const errMsg = String(err && err.message ? err.message : err);
+      console.error('step tx failed:', errMsg);
       await refundCharge(env.DB, tokenHash, charge, nowSec());
       const timedOut = err instanceof TxTimeoutError;
+      const isCuOverflow = /ProgramFailedToComplete|Program failed to complete|exceeded CUs|ComputationalBudgetExceeded/i.test(errMsg);
+      if (isCuOverflow) {
+        throw new ApiError(422, 'Batch exceeded compute budget (ProgramFailedToComplete); credit refunded.', { code: 'CU_OVERFLOW' });
+      }
       throw new ApiError(timedOut ? 504 : 502, timedOut
         ? 'Solana confirmation timed out during step; your credit was refunded.'
         : 'Solana transaction failed during step; your credit was refunded.');

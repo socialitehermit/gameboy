@@ -728,12 +728,15 @@ export function parseTetrisMetrics(input) {
   const level = lvHi <= 9 && lvLo <= 9 ? lvHi * 10 + lvLo : lvByte;
 
   const ffe1 = bytes[TETRIS_OFFSETS.FFE1];
+  const inActiveGameplay = ffe1 === 0x00 && hramC0 !== 0x00;
+  const isGameOverScreen = ffe1 === 0x04 || ffe1 === 0x05 || ffe1 === 0x15 || ffe1 === 0x16 || ffe1 === 0x22;
   return {
     score,
     lines,
     level,
     hramC0,
     ffe1,
-    inActiveGameplay: ffe1 === 0x00,
+    inActiveGameplay,
+    isGameOverScreen,
   };
 }

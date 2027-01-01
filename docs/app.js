@@ -6,7 +6,7 @@ import {
   parseStateAccount, renderFbToRgba,
   generateKeypair, importKeypairFromJwk, keypairFromSeed, signLegacyTx, detectBrowserWallet,
   setComputeUnitLimitIx, concat, b58decode, ConfirmTimeoutError,
-} from './solana_gb.js?v=16';
+} from './solana_gb.js?v=17';
 import { loadWeb3 } from './web3_loader.js?v=3';
 import { GameBoy } from './gb.js?v=2';
 
@@ -1377,8 +1377,23 @@ async function runArcadeGameLoop(epoch) {
       handleArcadeNeedTopup(res.data?.error || 'Out of tx credits. Top up Competes… to keep playing.');
       return;
     }
+    if (res.status === 504) {
+      tapGameMask |= sentTap;
+      continue;
+    }
+    const errMsg = res.data?.error || '';
+    const isCuOverflow = res.data?.code === 'CU_OVERFLOW'
+      || errMsg.includes('ProgramFailedToComplete')
+      || errMsg.includes('Program failed to complete')
+      || errMsg.includes('exceeded CUs')
+      || errMsg.includes('ComputationalBudgetExceeded');
+    if (framesPerTx > 1 && isCuOverflow) {
+      framesPerTx = framesPerTx > 2 ? 2 : 1;
+      tapGameMask |= sentTap;
+      continue;
+    }
     if (!res.ok || res.data?.ok !== true) {
-      throw new Error(res.data?.error || `Arcade step failed (HTTP ${res.status})`);
+      throw new Error(errMsg || `Arcade step failed (HTTP ${res.status})`);
     }
     const d = res.data;
     applyArcadeStatus({ player: d.player });

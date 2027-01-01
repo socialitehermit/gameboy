@@ -127,7 +127,7 @@ async function section(name, fn) {
 // ---------------------------------------------------------------------------
 function normalizeParam(p) {
   if (p === undefined) throw new Error('D1 bind: undefined parameter');
-  if (typeof p === 'boolean') return p ? 1 : 0;
+  if (typeof p === 'boolean') throw new Error('D1 bind: raw boolean parameter rejected by SQLite/D1; pass 0 or 1');
   return p;
 }
 
@@ -938,9 +938,9 @@ await section('4. tetris steps, BCD score, leaderboard, free-run game over', asy
   const lb0 = await call(leaderboardGet, makeCtx(mainEnv, { path: '/api/leaderboard' }));
   deepEq(lb0.json?.entries, [], 'leaderboard still empty after decoy score');
 
-  // Step 4b: active gameplay (ffe1=0x00), score [0x50,0x24,0x01] -> 12,450, lines 18, level 2.
+  // Step 4b: active gameplay (ffe1=0x00, Type-A hramC0=0x37), score [0x50,0x24,0x01] -> 12,450, lines 18, level 2.
   setMainScript([
-    (s) => writeTetrisState(s, { score: [0x50, 0x24, 0x01], lines: [0x18, 0x00], level: 0x02, hramC0: 0x00, ffe1: 0x00 }),
+    (s) => writeTetrisState(s, { score: [0x50, 0x24, 0x01], lines: [0x18, 0x00], level: 0x02, hramC0: 0x37, ffe1: 0x00 }),
   ]);
   const r2 = await call(stepPost, makeCtx(mainEnv, {
     method: 'POST', path: '/api/step', token: TOKEN_A, ip: IP_A,
@@ -971,7 +971,7 @@ await section('4. tetris steps, BCD score, leaderboard, free-run game over', asy
 
   // Step 4c: Game Over (ffe1=0x04) -> free run ends, best score/sig unchanged.
   setMainScript([
-    (s) => writeTetrisState(s, { score: [0x50, 0x24, 0x01], lines: [0x18, 0x00], level: 0x02, hramC0: 0x00, ffe1: 0x04 }),
+    (s) => writeTetrisState(s, { score: [0x50, 0x24, 0x01], lines: [0x18, 0x00], level: 0x02, hramC0: 0x37, ffe1: 0x04 }),
   ]);
   const r3 = await call(stepPost, makeCtx(mainEnv, {
     method: 'POST', path: '/api/step', token: TOKEN_A, ip: IP_A,
@@ -1319,8 +1319,8 @@ await section('6. leaderboard ordering + tie-break', async () => {
 
   // B boots on its own IP and steps 2 frames in one tx with score 20,000.
   setMainScript([
-    (s) => writeTetrisState(s, { score: [0, 0, 0], lines: [0, 0], level: 0, hramC0: 0, ffe1: 1 }),
-    (s) => writeTetrisState(s, { score: [0x00, 0x00, 0x02], lines: [0x30, 0x00], level: 0x03, hramC0: 0x00, ffe1: 0x00 }),
+    (s) => writeTetrisState(s, { score: [0, 0, 0], lines: [0, 0], level: 0, hramC0: 0x37, ffe1: 1 }),
+    (s) => writeTetrisState(s, { score: [0x00, 0x00, 0x02], lines: [0x30, 0x00], level: 0x03, hramC0: 0x37, ffe1: 0x00 }),
   ]);
   const bootB = await call(bootPost, makeCtx(mainEnv, {
     method: 'POST', path: '/api/boot', token: TOKEN_B, ip: IP_B, body: { cartId: 'tetris' },
@@ -1518,12 +1518,14 @@ await section('7. pool exhaustion + lease recycling + free ceiling', async () =>
 await section('8. BCD + StateAcct parser edge cases', async () => {
   const make = () => new Uint8Array(STATE_SIZE);
   let s = make();
-  writeTetrisState(s, { score: [0x50, 0x24, 0x01], lines: [0x18, 0x00], level: 0x02, hramC0: 0x00, ffe1: 0x00 });
-  deepEq(parseTetrisMetrics(s), { score: 12450, lines: 18, level: 2, hramC0: 0, ffe1: 0, inActiveGameplay: true }, 'parse 12,450 / 18 / 2');
+  // Boot HRAM zero-clear (hramC0=0x00, ffe1=0x00) must NOT falsely flag active gameplay!
+  eq(parseTetrisMetrics(s).inActiveGameplay, false, 'boot HRAM zero-clear is not active gameplay');
+  writeTetrisState(s, { score: [0x50, 0x24, 0x01], lines: [0x18, 0x00], level: 0x02, hramC0: 0x37, ffe1: 0x00 });
+  deepEq(parseTetrisMetrics(s), { score: 12450, lines: 18, level: 2, hramC0: 0x37, ffe1: 0, inActiveGameplay: true, isGameOverScreen: false }, 'parse 12,450 / 18 / 2');
 
   s = make();
   writeTetrisState(s, { score: [0x99, 0x99, 0x99], lines: [0x99, 0x99], level: 0x15, hramC0: 0x01, ffe1: 0x04 });
-  deepEq(parseTetrisMetrics(s), { score: 999999, lines: 9999, level: 15, hramC0: 1, ffe1: 4, inActiveGameplay: false }, 'parse max 999,999 / 9,999 / 15');
+  deepEq(parseTetrisMetrics(s), { score: 999999, lines: 9999, level: 15, hramC0: 1, ffe1: 4, inActiveGameplay: false, isGameOverScreen: true }, 'parse max 999,999 / 9,999 / 15');
 
   s = make();
   writeTetrisState(s, { score: [0x0a, 0x00, 0x00], lines: [0x18, 0x00], level: 0x02, hramC0: 0x00, ffe1: 0x00 });

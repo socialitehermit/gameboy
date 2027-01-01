@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 /**
- * Compact deployment for gameboy.so (sBPFv3, 46,576 B) on Solana Devnet or Mainnet.
+ * Compact deployment for gameboy.so (sBPFv3, 47,216 B) on Solana Devnet or Mainnet.
  * Exact rent figures from getMinimumBalanceForRentExemption on mainnet-beta:
- *   - 1x gameboy.so programdata (46,576 B ELF + 45 B header = 46,621 B -> 120,378,675 lamports = 0.120378675 SOL)
+ *   - 1x gameboy.so programdata (47,216 B ELF + 45 B header = 46,621 B -> 120,378,675 lamports = 0.120378675 SOL)
  *   - 1x 36 B program account -> 422,300 lamports = 0.000422300 SOL
  *   - 1x 4-in-1 Signer RomAcct (32,768 B -> 84,707,200 lamports = 0.084707200 SOL)
  *   - 1x Tetris RomAcct (32,768 B -> 84,707,200 lamports = 0.084707200 SOL), uploaded by default (skip with DEPLOY_TETRIS=0)
- *   - temporary write-buffer (46,576 B ELF + 37 B header = 46,613 B -> 120,358,075 lamports = 0.120358075 SOL),
+ *   - temporary write-buffer (47,216 B ELF + 37 B header = 46,613 B -> 120,358,075 lamports = 0.120358075 SOL),
  *     reclaimed when the deploy finishes
  *   Locked total without Tetris: 205,508,175 lamports = 0.205508175 SOL
  *   Locked total with Tetris:    290,215,375 lamports = 0.290215375 SOL
