@@ -194,13 +194,8 @@ function updateModeLabels() {
 }
 
 function updateCartDemoMode() {
-  const live = modeSwitchBtn.dataset.mode === 'live';
-  const mainnet = deployment?.cluster === 'mainnet-beta';
-  const muted = live || mainnet;
-  document.querySelectorAll('.cart-btn[data-id]').forEach((btn) => {
-    if (btn.dataset.mode === 'game') return;
-    btn.classList.toggle('cart-demo-muted', muted);
-  });
+  // Signature cartridge cards keep their normal artwork and captions in every mode.
+  document.querySelectorAll('.cart-btn.cart-demo-muted').forEach((btn) => btn.classList.remove('cart-demo-muted'));
 }
 
 function setModeSwitch(mode) {
@@ -335,7 +330,7 @@ async function sha256HexBytes(bytes) {
 async function verifyRpcTrust() {
   if (rpcTrusted) return;
   if (!deployment || !deployment.rpcUrl || !/^https:\/\//.test(deployment.rpcUrl)) {
-    throw new Error('On-Chain mode requires an https:// RPC endpoint.');
+    throw new Error('Mainnet mode requires an https:// RPC endpoint.');
   }
   const expected = EXPECTED_GENESIS[deployment.cluster];
   if (!expected) throw new Error(`Unsupported Solana cluster: ${deployment.cluster}`);
@@ -1120,7 +1115,7 @@ async function runSimGameLoop(epoch) {
       title: `${title} · 60 FPS (sim)`,
       tag: 'SIM',
       tagCls: 'tag-game',
-      meta: 'Continuous local 60 FPS · switch On-Chain for live Solana txs',
+      meta: 'Continuous local 60 FPS · switch to Mainnet for live Solana txs',
       addr: activeRomPubkey,
     });
   }
@@ -1651,7 +1646,7 @@ modeSwitchBtn.addEventListener('click', async () => {
   setModeSwitch('live');
   if (!globalThis.crypto?.subtle) {
     sessionPubkeyEl.textContent = 'unavailable on HTTP';
-    sessionMsg.textContent = 'On-Chain mode requires HTTPS (or localhost) for WebCrypto key generation.';
+    sessionMsg.textContent = 'Mainnet mode requires HTTPS (or localhost) for WebCrypto key generation.';
     return;
   }
   try {

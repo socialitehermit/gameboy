@@ -132,7 +132,7 @@ a:hover { color: var(--aqua-lo); }
 .workbench {
   max-width: 1360px;
   margin: 0 auto;
-  padding: 96px 24px 48px;
+  padding: 18px 24px 14px;
   display: grid;
   grid-template-columns: minmax(280px, 360px) minmax(400px, 470px) minmax(280px, 360px);
   justify-content: space-between;
@@ -148,8 +148,8 @@ a:hover { color: var(--aqua-lo); }
   gap: 14px;
 }
 
-.col-left { padding-top: 30px; }
-.col-right { padding-top: 108px; }
+.col-left { padding-top: 20px; }
+.col-right { padding-top: 64px; }
 
 /* --- Left column: 2x2 signature cartridges + Space Invaders --- */
 .cart-grid {
@@ -219,16 +219,6 @@ a:hover { color: var(--aqua-lo); }
   pointer-events: none;
 }
 
-/* In On-Chain/mainnet mode only the art and the cartridge label are muted. */
-.cart-btn.cart-demo-muted .cart-art {
-  filter: grayscale(1) contrast(0.92) brightness(1.04) opacity(0.58);
-}
-
-.cart-btn.cart-demo-muted .cart-meta {
-  filter: grayscale(1);
-  opacity: 0.68;
-}
-
 .cart-art {
   width: 122px;
   height: auto;
@@ -275,12 +265,6 @@ a:hover { color: var(--aqua-lo); }
 .cart-btn.active .cart-art {
   transform: translateY(-5px);
   filter: drop-shadow(0 20px 26px rgba(22, 104, 235, 0.3));
-}
-
-.cart-btn.cart-demo-muted .cart-art,
-.cart-btn.cart-demo-muted:hover .cart-art,
-.cart-btn.cart-demo-muted.active .cart-art {
-  filter: grayscale(1) contrast(0.92) brightness(1.04) opacity(0.58);
 }
 
 .cart-btn.active .cart-meta {
@@ -364,17 +348,18 @@ a:hover { color: var(--aqua-lo); }
   width: 100%;
   max-width: 470px;
   justify-self: center;
-  padding-top: 12px;
+  padding-top: 0;
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 18px;
+  gap: 10px;
 }
 
 .stage-3d {
   position: relative;
   width: 100%;
-  height: 600px;
+  /* Fit top dock + console + controls inside one viewport on desktop */
+  height: clamp(340px, calc(100vh - 225px), 600px);
   user-select: none;
   -webkit-user-select: none;
 }
