@@ -411,26 +411,25 @@ function buildBackDecalMesh() {
   // Canvas units are 1000 px per model unit vertically; scale stroke widths accordingly.
   const u = (v) => v * 1000;
 
-  // Cartridge bay cutout: leave the opening clear, draw dark gap/shadow around the cartridge.
-  const bayHalfW = 0.385;
-  const bayBottomY = 0.145;
-  // Soft contact shadow under the cartridge's bottom lip.
-  const shadow = g.createLinearGradient(0, my(bayBottomY), 0, my(bayBottomY - 0.10));
-  shadow.addColorStop(0, 'rgba(18,20,28,0.62)');
-  shadow.addColorStop(0.5, 'rgba(18,20,28,0.26)');
-  shadow.addColorStop(1, 'rgba(18,20,28,0)');
-  g.fillStyle = shadow;
-  g.fillRect(mx(-bayHalfW - 0.005), my(bayBottomY), u(bayHalfW * 2 + 0.01), u(0.10));
-  // Dark inner rim along the bay sides.
-  g.fillStyle = 'rgba(20,22,30,0.55)';
-  g.fillRect(mx(-bayHalfW - 0.022), my(1.0), u(0.022), u(1.0 - bayBottomY));
-  g.fillRect(mx(bayHalfW), my(1.0), u(0.022), u(1.0 - bayBottomY));
-  g.fillStyle = 'rgba(20,22,30,0.30)';
-  g.fillRect(mx(-bayHalfW - 0.042), my(1.0), u(0.018), u(1.0 - bayBottomY - 0.08));
-  g.fillRect(mx(bayHalfW + 0.024), my(1.0), u(0.018), u(1.0 - bayBottomY - 0.08));
+  // Cartridge slot window seam: matches the white back panel opening (x ±0.371, lip y=0.62)
+  // and casts a contact shadow onto the visible cartridge edge.
+  const winHalfW = 0.371, winLipY = 0.62, winTopY = 0.99;
+  g.fillStyle = 'rgba(16,19,26,0.78)';
+  g.fillRect(mx(-winHalfW - 0.006), my(winTopY), u(0.012), u(winTopY - winLipY));
+  g.fillRect(mx(winHalfW - 0.006), my(winTopY), u(0.012), u(winTopY - winLipY));
+  // Contact shadow from the slot lip onto the cartridge.
+  const lipShadow = g.createLinearGradient(0, my(winLipY), 0, my(winLipY + 0.085));
+  lipShadow.addColorStop(0, 'rgba(10,12,18,0.62)');
+  lipShadow.addColorStop(0.5, 'rgba(10,12,18,0.22)');
+  lipShadow.addColorStop(1, 'rgba(10,12,18,0)');
+  g.fillStyle = lipShadow;
+  g.fillRect(mx(-winHalfW), my(winLipY + 0.085), u(winHalfW * 2), u(0.085));
+  // Thin dark lip line at the bottom of the window.
+  g.fillStyle = 'rgba(16,19,26,0.7)';
+  g.fillRect(mx(-winHalfW - 0.004), my(winLipY + 0.006), u(winHalfW * 2 + 0.008), u(0.006));
 
-  // Battery cover panel seam (lower back).
-  const bx0 = -0.43, bx1 = 0.43, by0 = -0.84, by1 = -0.06;
+  // Battery cover panel seam — actual flat back bounds from modretro.glb: x ±0.497, y -0.912..-0.144.
+  const bx0 = -0.488, bx1 = 0.488, by0 = -0.906, by1 = -0.152;
   const coverPath = () => {
     const r = 0.055;
     g.beginPath();
@@ -466,44 +465,36 @@ function buildBackDecalMesh() {
   };
   inner(); g.stroke();
 
-  // Cover pull notch along the bottom edge.
-  g.fillStyle = 'rgba(26,30,40,0.42)';
+  // Cover pull notch along the actual bottom edge.
+  g.strokeStyle = 'rgba(26,30,40,0.40)';
+  g.lineWidth = u(0.0035);
   g.beginPath();
-  g.arc(mx(0), my(by0), u(0.045), 0, Math.PI);
-  g.fill();
+  g.arc(mx(0), my(by0 + 0.035), u(0.048), 0.15 * Math.PI, 0.85 * Math.PI);
+  g.stroke();
 
-  // Recessed screw wells (dark rings + Phillips cross) — aligns with the shell's screw posts.
+  // Recessed screw wells — the only two real circular recesses in the shell mesh:
+  // centered at (±0.502, -0.575), radius ~0.018.
   const screw = (x, y) => {
-    g.fillStyle = 'rgba(20,23,32,0.88)';
-    g.beginPath(); g.arc(mx(x), my(y), u(0.027), 0, Math.PI * 2); g.fill();
-    g.fillStyle = 'rgba(120,126,140,0.55)';
+    g.fillStyle = 'rgba(18,21,29,0.92)';
     g.beginPath(); g.arc(mx(x), my(y), u(0.017), 0, Math.PI * 2); g.fill();
-    g.strokeStyle = 'rgba(14,16,22,0.95)';
-    g.lineWidth = u(0.006);
+    g.fillStyle = 'rgba(105,110,124,0.55)';
+    g.beginPath(); g.arc(mx(x), my(y), u(0.011), 0, Math.PI * 2); g.fill();
+    g.strokeStyle = 'rgba(12,14,20,0.95)';
+    g.lineWidth = u(0.0045);
     g.beginPath();
-    g.moveTo(mx(x - 0.011), my(y)); g.lineTo(mx(x + 0.011), my(y));
-    g.moveTo(mx(x), my(y - 0.011)); g.lineTo(mx(x), my(y + 0.011));
+    g.moveTo(mx(x - 0.008), my(y)); g.lineTo(mx(x + 0.008), my(y));
+    g.moveTo(mx(x), my(y - 0.008)); g.lineTo(mx(x), my(y + 0.008));
     g.stroke();
   };
-  screw(-0.437, -0.735);
-  screw(0.437, -0.735);
-  screw(-0.437, 0.315);
-  screw(0.437, 0.315);
-
-  // Bottom-edge recess: USB-C port slot + two small rubber pads.
-  g.fillStyle = 'rgba(18,20,28,0.85)';
-  rr(g, mx(-0.095), my(-0.975), u(0.19), u(0.036), u(0.018));
-  g.fill();
-  g.fillStyle = 'rgba(20,22,30,0.55)';
-  g.fillRect(mx(-0.30), my(-0.985), u(0.055), u(0.014));
-  g.fillRect(mx(0.245), my(-0.985), u(0.055), u(0.014));
+  screw(-0.502, -0.575);
+  screw(0.502, -0.575);
 
   // Subtle embossed wordmark on the battery door.
   g.fillStyle = 'rgba(28,32,42,0.20)';
   g.font = '700 30px "Space Grotesk", sans-serif';
   g.textAlign = 'center';
   g.textBaseline = 'middle';
-  g.fillText('M O D R E T R O', mx(0), my(-0.60));
+  g.fillText('M O D R E T R O', mx(0), my(-0.53));
 
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
@@ -523,7 +514,49 @@ function buildBackDecalMesh() {
   const mesh = new THREE.Mesh(geo, mat);
   mesh.name = 'ModRetroBackDecal';
   mesh.rotation.y = Math.PI;
-  mesh.position.set(0, 0, -0.2162);
+  mesh.position.set(0, 0, -0.2188);
+  return mesh;
+}
+
+/**
+ * White rear-shell panel filling the GLB's top-back opening (x ±0.498, y -0.146..0.99) with a
+ * cartridge slot window for the top half of the cartridge (window x ±0.371, lip y 0.62).
+ */
+function buildCartridgeSlotCoverMesh() {
+  const shape = new THREE.Shape();
+  const xo = 0.498, yo0 = -0.146, yo1 = 0.99, r = 0.04;
+  const xi = 0.371, yi = 0.62;
+  // Outer shell panel with rounded outer corners, traced as one U-shaped outline around the slot.
+  shape.moveTo(-xo + r, yo0);
+  shape.lineTo(xo - r, yo0);
+  shape.quadraticCurveTo(xo, yo0, xo, yo0 + r);
+  shape.lineTo(xo, yo1 - r);
+  shape.quadraticCurveTo(xo, yo1, xo - r, yo1);
+  shape.lineTo(xi, yo1);
+  shape.lineTo(xi, yi + 0.025);
+  shape.quadraticCurveTo(xi, yi, xi - 0.025, yi);
+  shape.lineTo(-xi + 0.025, yi);
+  shape.quadraticCurveTo(-xi, yi, -xi, yi + 0.025);
+  shape.lineTo(-xi, yo1);
+  shape.lineTo(-xo + r, yo1);
+  shape.quadraticCurveTo(-xo, yo1, -xo, yo1 - r);
+  shape.lineTo(-xo, yo0 + r);
+  shape.quadraticCurveTo(-xo, yo0, -xo + r, yo0);
+  shape.closePath();
+
+  const geo = new THREE.ShapeGeometry(shape, 24);
+  const mat = new THREE.MeshStandardMaterial({
+    color: SHELL_WHITE,
+    roughness: 0.34,
+    metalness: 0.05,
+    envMapIntensity: 0.9,
+    side: THREE.DoubleSide,
+    polygonOffset: true,
+    polygonOffsetFactor: -1,
+  });
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.name = 'ModRetroCartridgeSlotCover';
+  mesh.position.set(0, 0, -0.2172);
   return mesh;
 }
 
@@ -799,7 +832,9 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
 
     // Add crisp front faceplate decal (CHROMATIC + lavender bars + A/B/SELECT/START + corner stripes)
     modelRoot.add(buildFaceplateDecalMesh());
-    // Back shell details: battery cover seam, screws, cartridge bay shadow and ports
+    // White rear-shell panel around the cartridge bay, then black seams/recesses on top
+    modelRoot.add(buildCartridgeSlotCoverMesh());
+    // Back shell details: battery cover seam, screw wells at real recesses, cartridge slot shadow
     modelRoot.add(buildBackDecalMesh());
 
     // Unlit, untonemapped IPS LCD texture seated cleanly inside the sapphire lens
