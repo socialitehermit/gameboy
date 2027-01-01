@@ -2,7 +2,7 @@
   "cluster": "mainnet-beta",
   "rpcUrl": "https://solana-rpc.publicnode.com",
   "explorerCluster": "",
-  "deployedAt": "2027-01-01T04:20:10.140Z",
+  "deployedAt": "2027-01-01T21:44:20.298Z",
   "programId": "GameBoyCabB2d46jYHJtLF9njCQjzHFNd2KDZzEXBTwv",
   "elfBytes": 47216,
   "roms": {
@@ -14,7 +14,7 @@
       "bootJoy": 0,
       "size": 32768,
       "sha256": "3a4f61d659f3925c183ba9119df5de37c29539109d887b7d5005cc322739a51b",
-      "bootCu": 654349
+      "bootCu": 332799
     },
     "legacy_multi_danger": {
       "pubkey": "7Z2z8t2yrFxNrEB9kvrf1EJJRFT2LxpvDiMghsw7mmro",
@@ -24,7 +24,7 @@
       "bootJoy": 1,
       "size": 32768,
       "sha256": "3a4f61d659f3925c183ba9119df5de37c29539109d887b7d5005cc322739a51b",
-      "bootCu": 663311
+      "bootCu": 335501
     },
     "v0_alt": {
       "pubkey": "7Z2z8t2yrFxNrEB9kvrf1EJJRFT2LxpvDiMghsw7mmro",
@@ -34,7 +34,7 @@
       "bootJoy": 2,
       "size": 32768,
       "sha256": "3a4f61d659f3925c183ba9119df5de37c29539109d887b7d5005cc322739a51b",
-      "bootCu": 641800
+      "bootCu": 327034
     },
     "v1": {
       "pubkey": "7Z2z8t2yrFxNrEB9kvrf1EJJRFT2LxpvDiMghsw7mmro",
@@ -44,7 +44,7 @@
       "bootJoy": 4,
       "size": 32768,
       "sha256": "3a4f61d659f3925c183ba9119df5de37c29539109d887b7d5005cc322739a51b",
-      "bootCu": 659255
+      "bootCu": 334861
     },
     "tetris": {
       "pubkey": "5kXQHvdejMopY7P84RjdgZo8VdDCNPxZmCN8EWRqa1bu",
@@ -53,7 +53,7 @@
       "bootJoy": 0,
       "size": 32768,
       "sha256": "0d6535aef23969c7e5af2b077acaddb4a445b3d0df7bf34c8acef07b51b015c3",
-      "bootCu": 1051983
+      "bootCu": 469934
     }
   }
 }
