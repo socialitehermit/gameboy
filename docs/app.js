@@ -1672,6 +1672,13 @@ modeSwitchBtn.addEventListener('click', async () => {
       return;
     }
     await ensureSessionKeypairs();
+    try {
+      const stateExists = await rpc.getAccountBytes(stateKp.pubkey);
+      const sessionBal = await rpc.getBalance(sessionKp.pubkey);
+      closeSessionBtn.hidden = !(stateExists || sessionBal > 10_000);
+    } catch {
+      closeSessionBtn.hidden = true;
+    }
     fundWalletBtn.textContent = detected ? `Connect ${detected.name}` : 'Connect Solana Wallet';
     if (!detected) {
       sessionNotice = NO_WALLET_MSG;
@@ -1809,6 +1816,13 @@ fundWalletBtn.addEventListener('click', async () => {
     const existing = await rpc.getAccountBytes(stateKp.pubkey);
     if (existing || bal >= rent + 500_000) {
       await activateLiveSession();
+      try {
+        const stateExists = await rpc.getAccountBytes(stateKp.pubkey);
+        const sessionBal = await rpc.getBalance(sessionKp.pubkey);
+        closeSessionBtn.hidden = !(stateExists || sessionBal > 10_000);
+      } catch {
+        closeSessionBtn.hidden = true;
+      }
       return;
     }
 
@@ -1926,14 +1940,22 @@ restoreSessionFile.addEventListener('change', async () => {
 });
 
 closeSessionBtn.addEventListener('click', async () => {
-  if (!liveSessionActive || busy) return;
+  if (busy) return;
   busy = true;
   try {
+    await verifyRpcTrust();
+    await ensureSessionKeypairs();
     await haltGameLoop();
     heldGameMask = 0;
     tapGameMask = 0;
     gamePaused = false;
     gameRowEl = null;
+    const stateExists = await rpc.getAccountBytes(stateKp.pubkey);
+    const sessionBal = await rpc.getBalance(sessionKp.pubkey);
+    if (!stateExists && sessionBal <= 10_000) {
+      sessionMsg.textContent = 'No open session account to close.';
+      return;
+    }
     let dest = connectedWalletPubkey;
     if (!dest) {
       const inputEl = document.getElementById('closeDestInput');
@@ -1946,8 +1968,11 @@ closeSessionBtn.addEventListener('click', async () => {
       }
       dest = raw;
     }
-    const closeIxs = [closeAcctIx(deployment.programId, stateKp.pubkey, dest)];
-    const sig = await rpc.sendAndConfirm(sessionKp, [stateKp], closeIxs, { cuLimit: 50_000 });
+    let sig;
+    if (stateExists) {
+      const closeIxs = [closeAcctIx(deployment.programId, stateKp.pubkey, dest)];
+      sig = await rpc.sendAndConfirm(sessionKp, [stateKp], closeIxs, { cuLimit: 50_000 });
+    }
     // Sweep any leftover session SOL back to the destination wallet (leaving 5,000 lamports for the sweep tx fee)
     if (dest && dest !== sessionKp.pubkey) {
       try {
