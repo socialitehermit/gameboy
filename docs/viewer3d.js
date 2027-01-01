@@ -411,23 +411,6 @@ function buildBackDecalMesh() {
   // Canvas units are 1000 px per model unit vertically; scale stroke widths accordingly.
   const u = (v) => v * 1000;
 
-  // Cartridge slot window seam: matches the white back panel opening (x ±0.371, lip y=0.62)
-  // and casts a contact shadow onto the visible cartridge edge.
-  const winHalfW = 0.371, winLipY = 0.62, winTopY = 0.99;
-  g.fillStyle = 'rgba(16,19,26,0.78)';
-  g.fillRect(mx(-winHalfW - 0.006), my(winTopY), u(0.012), u(winTopY - winLipY));
-  g.fillRect(mx(winHalfW - 0.006), my(winTopY), u(0.012), u(winTopY - winLipY));
-  // Contact shadow from the slot lip onto the cartridge.
-  const lipShadow = g.createLinearGradient(0, my(winLipY), 0, my(winLipY + 0.085));
-  lipShadow.addColorStop(0, 'rgba(10,12,18,0.62)');
-  lipShadow.addColorStop(0.5, 'rgba(10,12,18,0.22)');
-  lipShadow.addColorStop(1, 'rgba(10,12,18,0)');
-  g.fillStyle = lipShadow;
-  g.fillRect(mx(-winHalfW), my(winLipY + 0.085), u(winHalfW * 2), u(0.085));
-  // Thin dark lip line at the bottom of the window.
-  g.fillStyle = 'rgba(16,19,26,0.7)';
-  g.fillRect(mx(-winHalfW - 0.004), my(winLipY + 0.006), u(winHalfW * 2 + 0.008), u(0.006));
-
   // Battery cover panel seam — actual flat back bounds from modretro.glb: x ±0.497, y -0.912..-0.144.
   const bx0 = -0.488, bx1 = 0.488, by0 = -0.906, by1 = -0.152;
   const coverPath = () => {
@@ -514,49 +497,7 @@ function buildBackDecalMesh() {
   const mesh = new THREE.Mesh(geo, mat);
   mesh.name = 'ModRetroBackDecal';
   mesh.rotation.y = Math.PI;
-  mesh.position.set(0, 0, -0.2188);
-  return mesh;
-}
-
-/**
- * White rear-shell panel filling the GLB's top-back opening (x ±0.498, y -0.146..0.99) with a
- * cartridge slot window for the top half of the cartridge (window x ±0.371, lip y 0.62).
- */
-function buildCartridgeSlotCoverMesh() {
-  const shape = new THREE.Shape();
-  const xo = 0.498, yo0 = -0.146, yo1 = 0.99, r = 0.04;
-  const xi = 0.371, yi = 0.62;
-  // Outer shell panel with rounded outer corners, traced as one U-shaped outline around the slot.
-  shape.moveTo(-xo + r, yo0);
-  shape.lineTo(xo - r, yo0);
-  shape.quadraticCurveTo(xo, yo0, xo, yo0 + r);
-  shape.lineTo(xo, yo1 - r);
-  shape.quadraticCurveTo(xo, yo1, xo - r, yo1);
-  shape.lineTo(xi, yo1);
-  shape.lineTo(xi, yi + 0.025);
-  shape.quadraticCurveTo(xi, yi, xi - 0.025, yi);
-  shape.lineTo(-xi + 0.025, yi);
-  shape.quadraticCurveTo(-xi, yi, -xi, yi + 0.025);
-  shape.lineTo(-xi, yo1);
-  shape.lineTo(-xo + r, yo1);
-  shape.quadraticCurveTo(-xo, yo1, -xo, yo1 - r);
-  shape.lineTo(-xo, yo0 + r);
-  shape.quadraticCurveTo(-xo, yo0, -xo + r, yo0);
-  shape.closePath();
-
-  const geo = new THREE.ShapeGeometry(shape, 24);
-  const mat = new THREE.MeshStandardMaterial({
-    color: SHELL_WHITE,
-    roughness: 0.34,
-    metalness: 0.05,
-    envMapIntensity: 0.9,
-    side: THREE.DoubleSide,
-    polygonOffset: true,
-    polygonOffsetFactor: -1,
-  });
-  const mesh = new THREE.Mesh(geo, mat);
-  mesh.name = 'ModRetroCartridgeSlotCover';
-  mesh.position.set(0, 0, -0.2172);
+  mesh.position.set(0, 0, -0.2146);
   return mesh;
 }
 
@@ -832,8 +773,6 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
 
     // Add crisp front faceplate decal (CHROMATIC + lavender bars + A/B/SELECT/START + corner stripes)
     modelRoot.add(buildFaceplateDecalMesh());
-    // White rear-shell panel around the cartridge bay, then black seams/recesses on top
-    modelRoot.add(buildCartridgeSlotCoverMesh());
     // Back shell details: battery cover seam, screw wells at real recesses, cartridge slot shadow
     modelRoot.add(buildBackDecalMesh());
 
