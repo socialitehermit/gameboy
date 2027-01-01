@@ -4,15 +4,20 @@ import {
   BTN_RIGHT, BTN_LEFT, BTN_UP, BTN_DOWN, BTN_A, BTN_B, BTN_SELECT, BTN_START,
   initIx, stepFrameIx, createAccountIx, closeAcctIx, transferSolIx,
   parseStateAccount, renderFbToRgba,
-  generateKeypair, importKeypairFromJwk, signLegacyTx, detectBrowserWallet,
-  setComputeUnitLimitIx,
-} from './solana_gb.js?v=10';
+  generateKeypair, importKeypairFromJwk, keypairFromSeed, signLegacyTx, detectBrowserWallet,
+  setComputeUnitLimitIx, concat,
+} from './solana_gb.js?v=11';
+import { loadWeb3 } from './web3_loader.js?v=1';
 import { GameBoy } from './gb.js?v=1';
 
 const REPO = 'https://github.com/socialitehermit/gameboy/blob/main/';
 const STORAGE_KP_KEY = 'leangb_solana_session_jwk_v1';
 const STORAGE_STATE_KEY = 'leangb_solana_state_jwk_v1';
+const STORAGE_WALLET_KEY = 'leangb_session_wallet_v1';
 const MAX_FEED_ROWS = 60;
+const SESSION_KEY_MESSAGE_PREFIX = 'hrmt.cc/gameboy session key v1';
+const NON_DETERMINISTIC_WALLET_MSG = "Your wallet signs non-deterministically, so this session can't be recovered after clearing browser data. Use Close & Reclaim before leaving.";
+const NO_WALLET_MSG = 'No Solana wallet extension found. This session wallet is stored only in this browser — clearing browser data loses it and any SOL sent to it. Send ~0.10 SOL to the session address above directly.';
 
 const CARTRIDGES = [
   { id: 'v2_pq', title: 'V2 PQ', fullTitle: 'V2 PQ (SIMD-0759)', tag: null, tagCls: '', mode: 'signer' },
@@ -139,6 +144,7 @@ let sessionKp = null;
 let stateKp = null;
 let liveSessionActive = false;
 let connectedWalletPubkey = null;
+let sessionNotice = '';
 let clusterShortLabel = 'Devnet';
 let clusterPrettyLabel = 'Solana Devnet';
 
@@ -275,6 +281,52 @@ function updateTxRow(row, { title, tag, tagCls, meta, txSig, progress }) {
   if (progress !== undefined) {
     const fill = row.querySelector('.tx-progress-fill');
     if (fill) fill.style.width = `${progress}%`;
+  }
+}
+
+const B58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+const B58_MAP = new Int16Array(128).fill(-1);
+for (let i = 0; i < B58_ALPHABET.length; i++) B58_MAP[B58_ALPHABET.charCodeAt(i)] = i;
+
+function decodeBase58(str) {
+  const bytes = [];
+  for (let i = 0; i < str.length; i++) {
+    const c = str.charCodeAt(i);
+    const val = c < 128 ? B58_MAP[c] : -1;
+    if (val < 0) throw new Error(`Invalid base58 character: ${str[i]}`);
+    let carry = val;
+    for (let j = 0; j < bytes.length; j++) {
+      carry += bytes[j] * 58;
+      bytes[j] = carry & 0xff;
+      carry >>= 8;
+    }
+    while (carry > 0) {
+      bytes.push(carry & 0xff);
+      carry >>= 8;
+    }
+  }
+  let zeros = 0;
+  while (zeros < str.length && str[zeros] === '1') zeros++;
+  const out = new Uint8Array(zeros + bytes.length);
+  for (let i = 0; i < bytes.length; i++) out[zeros + i] = bytes[bytes.length - 1 - i];
+  return out;
+}
+
+function normalizeWalletSignature(result) {
+  const sig = result instanceof Uint8Array ? result : result?.signature;
+  const bytes = sig instanceof Uint8Array ? sig : Array.isArray(sig) ? Uint8Array.from(sig) : null;
+  if (!bytes || bytes.length !== 64) {
+    throw new Error(`Wallet returned an invalid Ed25519 signature (${bytes ? bytes.length : 0} bytes; expected 64).`);
+  }
+  return bytes;
+}
+
+async function verifyWalletSignature(walletPubBytes, msgBytes, sigBytes) {
+  try {
+    const key = await crypto.subtle.importKey('raw', walletPubBytes, { name: 'Ed25519' }, false, ['verify']);
+    return await crypto.subtle.verify('Ed25519', key, sigBytes, msgBytes);
+  } catch (err) {
+    throw new Error(`Could not verify wallet signature: ${err?.message || err}`);
   }
 }
 
@@ -724,6 +776,8 @@ async function ensureSessionKeypairs() {
     if (!sessionKp) {
       sessionKp = await generateKeypair();
       localStorage.setItem(STORAGE_KP_KEY, JSON.stringify(sessionKp.jwk));
+      localStorage.removeItem(STORAGE_WALLET_KEY);
+      connectedWalletPubkey = null;
     }
   }
   if (!stateKp) {
@@ -736,6 +790,7 @@ async function ensureSessionKeypairs() {
       localStorage.setItem(STORAGE_STATE_KEY, JSON.stringify(stateKp.jwk));
     }
   }
+  if (!connectedWalletPubkey) connectedWalletPubkey = localStorage.getItem(STORAGE_WALLET_KEY);
   sessionPubkeyEl.textContent = sessionKp.pubkey;
 }
 
@@ -769,6 +824,11 @@ async function ensureOnChainStateAccount() {
 async function activateLiveSession() {
   try {
     busy = true;
+    const detected = detectBrowserWallet();
+    if (detected && !sessionKp && !localStorage.getItem(STORAGE_KP_KEY)) {
+      sessionMsg.textContent = `Connect ${detected.name} to derive your recoverable session wallet (2 signatures).`;
+      return;
+    }
     await ensureSessionKeypairs();
     const bal = await refreshSessionBalance();
     const rent = await rpc.getMinimumBalanceForRentExemption(STATE_SIZE);
@@ -784,7 +844,7 @@ async function activateLiveSession() {
     setModeSwitch('live');
     closeSessionBtn.hidden = false;
     sessionDrawer.hidden = true;
-    sessionMsg.textContent = '';
+    sessionMsg.textContent = sessionNotice;
 
     if (activeCart) await bootCurrentCartridgeOnChain();
   } catch (err) {
@@ -1439,9 +1499,27 @@ modeSwitchBtn.addEventListener('click', async () => {
     return;
   }
   try {
-    await ensureSessionKeypairs();
     const detected = detectBrowserWallet();
-    fundWalletBtn.textContent = detected ? `Fund 0.10 SOL via ${detected.name}` : 'Connect Solana Wallet';
+    const hasCachedKeys = Boolean(localStorage.getItem(STORAGE_KP_KEY) && localStorage.getItem(STORAGE_STATE_KEY));
+    if (detected && !hasCachedKeys) {
+      sessionPubkeyEl.textContent = 'connect wallet';
+      sessionBalanceEl.textContent = '0.0000 SOL';
+      sessionBalanceEl.className = 'tag';
+      fundWalletBtn.textContent = `Connect ${detected.name}`;
+      sessionMsg.textContent = `Connect ${detected.name} to derive your recoverable session wallet (2 signatures).`;
+      return;
+    }
+    await ensureSessionKeypairs();
+    fundWalletBtn.textContent = detected ? `Connect ${detected.name}` : 'Connect Solana Wallet';
+    if (!detected) {
+      sessionNotice = NO_WALLET_MSG;
+      sessionMsg.textContent = sessionNotice;
+    } else if (sessionNotice !== NON_DETERMINISTIC_WALLET_MSG) {
+      sessionNotice = '';
+      sessionMsg.textContent = localStorage.getItem(STORAGE_WALLET_KEY)
+        ? ''
+        : `Connect ${detected.name} to derive your recoverable session wallet (2 signatures).`;
+    }
     try { await refreshSessionBalance(); } catch { /* ignore */ }
   } catch (err) {
     sessionMsg.textContent = err.message || String(err);
@@ -1450,19 +1528,79 @@ modeSwitchBtn.addEventListener('click', async () => {
 
 fundWalletBtn.addEventListener('click', async () => {
   try {
-    await ensureSessionKeypairs();
     const detected = detectBrowserWallet();
     if (!detected) {
-      sessionMsg.textContent = 'No Solana wallet extension found. Fund the session address above directly.';
+      sessionNotice = NO_WALLET_MSG;
+      sessionMsg.textContent = sessionNotice;
       return;
     }
     sessionMsg.textContent = `Connecting to ${detected.name}…`;
     const resp = await detected.provider.connect();
-    const walletPk = resp.publicKey.toBase58();
-    connectedWalletPubkey = walletPk;
+    const walletPk = (resp?.publicKey ?? detected.provider.publicKey).toBase58();
+
+    // Never reuse cached session keys from a different wallet.
+    const cachedWallet = localStorage.getItem(STORAGE_WALLET_KEY);
+    if (cachedWallet && cachedWallet !== walletPk) {
+      sessionKp = null;
+      stateKp = null;
+      connectedWalletPubkey = null;
+      localStorage.removeItem(STORAGE_KP_KEY);
+      localStorage.removeItem(STORAGE_STATE_KEY);
+      localStorage.removeItem(STORAGE_WALLET_KEY);
+      sessionPubkeyEl.textContent = '—';
+    }
+
+    const msgBytes = new TextEncoder().encode(
+      `${SESSION_KEY_MESSAGE_PREFIX}\nwallet: ${walletPk}\nThis signature creates your game session wallet. It cannot move funds.`,
+    );
+    sessionMsg.textContent = `Approve signature 1 of 2 in ${detected.name} to derive your session keys…`;
+    const sigA = normalizeWalletSignature(await detected.provider.signMessage(msgBytes, 'utf8'));
+    sessionMsg.textContent = `Approve signature 2 of 2 in ${detected.name} to derive your session keys…`;
+    const sigB = normalizeWalletSignature(await detected.provider.signMessage(msgBytes, 'utf8'));
+
+    const walletPubBytes = decodeBase58(walletPk);
+    if (walletPubBytes.length !== 32) throw new Error('Wallet public key is not a valid 32-byte Ed25519 key.');
+    const [okA, okB] = await Promise.all([
+      verifyWalletSignature(walletPubBytes, msgBytes, sigA),
+      verifyWalletSignature(walletPubBytes, msgBytes, sigB),
+    ]);
+    if (!okA || !okB) throw new Error('Wallet signature failed Ed25519 verification. Session keys were not derived.');
+
+    let deterministic = true;
+    for (let i = 0; i < 64; i++) {
+      if (sigA[i] !== sigB[i]) { deterministic = false; break; }
+    }
+
+    if (deterministic) {
+      const enc = new TextEncoder();
+      const sessionSeed = new Uint8Array(await crypto.subtle.digest('SHA-256', concat(enc.encode('gb-session-v1'), sigA)));
+      const stateSeed = new Uint8Array(await crypto.subtle.digest('SHA-256', concat(enc.encode('gb-state-v1'), sigA)));
+      sessionKp = await keypairFromSeed(sessionSeed);
+      stateKp = await keypairFromSeed(stateSeed);
+      localStorage.setItem(STORAGE_KP_KEY, JSON.stringify(sessionKp.jwk));
+      localStorage.setItem(STORAGE_STATE_KEY, JSON.stringify(stateKp.jwk));
+      localStorage.setItem(STORAGE_WALLET_KEY, walletPk);
+      connectedWalletPubkey = walletPk;
+      sessionNotice = '';
+      sessionPubkeyEl.textContent = sessionKp.pubkey;
+    } else {
+      localStorage.removeItem(STORAGE_WALLET_KEY);
+      await ensureSessionKeypairs();
+      connectedWalletPubkey = walletPk;
+      sessionNotice = NON_DETERMINISTIC_WALLET_MSG;
+      sessionMsg.textContent = sessionNotice;
+    }
+
+    const rent = await rpc.getMinimumBalanceForRentExemption(STATE_SIZE);
+    const bal = await rpc.getBalance(sessionKp.pubkey);
+    const existing = await rpc.getAccountBytes(stateKp.pubkey);
+    if (existing || bal >= rent + 500_000) {
+      await activateLiveSession();
+      return;
+    }
 
     sessionMsg.textContent = `Approve 0.10 SOL transfer to session wallet in ${detected.name}…`;
-    const web3 = await import('https://esm.sh/@solana/web3.js@1.98.0');
+    const web3 = await loadWeb3();
     const bh = await rpc.getLatestBlockhash();
     const fromPub = new web3.PublicKey(walletPk);
     const toPub = new web3.PublicKey(sessionKp.pubkey);
@@ -1512,8 +1650,13 @@ closeSessionBtn.addEventListener('click', async () => {
       } catch { /* rent already reclaimed */ }
     }
     liveSessionActive = false;
-    stateKp = await generateKeypair();
-    localStorage.setItem(STORAGE_STATE_KEY, JSON.stringify(stateKp.jwk));
+    const derived = Boolean(connectedWalletPubkey && localStorage.getItem(STORAGE_WALLET_KEY) === connectedWalletPubkey);
+    if (!derived) {
+      stateKp = await generateKeypair();
+      localStorage.setItem(STORAGE_STATE_KEY, JSON.stringify(stateKp.jwk));
+    }
+    sessionNotice = '';
+    sessionMsg.textContent = '';
 
     setModeSwitch('sim');
     closeSessionBtn.hidden = true;
