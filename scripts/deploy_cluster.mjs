@@ -1,12 +1,18 @@
 #!/usr/bin/env node
 /**
- * Compact 2-ROM deployment for gameboy.so (sBPFv3) on Solana Devnet or Mainnet.
- * Exact rent figures from getMinimumBalanceForRentExemption:
- *   - 1x gameboy.so programdata (21,445 B = 21,400 B ELF + 45 B header -> 55,550,475 lamports = 0.055550 SOL;
- *     plus the 36 B program account at 422,300 lamports = 0.000422 SOL if not reused)
- *   - 1x 4-in-1 Signer RomAcct (32,768 B -> 84,707,200 lamports = 0.084707 SOL)
- *   - 1x Compact Space Invaders RomAcct (2,048 B -> 5,603,200 lamports = 0.005603 SOL)
- *   Total Mainnet rent: 0.145860 SOL (0.146282 SOL including the 36 B program account).
+ * Compact deployment for gameboy.so (sBPFv3) on Solana Devnet or Mainnet.
+ * Exact rent figures from getMinimumBalanceForRentExemption on mainnet-beta:
+ *   - 1x gameboy.so programdata (22,544 B ELF + 45 B header = 22,589 B -> 58,496,275 lamports = 0.058496275 SOL)
+ *   - 1x 36 B program account -> 422,300 lamports = 0.000422300 SOL
+ *   - 1x 4-in-1 Signer RomAcct (32,768 B -> 84,707,200 lamports = 0.084707200 SOL)
+ *   - 1x Tetris RomAcct (32,768 B -> 84,707,200 lamports = 0.084707200 SOL), only when DEPLOY_TETRIS=1
+ *   - temporary write-buffer (22,544 B ELF + 37 B header = 22,581 B -> 58,475,675 lamports = 0.058475675 SOL),
+ *     reclaimed when the deploy finishes
+ *   Locked total without Tetris: 143,625,775 lamports = 0.143625775 SOL
+ *   Locked total with Tetris:    228,332,975 lamports = 0.228332975 SOL
+ *   Peak wallet balance needed (locked + write-buffer + ~0.002 SOL fees):
+ *     without Tetris: 204,101,450 lamports = 0.204101450 SOL
+ *     with Tetris:    288,808,650 lamports = 0.288808650 SOL
  *
  * Optional env:
  *   CLUSTER              devnet (default) or mainnet-beta
@@ -15,10 +21,12 @@
  *   PAYER_PATH           funded deployer keypair JSON (required)
  *   PROGRAM_ID           reuse an already-deployed gameboy.so program ID
  *   DEPLOYMENT_OUT       output JSON path (default docs/deployment.json)
+ *   DEPLOY_TETRIS        set to 1 to also upload the 32 KB Tetris RomAcct (default: skipped)
  *   SIGNER_ROM_KEYPAIR   keypair JSON for the 4-in-1 Signer RomAcct (required on mainnet-beta;
  *                        auto-generated and saved with mode 600 on devnet if missing)
- *   TETRIS_ROM_KEYPAIR   keypair JSON for the 32 KB Tetris RomAcct (required on mainnet-beta;
- *                        auto-generated and saved with mode 600 on devnet if missing)
+ *   TETRIS_ROM_KEYPAIR   keypair JSON for the 32 KB Tetris RomAcct (only used with DEPLOY_TETRIS=1;
+ *                        required on mainnet-beta when DEPLOY_TETRIS=1; auto-generated and saved
+ *                        with mode 600 on devnet if missing)
  *   VANITY_PROGRAM_JSON  optional CreateAccountWithSeed vanity JSON (e.g. contract_GameBoy_hermit.json)
  *   VANITY_BASE_KEYPAIR  required with VANITY_PROGRAM_JSON (the base_pubkey signer keypair JSON)
  */
@@ -325,8 +333,10 @@ async function deployVanityProgram(vanityJsonPath, baseKeypairPath, soBytes) {
 }
 
 async function main() {
+  const deployTetris = process.env.DEPLOY_TETRIS === '1';
   if (CLUSTER === 'mainnet-beta') {
-    const missing = ['SIGNER_ROM_KEYPAIR', 'TETRIS_ROM_KEYPAIR'].filter((k) => !process.env[k]);
+    const required = ['SIGNER_ROM_KEYPAIR', ...(deployTetris ? ['TETRIS_ROM_KEYPAIR'] : [])];
+    const missing = required.filter((k) => !process.env[k]);
     if (missing.length) {
       throw new Error(`Refusing mainnet-beta deploy before spending anything: set ${missing.join(' and ')} to persistent keypair JSON paths so ROM rent stays reclaimable`);
     }
@@ -425,31 +435,33 @@ async function main() {
     };
   }
 
-  // 2. Upload 1x 32 KB Tetris (World) (Rev A) RomAcct — busy-wait VBlank IRQ game
-  const tetBytes = new Uint8Array(fs.readFileSync(path.join(ROMS_DIR, 'gb_tetris.gb')));
-  const tetSha = crypto.createHash('sha256').update(tetBytes).digest('hex');
-  const tetRomKp = await loadOrGenerateSigner(process.env.TETRIS_ROM_KEYPAIR, 'TETRIS_ROM_KEYPAIR');
-  const tetRent = await rpc.getMinimumBalanceForRentExemption(BigInt(tetBytes.length)).send();
-  console.log(`Uploading 32 KB Tetris ROM (${tetBytes.length} B, ${(Number(tetRent) / 1e9).toFixed(4)} SOL -> ${tetRomKp.address})...`);
-  await sendTx([createAccountIx(payer, tetRomKp, tetRent, tetBytes.length, progAddr)], { cuLimit: 100_000 });
-  await uploadRomPipelined(progAddr, tetRomKp, tetBytes);
+  // 2. Optionally upload 1x 32 KB Tetris (World) (Rev A) RomAcct — busy-wait VBlank IRQ game
+  if (deployTetris) {
+    const tetBytes = new Uint8Array(fs.readFileSync(path.join(ROMS_DIR, 'gb_tetris.gb')));
+    const tetSha = crypto.createHash('sha256').update(tetBytes).digest('hex');
+    const tetRomKp = await loadOrGenerateSigner(process.env.TETRIS_ROM_KEYPAIR, 'TETRIS_ROM_KEYPAIR');
+    const tetRent = await rpc.getMinimumBalanceForRentExemption(BigInt(tetBytes.length)).send();
+    console.log(`Uploading 32 KB Tetris ROM (${tetBytes.length} B, ${(Number(tetRent) / 1e9).toFixed(4)} SOL -> ${tetRomKp.address})...`);
+    await sendTx([createAccountIx(payer, tetRomKp, tetRent, tetBytes.length, progAddr)], { cuLimit: 100_000 });
+    await uploadRomPipelined(progAddr, tetRomKp, tetBytes);
 
-  const onChainTet = Buffer.from((await rpc.getAccountInfo(tetRomKp.address, { encoding: 'base64', commitment: 'confirmed' }).send()).value.data[0], 'base64');
-  if (crypto.createHash('sha256').update(onChainTet).digest('hex') !== tetSha) {
-    throw new Error('Tetris 32 KB ROM sha256 mismatch on-chain!');
+    const onChainTet = Buffer.from((await rpc.getAccountInfo(tetRomKp.address, { encoding: 'base64', commitment: 'confirmed' }).send()).value.data[0], 'base64');
+    if (crypto.createHash('sha256').update(onChainTet).digest('hex') !== tetSha) {
+      throw new Error('Tetris 32 KB ROM sha256 mismatch on-chain!');
+    }
+
+    const { bootCu: tetBootCu } = await simulateBoot(tetRomKp.address, 0, 'tetris 32KB');
+    console.log(`  [LIVE OK] tetris (32 KB)         | ${tetRomKp.address} | sim CU=${tetBootCu.toLocaleString()} | sha256 OK`);
+    romsOut.tetris = {
+      pubkey: String(tetRomKp.address),
+      file: 'gb_tetris.gb',
+      downloadFile: 'gb_tetris.gb',
+      bootJoy: 0,
+      size: tetBytes.length,
+      sha256: tetSha,
+      bootCu: tetBootCu,
+    };
   }
-
-  const { bootCu: tetBootCu } = await simulateBoot(tetRomKp.address, 0, 'tetris 32KB');
-  console.log(`  [LIVE OK] tetris (32 KB)         | ${tetRomKp.address} | sim CU=${tetBootCu.toLocaleString()} | sha256 OK`);
-  romsOut.tetris = {
-    pubkey: String(tetRomKp.address),
-    file: 'gb_tetris.gb',
-    downloadFile: 'gb_tetris.gb',
-    bootJoy: 0,
-    size: tetBytes.length,
-    sha256: tetSha,
-    bootCu: tetBootCu,
-  };
 
   // Security check: unsigned WriteRomChunk rejected
   const badWriteB64 = await buildSignedLegacyB64([
