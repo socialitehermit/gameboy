@@ -135,7 +135,7 @@ let signingRowEl = null;
 let demoKeyRunning = false;
 let scrubStripToken = 0;
 
-// Continuous Space Invaders play state
+// Continuous game loop state
 let heldGameMask = 0;
 let tapGameMask = 0;
 let gameLoopActive = false;
@@ -1405,7 +1405,7 @@ function renderProofsList(filter = 'All') {
     row.innerHTML =
       `<div class="proof-row-top">` +
         `<code class="proof-name">${name}</code>` +
-        `<a class="proof-file" href="${REPO}${file}" target="_blank" rel="noopener">${shortProofFile(file)} ↗</a>` +
+        `<a class="proof-file" href="${REPO}${file}" target="_blank" rel="noopener noreferrer">${shortProofFile(file)} ↗</a>` +
       `</div>` +
       `<div class="proof-desc">${desc}</div>`;
     proofsList.appendChild(row);

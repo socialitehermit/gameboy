@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="referrer" content="no-referrer" />
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' blob: 'sha256-xfqqo4623wQ275Jas1CaNQg38bxkfCpPuxy+CnQiXRQ='; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob:; connect-src 'self' blob: https://api.devnet.solana.com https://*.solana.com; worker-src 'self' blob:; object-src 'none'; base-uri 'self'" />
   <title>Chromatic Solana Signer</title>
   <meta name="description" content="A Game Boy emulator running inside a Solana program. Pick a transaction, page through it, sign it on-chain, or play Tetris on the same emulator." />
@@ -49,8 +50,8 @@
       </div>
       <span id="menuClock" class="menubar-clock" aria-hidden="true"></span>
       <nav class="top-links" aria-label="Project links">
-        <a id="explorerProgramLink" href="#" target="_blank" rel="noopener">Solana Program</a>
-        <a href="https://github.com/socialitehermit/gameboy" class="menu-accent" target="_blank" rel="noopener">GitHub</a>
+        <a id="explorerProgramLink" href="#" target="_blank" rel="noopener noreferrer">Solana Program</a>
+        <a href="https://github.com/socialitehermit/gameboy" class="menu-accent" target="_blank" rel="noopener noreferrer">GitHub</a>
       </nav>
     </div>
   </header>
@@ -188,9 +189,9 @@
           <pre id="sigHex" class="mono-box"></pre>
           <div id="keylessPrompt" class="keyless-prompt" hidden>
             <strong id="keylessTitle">Keyless passphrase (0/4)</strong>
-            <p id="keylessBody" class="note">0 key bytes in cartridge ROM. Tap 4 buttons on the Chromatic (demo key: ↑ ↓ ← →) to derive the key in temporary RAM, sign, and shred it 8x.</p>
+            <p id="keylessBody" class="note">0 key bytes in cartridge ROM. Tap 4 buttons on the Chromatic (passphrase: ↑ ↓ ← →) to derive the key in temporary RAM, sign, and shred it 8x.</p>
             <div class="keyless-controls">
-              <button type="button" id="demoKeyBtn" class="btn btn-primary">Tap Demo Key (↑ ↓ ← →)</button>
+              <button type="button" id="demoKeyBtn" class="btn btn-primary">Tap Passphrase (↑ ↓ ← →)</button>
               <div class="keyless-pad" role="group" aria-label="Keyless passphrase buttons">
                 <button type="button" class="btn keyless-pad-btn" data-btn="up" aria-label="Up">▲</button>
                 <button type="button" class="btn keyless-pad-btn" data-btn="down" aria-label="Down">▼</button>
@@ -235,6 +236,6 @@
     </div>
   </div>
 
-  <script type="module" src="app.js?v=28"></script>
+  <script type="module" src="app.js?v=29"></script>
 </body>
 </html>

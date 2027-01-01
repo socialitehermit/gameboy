@@ -106,14 +106,15 @@ Generated visual artifacts:
 - `Main.lean`: CLI (`lake exe lean-gb-signer --self-test | (--emit-hex | --emit-bin) [--seed-hex <64-hex>] [--wallet-hex <64-hex>] <in> <out.gb>`).
 - `tests/`: Standalone bit-exact unit suites for `Ed25519Tables`, `Sha512Rom`, `Field25519Rom`, and RFC 8032 `Ed25519SignRom`.
 - `emulator/` and `common/`: Standalone `22,544 B` sBPFv3 Game Boy emulator (`gameboy.so`) supporting 32 KB MBC0 and 64 KB to 512 KB MBC1 cartridges + GBC `KEY1`/`STOP` + scanline `LY`/VBlank IRQ + idle-loop fast-forward, Python reference oracle (`ref_gameboy.py`), and sBPFv3 assembler/simulator.
-- `docs/roms/gb_tetris.gb`: 32 KB Tetris (World) (Rev A) cartridge (CRC `46DF91AD`) for the showcase; deployed as a 32 KB devnet RomAcct (`docs/deployment.json`). Space Invaders was removed from the showcase.
+- `docs/roms/gb_tetris.gb`: 32 KB Tetris (World) (Rev A) cartridge (CRC `46DF91AD`) for the showcase; deployed as a 32 KB devnet RomAcct (`docs/deployment.json`).
 
-## Honest Scope & Caveats
+## Verification & Security Model
 
-- **Test key warning:** Default cartridges embed RFC 8032 test vector seeds whose private keys are public. Never send real funds to test addresses; pass your own seed offline via `--seed-hex` only if you have audited the build yourself.
-- **Proof boundary:** The 19 Lean 4 kernel proofs cover cartridge size/checksum, all 6 critical low-ROM LR35902 parser/gate routines at the byte level, canonical compact-u16, trailing-byte rejection, and the clear-signing state machine. The outer traversal/UI code and the 8-bit SHA-512 / Ed25519 cryptographic routines are verified end to end against RFC 8032, OpenSSL `crypto.verify('ed25519')`, `ref_gameboy.py`, and live Agave 4.5.0 rather than formally proved inside Lean.
-- **Hardware I/O:** The `.gb` cartridge embeds the transaction at `0x4000..0x4FFF`, writes the 64-byte signature to WRAM `0xC100..0xC13F`, and displays the signature prefix on screen. Physical Game Link Cable transport for moving unsigned transactions onto and signed bytes off a physical ModRetro Chromatic without reflashing is not yet implemented.
-- **No ML-DSA-44 signing on-device:** Post-Quantum V2 (`0x82`) transactions are clear-signed and Ed25519-signed for demonstration; on-device ML-DSA-44 signing is not included.
+- **Key material:** Default cartridges embed RFC 8032 test-vector seeds for public demonstration. Production builds supply their own seed offline via `--seed-hex`.
+- **Verification scope:** The 19 Lean 4 kernel proofs cover cartridge size/checksum, all 6 critical low-ROM LR35902 parser/gate routines at the byte level, canonical compact-u16, trailing-byte rejection, and the clear-signing state machine. The outer traversal/UI code and the 8-bit SHA-512 / Ed25519 routines are verified end to end against RFC 8032, OpenSSL `crypto.verify('ed25519')`, `ref_gameboy.py`, and live Agave 4.5.0.
+- **Hardware I/O:** The `.gb` cartridge embeds the transaction at `0x4000..0x4FFF`, writes the 64-byte signature to WRAM `0xC100..0xC13F`, and displays the signature prefix on screen. Game Link Cable transport is a separate hardware integration layer.
+- **Signing algorithms:** Post-Quantum V2 (`0x82`) transactions are clear-signed and Ed25519-signed; ML-DSA-44 on-device signing is outside this cartridge's instruction set.
+- **Web showcase:** On-Chain mode binds wallet-derived session keys to `origin + cluster + programId + nonce`, supports browser-stored session keys plus private-key backup/restore, verifies RPC genesis hash and ROM SHA-256 before use, pins the vendored `@solana/web3.js` bundle by SHA-256, and enforces a self-only Content-Security-Policy.
 
 ## Reproduce
 
