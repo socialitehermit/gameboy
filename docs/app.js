@@ -17,11 +17,8 @@ const MAX_FEED_ROWS = 60;
 const ARCADE_STORAGE_TOKEN_KEY = 'leangb_arcade_token_v1';
 const ARCADE_SPONSOR_PUBKEY = 'Competes2zprAMzXTGK5m8UG7pC9Cx5pGUJTfHgUNhcA';
 const ARCADE_TOKEN_RE = /^[0-9a-f]{64}$/;
-const ARCADE_SIGN_PER_IX_SAFE = 43_000;
-const ARCADE_SIGN_PER_IX_FAST = 56_000;
 const ARCADE_DEFAULT_LAMPORTS_PER_CREDIT = 5000;
 const ARCADE_TXS_PER_TOPUP = 2000;
-const ARCADE_MAX_SIGN_BURST = 8;
 
 function arcadeTokenFromStorage(storage, cryptoObj) {
   let stored = null;
@@ -110,26 +107,6 @@ function buildArcadeFrameBatch({ joypadMask = 0, framesPerTx = 1, maxInsns = 170
     });
   }
   return frames;
-}
-
-function arcadeSignPerIxInsns(landedInsns, queuedMaxEnd) {
-  if (landedInsns >= 1_450_000 && queuedMaxEnd + 112_256 <= 16_000_000) return ARCADE_SIGN_PER_IX_FAST;
-  return ARCADE_SIGN_PER_IX_SAFE;
-}
-
-function buildArcadeSignBurst({ landedInsns = 0, queuedInsns = 0, nonce = 1, targetInsns = 17_550_000, maxBurst = ARCADE_MAX_SIGN_BURST } = {}) {
-  let queuedEnd = landedInsns + queuedInsns;
-  const items = [];
-  let burstInsns = 0;
-  for (let i = 0; i < maxBurst && queuedEnd < targetInsns; i++) {
-    const perIx = arcadeSignPerIxInsns(landedInsns, queuedEnd);
-    const ix0Insns = perIx + ((nonce + i) & 0xff);
-    items.push({ ix0Insns, ix1Insns: perIx });
-    const txInsns = ix0Insns + perIx;
-    burstInsns += txInsns;
-    queuedEnd += txInsns;
-  }
-  return { items, nextNonce: nonce + items.length, burstInsns };
 }
 // ARCADE_PURE_HELPERS_END
 
@@ -603,7 +580,7 @@ function drawHomeScreen() {
 
   ctx.fillStyle = '#8b84aa';
   ctx.font = '500 14px "IBM Plex Mono", monospace';
-  ctx.fillText('LIVE ON SOLANA ONCE LOADED', w / 2, 404);
+  ctx.fillText('SIMULATED ON 8-BIT LR35902 CPU', w / 2, 404);
 
   if (viewer) viewer.updateScreen();
 }
@@ -1067,7 +1044,7 @@ function updateDockCabinetsBadge() {
 function updateTetrisLiveMetrics(tetris) {
   if (tetris && typeof tetris === 'object') {
     tetrisLastMetrics = {
-      score: Number(tetris.score || 0),
+      score: Math.max(Number(tetris.runBestScore || 0), Number(tetris.score || 0)),
       lines: Number(tetris.lines || 0),
       level: Number(tetris.level || 1),
     };
@@ -1266,7 +1243,7 @@ function handleArcadeNeedTopup(message) {
 }
 
 function handleArcadeGameOver(tetris, sig) {
-  const score = Number(tetris?.score || 0);
+  const score = Math.max(Number(tetris?.runBestScore || 0), Number(tetris?.score || 0));
   const lines = Number(tetris?.lines || 0);
   const level = Number(tetris?.level || 1);
   stopGameLoop();

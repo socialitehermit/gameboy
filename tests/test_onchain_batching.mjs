@@ -197,7 +197,7 @@ try {
   assert(start !== -1 && end > start, 'arcade pure helper markers present in docs/app.js');
   const block = appSource.slice(appSource.indexOf('\n', start) + 1, end);
   const helpers = new Function(
-    `${block}\nreturn { ARCADE_STORAGE_TOKEN_KEY, ARCADE_SPONSOR_PUBKEY, ARCADE_NAME_STORAGE_KEY, ARCADE_NAME_MAX, ARCADE_NAME_REQUIRED_MSG, ARCADE_COMPETE_NAME, arcadeTokenFromStorage, arcadeApiHeaders, arcadeCleanName, arcadeNameValid, arcadeAllowanceLabel, arcadeCabinetLabel, arcadeBestLabel, arcadeTopupSummary, arcadeViewFromLocation, arcadeRecoverMessage, arcadeTopupLamports, arcadeNeedsTopup, buildArcadeFrameBatch, buildArcadeSignBurst };`,
+    `${block}\nreturn { ARCADE_STORAGE_TOKEN_KEY, ARCADE_SPONSOR_PUBKEY, ARCADE_NAME_STORAGE_KEY, ARCADE_NAME_MAX, ARCADE_NAME_REQUIRED_MSG, ARCADE_COMPETE_NAME, arcadeTokenFromStorage, arcadeApiHeaders, arcadeCleanName, arcadeNameValid, arcadeAllowanceLabel, arcadeCabinetLabel, arcadeBestLabel, arcadeTopupSummary, arcadeViewFromLocation, arcadeRecoverMessage, arcadeTopupLamports, arcadeNeedsTopup, buildArcadeFrameBatch };`,
   )();
   assert(helpers.ARCADE_STORAGE_TOKEN_KEY === 'leangb_arcade_token_v1', 'arcade token storage key');
   assert(helpers.ARCADE_SPONSOR_PUBKEY === 'Competes2zprAMzXTGK5m8UG7pC9Cx5pGUJTfHgUNhcA', 'sponsor pubkey');
@@ -282,23 +282,6 @@ try {
   assert(batch.every((f) => f.joypadMask === 0x15 && f.maxInsns === 17000), 'frame batch preserves mask/maxInsns');
   assert(batch.slice(0, -1).every((f) => f.renderPpu === 0) && batch[13].renderPpu === 1, 'renderPpu only on final frame');
   assert(helpers.buildArcadeFrameBatch({ framesPerTx: 0 }).length === 1, 'minimum 1 frame per request');
-
-  // Sign burst: up to 8 2-ix txs per burst, nonce-staggered, 43k/56k per-ix ramp.
-  const burst = helpers.buildArcadeSignBurst({ landedInsns: 0, queuedInsns: 0, nonce: 1, targetInsns: 17_550_000 });
-  assert(burst.items.length === 8, `burst length ${burst.items.length}`);
-  assert(burst.nextNonce === 9, `nextNonce ${burst.nextNonce}`);
-  for (let i = 0; i < burst.items.length; i++) {
-    assert(burst.items[i].ix1Insns === 43_000, `ix1Insns ${burst.items[i].ix1Insns}`);
-    assert(burst.items[i].ix0Insns === 43_000 + ((1 + i) & 0xff), `ix0Insns nonce stagger ${burst.items[i].ix0Insns}`);
-  }
-  const fastBurst = helpers.buildArcadeSignBurst({ landedInsns: 1_500_000, queuedInsns: 0, nonce: 1, targetInsns: 17_550_000, maxBurst: 1 });
-  assert(fastBurst.items[0].ix1Insns === 56_000 && fastBurst.items[0].ix0Insns === 56_001, 'fast per-ix ramp');
-  const capped = helpers.buildArcadeSignBurst({ landedInsns: 17_540_000, queuedInsns: 0, nonce: 1, targetInsns: 17_550_000 });
-  assert(capped.items.length === 1 && capped.items[0].ix1Insns === 43_000, `target cap burst length ${capped.items.length}`);
-  const done = helpers.buildArcadeSignBurst({ landedInsns: 17_550_000, queuedInsns: 0, nonce: 1, targetInsns: 17_550_000 });
-  assert(done.items.length === 0 && done.burstInsns === 0, 'no burst once target reached');
-  const queued = helpers.buildArcadeSignBurst({ landedInsns: 0, queuedInsns: 700_000, nonce: 1, targetInsns: 17_550_000, maxBurst: 8 });
-  assert(queued.items.length === 8, 'queued insns accounted in burst window');
 }
 
 // (e) Two-view page structure: Signatures simulation + Tetris Mainnet arcade,
@@ -317,7 +300,7 @@ try {
   assert(html.includes('id="tetrisNameInput"') && html.includes('maxlength="16"') && html.includes('placeholder="Enter your name (1–16 chars)"'), 'required leaderboard name input present');
   assert(html.includes('id="startTetrisRunBtn"') && html.includes('id="leaveCabinetBtn"'), 'start and leave cabinet buttons present');
   assert(html.includes('id="dockCabinetsBadge"') && html.includes('id="leaderboardRows"') && html.includes('id="refreshLeaderboardBtn"'), 'dock cabinet badge and integrated leaderboard present');
-  assert(html.includes('style.css?v=29') && html.includes('app.js?v=53'), 'cache busters bumped');
+  assert(html.includes('style.css?v=30') && html.includes('app.js?v=53'), 'cache busters bumped');
   assert(html.includes('Competes2zprAMzXTGK5m8UG7pC9Cx5pGUJTfHgUNhcA'), 'full 44-char sponsor address preserved');
   assert(html.includes('Compete…') && !html.includes(badShort), 'index.html uses Compete… shorthand only');
 

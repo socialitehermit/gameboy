@@ -150,6 +150,9 @@ a:hover { color: var(--aqua-lo); }
 
 .col-left { padding-top: 20px; }
 .col-right { padding-top: 64px; }
+@media (min-width: 1041px) {
+  #tetrisLeftCol { padding-top: 64px; }
+}
 
 .col-left[hidden],
 .col-right[hidden] { display: none; }
