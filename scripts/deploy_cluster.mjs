@@ -306,18 +306,27 @@ async function uploadRomPipelined(progAddr, romSigner, romBytes) {
 
 async function deployVanityProgram(vanityJsonPath, baseKeypairPath, soBytes) {
   const meta = JSON.parse(fs.readFileSync(vanityJsonPath, 'utf8'));
-  const baseSigner = await createKeyPairSignerFromBytes(new Uint8Array(JSON.parse(fs.readFileSync(baseKeypairPath, 'utf8'))));
+  let baseSigner = await createKeyPairSignerFromBytes(new Uint8Array(JSON.parse(fs.readFileSync(baseKeypairPath, 'utf8'))));
+  // The Solana signers kit rejects two distinct signer instances for the same address
+  // (e.g. PAYER_PATH === VANITY_BASE_KEYPAIR); reuse the payer instance in that case.
+  if (baseSigner.address === payer.address) baseSigner = payer;
   const progAddr = address(meta.program_id);
-  console.log(`Writing ELF buffer for vanity program ${progAddr}...`);
-  const bufOut = execFileSync(SOLANA_BIN, [
-    'program', 'write-buffer', SO_PATH,
-    '--url', RPC_URL,
-    '--keypair', PAYER_PATH,
-    '--commitment', 'confirmed',
-    '--output', 'json',
-  ], { encoding: 'utf8' });
-  const bufferAddr = address(JSON.parse(bufOut).buffer);
-  console.log(`  buffer: ${bufferAddr}`);
+  let bufferAddr;
+  if (process.env.REUSE_BUFFER) {
+    bufferAddr = address(process.env.REUSE_BUFFER);
+    console.log(`Reusing ELF buffer: ${bufferAddr}`);
+  } else {
+    console.log(`Writing ELF buffer for vanity program ${progAddr}...`);
+    const bufOut = execFileSync(SOLANA_BIN, [
+      'program', 'write-buffer', SO_PATH,
+      '--url', RPC_URL,
+      '--keypair', PAYER_PATH,
+      '--commitment', 'confirmed',
+      '--output', 'json',
+    ], { encoding: 'utf8' });
+    bufferAddr = address(JSON.parse(bufOut).buffer);
+    console.log(`  buffer: ${bufferAddr}`);
+  }
   const [programDataAddr] = await getProgramDerivedAddress({
     programAddress: BPF_LOADER_UPGRADEABLE,
     seeds: [addrEnc.encode(progAddr)],
