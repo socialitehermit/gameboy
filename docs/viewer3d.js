@@ -59,7 +59,7 @@ const CART_HEIGHT = 0.94;
 const SLOT_Z = -0.12;
 const DESCENT_START_Y = 2.85;
 const MOUTH_Y = 1.56;
-const SEATED_Y = 0.62;
+const SEATED_Y = 0.55;
 const CARD_ART_FILL = 0.725;
 // Extra canvas space above the normal Chromatic view so the inserted cartridge can protrude
 // above the console's top edge without being clipped by the stage box.
@@ -411,25 +411,47 @@ function buildBackDecalMesh() {
   // Canvas units are 1000 px per model unit vertically; scale stroke widths accordingly.
   const u = (v) => v * 1000;
 
-  // Cartridge bay cutout: leave the opening clear, draw dark gap/shadow around the cartridge.
-  g.save();
-  const bayHalfW = 0.385;
-  const bayBottomY = 0.145;
-  // Soft contact shadow under the cartridge's bottom lip.
-  const shadow = g.createLinearGradient(0, my(bayBottomY), 0, my(bayBottomY - 0.10));
-  shadow.addColorStop(0, 'rgba(18,20,28,0.62)');
-  shadow.addColorStop(0.5, 'rgba(18,20,28,0.26)');
-  shadow.addColorStop(1, 'rgba(18,20,28,0)');
-  g.fillStyle = shadow;
-  g.fillRect(mx(-bayHalfW - 0.005), my(bayBottomY), u(bayHalfW * 2 + 0.01), u(0.10));
-  // Dark inner rim along the bay sides.
-  g.fillStyle = 'rgba(20,22,30,0.55)';
-  g.fillRect(mx(-bayHalfW - 0.022), my(1.0), u(0.022), u(1.0 - bayBottomY));
-  g.fillRect(mx(bayHalfW), my(1.0), u(0.022), u(1.0 - bayBottomY));
-  g.fillStyle = 'rgba(20,22,30,0.30)';
-  g.fillRect(mx(-bayHalfW - 0.042), my(1.0), u(0.018), u(1.0 - bayBottomY - 0.08));
-  g.fillRect(mx(bayHalfW + 0.024), my(1.0), u(0.018), u(1.0 - bayBottomY - 0.08));
-  g.restore();
+  // Cartridge slot cover housing: dark seams around the white bezel and the window opening,
+  // plus a contact shadow cast by the slot lip onto the visible cartridge edge.
+  const slotOuter = { x0: -0.475, x1: 0.475, y0: 0.055, y1: 1.05, r: 0.05 };
+  const slotHole = { x0: -0.371, x1: 0.371, y0: 0.785, y1: 1.005, r: 0.02 };
+  const roundRect = (r, inset = 0) => {
+    const x0 = r.x0 + inset, x1 = r.x1 - inset, y0 = r.y0 + inset, y1 = r.y1 - inset, rr = Math.max(0.005, r.r - inset);
+    g.beginPath();
+    g.moveTo(mx(x0 + rr), my(y1));
+    g.arcTo(mx(x1), my(y1), mx(x1), my(y1 - rr), u(rr));
+    g.lineTo(mx(x1), my(y0 + rr));
+    g.arcTo(mx(x1), my(y0), mx(x1 - rr), my(y0), u(rr));
+    g.lineTo(mx(x0 + rr), my(y0));
+    g.arcTo(mx(x0), my(y0), mx(x0), my(y0 + rr), u(rr));
+    g.lineTo(mx(x0), my(y1 - rr));
+    g.arcTo(mx(x0), my(y1), mx(x0 + rr), my(y1), u(rr));
+    g.closePath();
+  };
+  // Window opening rim shadow (the cover itself blends into the white shell; only the slot bezel
+  // and its inner reveal are dark).
+  g.strokeStyle = 'rgba(14,16,22,0.72)';
+  g.lineWidth = u(0.008);
+  roundRect(slotHole, 0); g.stroke();
+  g.strokeStyle = 'rgba(255,255,255,0.35)';
+  g.lineWidth = u(0.002);
+  roundRect(slotHole, -0.007); g.stroke();
+  // Contact shadow from the slot lip onto the cartridge's visible bottom edge.
+  const lipShadow = g.createLinearGradient(0, my(slotHole.y0), 0, my(slotHole.y0 + 0.085));
+  lipShadow.addColorStop(0, 'rgba(10,12,18,0.62)');
+  lipShadow.addColorStop(0.5, 'rgba(10,12,18,0.22)');
+  lipShadow.addColorStop(1, 'rgba(10,12,18,0)');
+  g.fillStyle = lipShadow;
+  g.fillRect(mx(slotHole.x0 + 0.006), my(slotHole.y0 + 0.085), u(slotHole.x1 - slotHole.x0 - 0.012), u(0.085));
+  // Inner side shadows along window edges.
+  const sideShadowL = g.createLinearGradient(mx(slotHole.x0), 0, mx(slotHole.x0 + 0.03), 0);
+  sideShadowL.addColorStop(0, 'rgba(10,12,18,0.5)'); sideShadowL.addColorStop(1, 'rgba(10,12,18,0)');
+  g.fillStyle = sideShadowL;
+  g.fillRect(mx(slotHole.x0 + 0.004), my(slotHole.y1 - 0.005), u(0.03), u(slotHole.y1 - slotHole.y0 - 0.01));
+  const sideShadowR = g.createLinearGradient(mx(slotHole.x1), 0, mx(slotHole.x1 - 0.03), 0);
+  sideShadowR.addColorStop(0, 'rgba(10,12,18,0.5)'); sideShadowR.addColorStop(1, 'rgba(10,12,18,0)');
+  g.fillStyle = sideShadowR;
+  g.fillRect(mx(slotHole.x1 - 0.034), my(slotHole.y1 - 0.005), u(0.03), u(slotHole.y1 - slotHole.y0 - 0.01));
 
   // Battery cover panel seam (lower back).
   const bx0 = -0.43, bx1 = 0.43, by0 = -0.84, by1 = -0.06;
@@ -525,7 +547,49 @@ function buildBackDecalMesh() {
   const mesh = new THREE.Mesh(geo, mat);
   mesh.name = 'ModRetroBackDecal';
   mesh.rotation.y = Math.PI;
-  mesh.position.set(0, 0, -0.2162);
+  mesh.position.set(0, 0, -0.2186);
+  return mesh;
+}
+
+/**
+ * White cartridge-slot cover bezel on the Chromatic back: wraps the cartridge opening on all four
+ * sides and covers the lower ~3/4 of the cartridge's back face, leaving the top quarter visible
+ * through a recessed window (matching the physical cartridge slot).
+ */
+function buildCartridgeSlotCoverMesh() {
+  const shape = new THREE.Shape();
+  const addRoundRect = (path, x0, y0, x1, y1, r) => {
+    path.moveTo(x0 + r, y0);
+    path.lineTo(x1 - r, y0);
+    path.quadraticCurveTo(x1, y0, x1, y0 + r);
+    path.lineTo(x1, y1 - r);
+    path.quadraticCurveTo(x1, y1, x1 - r, y1);
+    path.lineTo(x0 + r, y1);
+    path.quadraticCurveTo(x0, y1, x0, y1 - r);
+    path.lineTo(x0, y0 + r);
+    path.quadraticCurveTo(x0, y0, x0 + r, y0);
+    path.closePath();
+  };
+  addRoundRect(shape, -0.475, 0.055, 0.475, 1.05, 0.05);
+  const hole = new THREE.Path();
+  addRoundRect(hole, -0.371, 0.785, 0.371, 1.005, 0.02);
+  shape.holes.push(hole);
+
+  const geo = new THREE.ShapeGeometry(shape, 24);
+  const mat = new THREE.MeshStandardMaterial({
+    color: SHELL_WHITE,
+    roughness: 0.34,
+    metalness: 0.05,
+    envMapIntensity: 0.95,
+    side: THREE.DoubleSide,
+    polygonOffset: true,
+    polygonOffsetFactor: -1,
+  });
+  // Blend lighting with the surrounding shell (no heavy specular edge).
+  mat.envMapIntensity = 0.9;
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.name = 'ModRetroCartridgeSlotCover';
+  mesh.position.set(0, 0, -0.2172);
   return mesh;
 }
 
@@ -801,6 +865,8 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
 
     // Add crisp front faceplate decal (CHROMATIC + lavender bars + A/B/SELECT/START + corner stripes)
     modelRoot.add(buildFaceplateDecalMesh());
+    // White cartridge-slot cover bezel: covers ~3/4 of cartridge back and frames it on all 4 sides
+    modelRoot.add(buildCartridgeSlotCoverMesh());
     // Back shell details: battery cover seam, screws, cartridge bay shadow and ports
     modelRoot.add(buildBackDecalMesh());
 
