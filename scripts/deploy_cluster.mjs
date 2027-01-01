@@ -5,7 +5,7 @@
  *   - 1x gameboy.so programdata (22,544 B ELF + 45 B header = 22,589 B -> 58,496,275 lamports = 0.058496275 SOL)
  *   - 1x 36 B program account -> 422,300 lamports = 0.000422300 SOL
  *   - 1x 4-in-1 Signer RomAcct (32,768 B -> 84,707,200 lamports = 0.084707200 SOL)
- *   - 1x Tetris RomAcct (32,768 B -> 84,707,200 lamports = 0.084707200 SOL), only when DEPLOY_TETRIS=1
+ *   - 1x Tetris RomAcct (32,768 B -> 84,707,200 lamports = 0.084707200 SOL), uploaded by default (skip with DEPLOY_TETRIS=0)
  *   - temporary write-buffer (22,544 B ELF + 37 B header = 22,581 B -> 58,475,675 lamports = 0.058475675 SOL),
  *     reclaimed when the deploy finishes
  *   Locked total without Tetris: 143,625,775 lamports = 0.143625775 SOL
@@ -21,12 +21,11 @@
  *   PAYER_PATH           funded deployer keypair JSON (required)
  *   PROGRAM_ID           reuse an already-deployed gameboy.so program ID
  *   DEPLOYMENT_OUT       output JSON path (default docs/deployment.json)
- *   DEPLOY_TETRIS        set to 1 to also upload the 32 KB Tetris RomAcct (default: skipped)
+ *   DEPLOY_TETRIS        set to 0 to skip the 32 KB Tetris RomAcct (default: uploaded)
  *   SIGNER_ROM_KEYPAIR   keypair JSON for the 4-in-1 Signer RomAcct (required on mainnet-beta;
  *                        auto-generated and saved with mode 600 on devnet if missing)
- *   TETRIS_ROM_KEYPAIR   keypair JSON for the 32 KB Tetris RomAcct (only used with DEPLOY_TETRIS=1;
- *                        required on mainnet-beta when DEPLOY_TETRIS=1; auto-generated and saved
- *                        with mode 600 on devnet if missing)
+ *   TETRIS_ROM_KEYPAIR   keypair JSON for the 32 KB Tetris RomAcct (used unless DEPLOY_TETRIS=0;
+ *                        required on mainnet-beta; auto-generated and saved with mode 600 on devnet if missing)
  *   VANITY_PROGRAM_JSON  optional CreateAccountWithSeed vanity JSON (e.g. contract_GameBoy_hermit.json)
  *   VANITY_BASE_KEYPAIR  required with VANITY_PROGRAM_JSON (the base_pubkey signer keypair JSON)
  */
@@ -333,7 +332,7 @@ async function deployVanityProgram(vanityJsonPath, baseKeypairPath, soBytes) {
 }
 
 async function main() {
-  const deployTetris = process.env.DEPLOY_TETRIS === '1';
+  const deployTetris = process.env.DEPLOY_TETRIS !== '0';
   if (CLUSTER === 'mainnet-beta') {
     const required = ['SIGNER_ROM_KEYPAIR', ...(deployTetris ? ['TETRIS_ROM_KEYPAIR'] : [])];
     const missing = required.filter((k) => !process.env[k]);
