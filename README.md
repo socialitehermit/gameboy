@@ -1,8 +1,8 @@
 # lean-gb-signer
 
-Hardware wallets routinely ask users to blind-sign multi-instruction Solana transactions because parsing variable-length Legacy, V0 Address Lookup Table (ALT), V1, and Post-Quantum V2 messages on constrained devices is error-prone. `lean-gb-signer` is a pure Lean 4 (`v4.37.1`, standard library only, zero external packages) compiler that emits standalone **32 KB MBC0** Nintendo Game Boy / ModRetro Chromatic (`.gb`) hardware-wallet cartridges with full multi-instruction clear-signing, **19 pure-kernel Lean 4 proofs**, and **clean-room 8-bit Sharp LR35902 RFC 8032 Ed25519 + SHA-512 signing** right inside the Game Boy CPU.
+Hardware wallets routinely ask users to blind-sign multi-instruction Solana transactions because parsing variable-length Legacy, V0 Address Lookup Table (ALT), V1, and Post-Quantum V2 messages on constrained devices is error-prone. `lean-gb-signer` is a pure Lean 4 (`v4.37.1`, standard library only, zero external packages) compiler that emits standalone **32 KB MBC0** Nintendo Game Boy / ModRetro Chromatic (`.gb`) hardware-wallet cartridges with full multi-instruction clear-signing, **26 pure-kernel Lean 4 proofs**, and **clean-room 8-bit Sharp LR35902 RFC 8032 Ed25519 + SHA-512 signing** right inside the Game Boy CPU.
 
-Live interactive showcase: **https://gameboy.hrmt.cc/**
+Live deployment: Solana mainnet-beta program `GameBoyCabB2d46jYHJtLF9njCQjzHFNd2KDZzEXBTwv`, with the interactive showcase at **https://gameboy.hrmt.cc/**. Deployed ROM accounts (`docs/deployment.json`): the 4-in-1 keyless signer cartridge `docs/roms/signer_multi4.gb` at `7Z2z8t2yrFxNrEB9kvrf1EJJRFT2LxpvDiMghsw7mmro` (slots `v2_pq`, `legacy_multi_danger`, `v0_alt`, and `v1`) and Tetris `docs/roms/gb_tetris.gb` at `5kXQHvdejMopY7P84RjdgZo8VdDCNPxZmCN8EWRqa1bu`.
 
 The exact same unmodified 32 KB `.gb` cartridge boots on original 1989 Game Boy (DMG-01), runs at 8.38 MHz double-speed on Game Boy Color (CGB-001) and ModRetro Chromatic hardware, and executes live on-chain inside the included 22,544 B sBPFv3 Game Boy emulator ([emulator/build/gameboy.so](emulator/build/gameboy.so), supporting 32 KB MBC0 and 64 KB to 512 KB MBC1 cartridges) on unmodified Agave 4.5.0.
 
@@ -12,11 +12,17 @@ The emulator also models scanline `LY` progression (456 T-cycles/line, 0..153), 
 
 ## How Clear Signing & On-Device Ed25519 Work
 
-At boot, the cartridge detects ModRetro Chromatic / GBC hardware via `KEY1` (`0xFF4D`), switches into 8.38 MHz double-speed mode, initializes a high-contrast DMG olive-green GBC palette (`0xFF68`/`0xFF69`), turns the LCD off during VBlank for hardware-safe VRAM writes, and parses the embedded Solana message at `0x4000..0x4FFF` (up to 4,096 B, length at `0x3FFE..0x3FFF`) against the 32-byte wallet public key at `0x3FDC..0x3FFB` (derived natively in Lean from `--seed-hex` or supplied via `--wallet-hex`, never read from key 0 of the transaction).
+At boot, the cartridge detects ModRetro Chromatic / GBC hardware via `KEY1` (`0xFF4D`), switches into 8.38 MHz double-speed mode, initializes a high-contrast DMG olive-green GBC palette (`0xFF68`/`0xFF69`), turns the LCD off during VBlank for hardware-safe VRAM writes, and parses the embedded Solana message at `0x4000..0x4FFF` (up to 4,096 B, length at `0x3FFE..0x3FFF`) against the 32-byte wallet public key at `0x3FDC..0x3FFB` (derived natively in Lean from `--seed-hex` or `--pass-hex`, or supplied via `--wallet-hex`, never read from key 0 of the transaction).
 
 The parser validates all four Solana message formats (Legacy, V0 with ALTs up to 256 total keys and hard-rejection of `progIdx >= numStaticKeys`, V1 `0x81`, and Post-Quantum V2 `0x82`), enforces required-signer membership, rejects zero or more than 16 instructions, and enforces exact end-of-buffer consumption with zero trailing bytes. Each instruction is classified into a 16-slot table (`0xC140..0xC53F`) covering System Program, SPL Token, Token-2022, Compute Budget, Memo v1/v2, and `UNKNOWN PROG`, latching sticky `!DANGER!` and `!WARN!` flags across pages.
 
-Users step through every instruction with rising-edge-debounced D-pad Right/Left (`PG k/N`). Pressing A calls the formally verified low-ROM approval gate at `0x0260`, which stays locked until every page has been viewed on a valid transaction where the wallet is a required signer. Once approved, the 8-bit LR35902 CPU computes a real 64-byte RFC 8032 Ed25519 signature (`R || S`) over the transaction message using the 32-byte seed at `0x3FBC..0x3FDB`, writes the signature to WRAM `0xC100..0xC13F`, and displays `SIGNED! ED25519` along with the signature hex prefix (`S:...`) on screen.
+Users step through every instruction with rising-edge-debounced D-pad Right/Left (`PG k/N`). Pressing A calls the formally verified low-ROM approval gate at `0x0260`, which stays locked until every page has been viewed on a valid transaction where the wallet is a required signer. Once approved, the 8-bit LR35902 CPU computes a real 64-byte RFC 8032 Ed25519 signature (`R || S`) over the transaction message using the 32-byte ROM seed at `0x3FBC..0x3FDB`, or in keyless mode the 32-byte ephemeral seed at `0xCE20..0xCE3F`, writes the signature to WRAM `0xC100..0xC13F`, and displays `SIGNED! ED25519` along with the signature hex prefix (`S:...`) on screen.
+
+## Keyless Mode and RAM Scrub
+
+In keyless mode the cartridge stores 32 zero bytes at `0x3FBC..0x3FDB` and no private key; `stateless_rom_zero_seed` in [LeanGB/ProofsWipe.lean](LeanGB/ProofsWipe.lean) proves this for the empty-seed build. At boot the cartridge detects the all-zero seed and sets `wramKeyMode` (`0xC052`) to 1. After transaction approval it prompts for a 4-button passphrase, stores each accepted press in `edPassBuf` (`0xCE40`), hashes the four bytes with on-device SHA-512, and copies the first 32 bytes of the digest to the ephemeral signing seed at `0xCE20` (`edEphemeralSeed`). The Ed25519 signer hashes that 32-byte seed to derive the clamped scalar and nonce prefix. The embedded public key at `0x3FDC..0x3FFB` for the deployed cartridge is derived from the demo passphrase `UP, DOWN, LEFT, RIGHT`.
+
+After every signature the Ed25519 signer tail-calls the 83-byte routine at `0x02A0` ([LeanGB/ScrubRom.lean](LeanGB/ScrubRom.lean)). The routine performs 8 rounds of noise seeded from `DIV` (`0xFF04`) and the boot/button-press entropy seed at `0xC050` over signing WRAM `0xC600..0xCEFF` and HRAM `0xFF80..0xFF9F` (2,336 bytes), then writes zeros over all 2,336 bytes and sets `wramScrubRounds` (`0xC051`) to 8. The 64-byte signature at `0xC100..0xC13F` is outside the scrub range and is preserved.
 
 ## 32 KB Cartridge & WRAM Architecture
 
@@ -28,25 +34,28 @@ Fitting full clear-signing, 8-bit streaming SHA-512, `GF(2^255 - 19)`, and const
 - **Single scalar multiplication:** Reuses the embedded wallet public key `A` at `0x3FDC` when hashing `k = SHA-512(R || A || M)`.
 
 32 KB ROM map (`32,768 B`, `0x0143 = 0x80` DMG+GBC dual-mode, `0x0147 = 0x00` MBC0):
-- `0x0160..0x029F`: 6 formally verified low-ROM subroutines (239 B total).
-- `0x02A0..0x25F9`: Main parser, UI, ModRetro hardware init, streaming SHA-512 (`1,729 B`), `GF(2^255-19)` (`1,169 B`), and Ed25519 signer (`9,050 B` total, leaving `5,126 B` free before `0x3A00`).
+- `0x0160..0x02FF`: 7 formally verified low-ROM subroutines at fixed slots (6 parser/gate routines totaling 239 B, plus the 83 B RAM scrub at `0x02A0..0x02F2`).
+- `0x0300..0x280F`: Main parser, UI, ModRetro hardware init, streaming SHA-512 (`1,729 B`), `GF(2^255-19)` (`1,169 B`), and Ed25519 signer (`9,488 B` total for the main program, leaving `4,592 B` free before `0x3A00`).
 - `0x3A00..0x3DFF`: 1,024 B quarter-square multiplication table.
-- `0x3FBC..0x3FFF`: 32 B seed (`0x3FBC`), 32 B pubkey (`0x3FDC`), 2 B tx length (`0x3FFE`).
+- `0x3FB0..0x3FBB`: 4 x 16-bit LE multi-tx slot lengths (`0x3FB0..0x3FB7`) and `M4` magic (`0x3FB8..0x3FB9`).
+- `0x3FBC..0x3FFF`: 32 B seed (`0x3FBC`, all zero in keyless mode), 32 B pubkey (`0x3FDC`), 2 B tx length (`0x3FFE`).
 - `0x4000..0x4FFF`: Solana transaction message payload (up to 4,096 B).
 - `0x5000..0x7FFF`: 12,288 B precomputed Ed25519 basepoint comb table.
 
 WRAM map (`0xC000..0xDFFF`, 8 KB):
-- `0xC000..0xC084`: Parser header, cursors, multi-page state, active page mirror, and `wramPrevPad` (`0xC084`).
+- `0xC000..0xC084`: Parser header, cursors, multi-page state, active page mirror, shared keyless/scrub state at `0xC050..0xC053` (entropy seed, scrub round counter, keyless mode flag, passphrase length), and `wramPrevPad` (`0xC084`).
 - `0xC100..0xC13F`: 64-byte Ed25519 signature output (`R || S`).
 - `0xC140..0xC53F`: 16 x 64 B parsed instruction summary slots.
 - `0xC600..0xC8FF`: 256-byte-aligned `GF(2^255 - 19)` workspace (`feOpA`, `feOpB`, `feProd`, `feTmp0..4`).
 - `0xC900..0xCAFF`: Streaming SHA-512 workspace (`H0..H7`, `a..h`, 128 B ring buffer `W[0..15]`).
 - `0xCB00..0xCE1F`: Ed25519 extended point, comb selection, signed radix-16 digits, and `mod L` scratch.
-- `0xDF80..0xDFFF`: Stack (`SP = 0xDFFE`, keeping HRAM `0xFF80..0xFFFE` free).
+- `0xCE20..0xCE3F`: 32 B ephemeral keyless signing seed (`edEphemeralSeed`).
+- `0xCE40..0xCEFF`: Keyless passphrase buffer (`edPassBuf` at `0xCE40`) and the rest of the scrubbed signing range.
+- `0xDF80..0xDFFF`: Stack (`SP = 0xDFFE`, keeping HRAM `0xFF80..0xFFFE` free; outside the scrub range).
 
-## Formally Verified Theorems (19 Total)
+## Formally Verified Theorems (26 Total)
 
-All 19 proofs live across [LeanGB/Proofs.lean](LeanGB/Proofs.lean), [LeanGB/ProofsByte.lean](LeanGB/ProofsByte.lean), [LeanGB/ProofsCompactU16.lean](LeanGB/ProofsCompactU16.lean), [LeanGB/ProofsTrailing.lean](LeanGB/ProofsTrailing.lean), and [LeanGB/Lr35902.lean](LeanGB/Lr35902.lean). The repository has zero `sorry`, zero custom axioms, zero `native_decide`, and zero `bv_decide`. Every theorem depends strictly on a subset of `[propext, Classical.choice, Quot.sound]`.
+All 26 proofs live across [LeanGB/Proofs.lean](LeanGB/Proofs.lean), [LeanGB/ProofsByte.lean](LeanGB/ProofsByte.lean), [LeanGB/ProofsCompactU16.lean](LeanGB/ProofsCompactU16.lean), [LeanGB/ProofsTrailing.lean](LeanGB/ProofsTrailing.lean), and [LeanGB/ProofsWipe.lean](LeanGB/ProofsWipe.lean), building on the LR35902 semantics in [LeanGB/Lr35902.lean](LeanGB/Lr35902.lean). The repository has zero `sorry`, zero custom axioms, zero `native_decide`, and zero `bv_decide`. Every theorem depends strictly on a subset of `[propext, Classical.choice, Quot.sound]`.
 
 | Group | Theorem | Verified Property | Axioms |
 | --- | --- | --- | --- |
@@ -69,10 +78,17 @@ All 19 proofs live across [LeanGB/Proofs.lean](LeanGB/Proofs.lean), [LeanGB/Proo
 | State Machine | `cannot_approve_invalid_tx` | `stepClearSigner` cannot transition to `.approved` when `txValid = false` | `[propext]` |
 | State Machine | `cannot_approve_invalid_tx_trace` | Any sequence of navigation and button inputs preserves non-approval when `txValid = false` | `[propext]` |
 | State Machine | `danger_flag_sticky` | Any sequence of navigation and button inputs preserves `stickyDanger = true` once latched | none |
+| Cartridge | `rom_no_sram_header` | Emitted 32 KB header has `0x0147 = 0x00` (ROM ONLY) and `0x0149 = 0x00` (0 KB Save RAM) | `[propext, Classical.choice, Quot.sound]` |
+| Keyless Mode | `stateless_rom_zero_seed` | Cartridge built with an empty seed stores `0x00` in all 32 bytes of `0x3FBC..0x3FDB` | `[propext, Classical.choice, Quot.sound]` |
+| RAM Scrub | `scrub_rom_len_le_96` | `emitScrubSigningRam` is at most 96 bytes long (83 B actual, fits the `0x02A0..0x02FF` slot) | none |
+| RAM Scrub | `scrub_no_static_sram_writes` | Decoded scrub instruction stream has no `0xEA`/`0x08` static writes to `0x0000..0x1FFF` or `0xA000..0xBFFF` | `[propext, Classical.choice]` |
+| RAM Scrub | `scrub_phase1_noise_writes_all` | Phase 1 writes `DIV` OR `mem[0xC050]`-seeded noise to every byte of `0xC600..0xCEFF` and `0xFF80..0xFF9F` before zeroization | `[propext, Classical.choice, Quot.sound]` |
+| RAM Scrub | `scrub_rom_bytes_correct` | Executing the exact routine zeroes `0xC600..0xCEFF` and `0xFF80..0xFF9F`, sets `0xC051 = 8`, and leaves all other addresses unchanged | `[propext, Classical.choice, Quot.sound]` |
+| RAM Scrub | `scrub_rom_bytes_noninterference` | States agreeing outside the scrubbed range produce identical final memory after the scrub | `[propext, Classical.choice, Quot.sound]` |
 
-## Live Agave 4.5.0 & Cryptographic Verification Results
+## Historical Test-Validator & Cryptographic Verification Results (Agave 4.5.0)
 
-Every cryptographic primitive and all 7 cartridges were verified end to end:
+The on-chain results below are historical measurements from an ephemeral `solana-test-validator 4.5.0` run against the local `build/signer_*.gb` fixture cartridges, not the current mainnet-beta deployment. Every cryptographic primitive and all 7 fixture cartridges were verified end to end:
 - `tests/test_ed25519_tables.py`: `21/21 PASSED` (pure Lean SHA-512, RFC 8032 keypair & signing vectors 1 to 3, 12,288 B comb table generated in `55.6 ms`).
 - `tests/test_sha512.py`: `12/12 PASSED` bit-exact against `hashlib.sha512` across empty, single-block, 111/112/127/128/129 B boundaries, and multi-chunk streaming.
 - `tests/test_field25519.py`: `ALL PASSED` (`310` add/sub/neg, `50` mul, `33` sq, `11` canon, `9` inv, constant-time `fe_cmov` `400` insns and `fe_cswap` `496` insns).
@@ -103,20 +119,28 @@ Generated visual artifacts:
 - `LeanGB/Field25519Rom.lean`: Clean-room 8-bit `GF(2^255 - 19)` (`1,169 B` + 1 KB quarter-square table).
 - `LeanGB/Ed25519Tables.lean`: Pure Lean 4 SHA-512, RFC 8032 keypair/signing reference, and 12,288 B 16-table radix-16 comb generator.
 - `LeanGB/Ed25519SignRom.lean`: Clean-room 8-bit LR35902 constant-time RFC 8032 Ed25519 signer.
-- `LeanGB/SignerRom.lean`: Verified low-ROM subroutines, multi-instruction parser, ModRetro Chromatic hardware init, UI, and `buildSignerRomWithSeed`.
-- `LeanGB/Proofs.lean`, `LeanGB/ProofsByte.lean`, `LeanGB/ProofsCompactU16.lean`, `LeanGB/ProofsTrailing.lean`: All 19 pure-kernel Lean 4 proofs.
-- `Main.lean`: CLI (`lake exe lean-gb-signer --self-test | (--emit-hex | --emit-bin) [--seed-hex <64-hex>] [--wallet-hex <64-hex>] <in> <out.gb>`).
+- `LeanGB/SignerRom.lean`: Verified low-ROM subroutines, multi-instruction parser, boot and keyless state, 4-button passphrase entry, ModRetro Chromatic hardware init, UI, and `buildSignerRomWithSeed`.
+- `LeanGB/ScrubRom.lean`: Verified 83 B LR35902 8-round signing-RAM scrub routine and fixed scrub/keyless WRAM constants.
+- `LeanGB/Proofs.lean`, `LeanGB/ProofsByte.lean`, `LeanGB/ProofsCompactU16.lean`, `LeanGB/ProofsTrailing.lean`, `LeanGB/ProofsWipe.lean`: All 26 pure-kernel Lean 4 proofs.
+- `Main.lean`: CLI (`lake exe lean-gb-signer --self-test | (--emit-hex | --emit-bin) [--stateless] [--pass-hex <hex>] [--seed-hex <64-hex>] [--wallet-hex <64-hex>] <in> <out.gb>`).
 - `tests/`: Standalone bit-exact unit suites for `Ed25519Tables`, `Sha512Rom`, `Field25519Rom`, and RFC 8032 `Ed25519SignRom`.
 - `emulator/` and `common/`: Standalone `22,544 B` sBPFv3 Game Boy emulator (`gameboy.so`) supporting 32 KB MBC0 and 64 KB to 512 KB MBC1 cartridges + GBC `KEY1`/`STOP` + scanline `LY`/VBlank IRQ + idle-loop fast-forward, Python reference oracle (`ref_gameboy.py`), and sBPFv3 assembler/simulator.
-- `docs/roms/gb_tetris.gb`: 32 KB Tetris (World) (Rev A) cartridge (CRC `46DF91AD`) for the showcase; deployed as a 32 KB devnet RomAcct (`docs/deployment.json`).
+- `docs/roms/signer_multi4.gb`: 32 KB 4-in-1 keyless signer cartridge (slots `v2_pq`, `legacy_multi_danger`, `v0_alt`, and `v1`), deployed on Solana mainnet-beta as a 32 KB RomAcct `7Z2z8t2yrFxNrEB9kvrf1EJJRFT2LxpvDiMghsw7mmro` (`docs/deployment.json`).
+- `docs/roms/gb_tetris.gb`: 32 KB Tetris (World) (Rev A) cartridge (CRC `46DF91AD`) for the showcase; deployed on Solana mainnet-beta as a 32 KB RomAcct `5kXQHvdejMopY7P84RjdgZo8VdDCNPxZmCN8EWRqa1bu` (`docs/deployment.json`).
 
 ## Verification & Security Model
 
-- **Key material:** Default cartridges embed RFC 8032 test-vector seeds for public demonstration. Production builds supply their own seed offline via `--seed-hex`.
-- **Verification scope:** The 19 Lean 4 kernel proofs cover cartridge size/checksum, all 6 critical low-ROM LR35902 parser/gate routines at the byte level, canonical compact-u16, trailing-byte rejection, and the clear-signing state machine. The outer traversal/UI code and the 8-bit SHA-512 / Ed25519 routines are verified end to end against RFC 8032, OpenSSL `crypto.verify('ed25519')`, `ref_gameboy.py`, and live Agave 4.5.0.
+- **Key material:** Default seeded builds embed RFC 8032 test-vector seeds for public demonstration. Keyless builds (`--stateless` or `--pass-hex`) store 32 zero bytes at `0x3FBC..0x3FDB`; the deployed `signer_multi4.gb` is keyless. Production builds supply their own seed offline via `--seed-hex`.
+- **Verification scope:** The 26 Lean 4 kernel proofs cover cartridge size/checksum, header zero SRAM, keyless zero seed, the 7 low-ROM LR35902 routines at the byte level (version dispatch, config mask, checked advance, exact end, compact-u16, approval gate, and RAM scrub), canonical compact-u16, trailing-byte rejection on the Lean reference parser, and the clear-signing state machine. The outer traversal/UI code and the 8-bit SHA-512 / Ed25519 routines are verified end to end against RFC 8032, OpenSSL `crypto.verify('ed25519')`, `ref_gameboy.py`, and live Agave 4.5.0.
 - **Hardware I/O:** The `.gb` cartridge embeds the transaction at `0x4000..0x4FFF`, writes the 64-byte signature to WRAM `0xC100..0xC13F`, and displays the signature prefix on screen. Game Link Cable transport is a separate hardware integration layer.
 - **Signing algorithms:** Post-Quantum V2 (`0x82`) transactions are clear-signed and Ed25519-signed; ML-DSA-44 on-device signing is outside this cartridge's instruction set.
 - **Web showcase:** On-Chain mode binds wallet-derived session keys to `origin + cluster + programId + nonce`, supports browser-stored session keys plus private-key backup/restore, verifies RPC genesis hash and ROM SHA-256 before use, pins the vendored `@solana/web3.js` bundle by SHA-256, and enforces a self-only Content-Security-Policy.
+
+## Honest Scope & Caveats
+
+- **Keyless passphrase strength:** The 4-press keyless demo passphrase accepts six buttons per press (`R`, `L`, `U`, `D`, `A`, `B`), so single-button sequences total 6^4 = 1,296 (63^4 stored sequences if simultaneous button chords are counted). The wallet public key is in the ROM at `0x3FDC..0x3FFB`, so anyone holding the cartridge or knowing the address can brute-force the passphrase. The demo key is public and must never hold funds.
+- **Scrub excludes the stack:** The scrub range (`0xC600..0xCEFF` and `0xFF80..0xFF9F`) does not include the CPU stack at `0xDF80..0xDFFF`, which the SHA-512 and Ed25519 code pushes to.
+- **Proof coverage boundary:** The machine-code-level proofs cover the core routines (version dispatch, config mask, compact-u16, checked advance, exact end, approval gate, and scrub). The trailing-byte rejection theorem is on the Lean reference parser, not the ROM's machine code.
 
 ## Reproduce
 
