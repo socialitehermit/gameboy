@@ -33,7 +33,7 @@ const CARTRIDGES = [
   { id: 'legacy_multi_danger', title: 'Legacy 3-ix', fullTitle: 'Legacy, 3 instructions', tag: 'DANGER', tagCls: 'tag-danger', mode: 'signer' },
   { id: 'v0_alt', title: 'V0 + ALT', fullTitle: 'V0 + Lookup Table', tag: null, tagCls: '', mode: 'signer' },
   { id: 'v1', title: 'V1 TX', fullTitle: 'V1 (0x81) Transfer', tag: null, tagCls: '', mode: 'signer' },
-  { id: 'tetris', title: 'Tetris', fullTitle: 'Tetris', tag: 'GAME', tagCls: 'tag-game', mode: 'game', onchain: { framesPerTx: 6, maxInsns: 25000, cuLimit: 1400000 } },
+  { id: 'tetris', title: 'Tetris', fullTitle: 'Tetris', tag: 'GAME', tagCls: 'tag-game', mode: 'game', onchain: { framesPerTx: 16, maxInsns: 17000, cuLimit: 1400000 } },
 ];
 
 const PROOFS = [
@@ -106,6 +106,7 @@ const lcdFallback = document.getElementById('lcdFallback');
 const viewer3dMount = document.getElementById('viewer3dMount');
 
 const modeSwitchBtn = document.getElementById('modeSwitchBtn');
+const sessionDockBtn = document.getElementById('sessionDockBtn');
 const chainLabel = document.getElementById('chainLabel');
 const closeSessionBtn = document.getElementById('closeSessionBtn');
 const sessionDrawer = document.getElementById('sessionDrawer');
@@ -313,6 +314,7 @@ function updateModeLabels() {
   if (!chainLabel) return;
   const isLive = modeSwitchBtn.dataset.mode === 'live';
   chainLabel.textContent = isLive ? clusterShortLabel : 'Simulated';
+  if (sessionDockBtn) sessionDockBtn.hidden = !isLive;
 }
 
 function updateCartDemoMode() {
@@ -1391,7 +1393,7 @@ async function runOnChainGameLoop(epoch) {
   }
   let tickNonce = 0;
   const gameCfg = activeCart.onchain || {};
-  const frameInsns = gameCfg.maxInsns ?? 25000;
+  const frameInsns = gameCfg.maxInsns ?? 17000;
   const txCuLimit = gameCfg.cuLimit ?? 800_000;
   const maxFramesPerTx = Math.max(1, gameCfg.framesPerTx ?? ONCHAIN_GAME_FRAMES_PER_TX);
   const LIGHT_FRAME_INSNS = 6000;
@@ -2136,6 +2138,13 @@ fundWalletBtn.addEventListener('click', async () => {
 });
 
 refreshBalBtn.addEventListener('click', () => activateLiveSession());
+
+if (sessionDockBtn) {
+  sessionDockBtn.addEventListener('click', () => {
+    showSessionDrawer();
+    if (rpc) refreshSessionBalance().catch(() => {});
+  });
+}
 
 backupSessionBtn.addEventListener('click', async () => {
   if (busy) return;

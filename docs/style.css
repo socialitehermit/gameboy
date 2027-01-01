@@ -530,6 +530,7 @@ a:hover { color: var(--aqua-lo); }
 
 .dock-btn:hover { filter: brightness(1.06); }
 .dock-btn:active { transform: scale(0.97); }
+.dock-btn[hidden] { display: none; }
 
 .dock-count {
   font-size: 0.68rem;
