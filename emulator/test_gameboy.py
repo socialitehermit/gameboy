@@ -16,7 +16,7 @@ from constants import (
     OFF_AF, OFF_BC, OFF_DE, OFF_HL, OFF_SP, OFF_PC,
     OFF_LY, OFF_DIV, OFF_TIMA, OFF_IF, OFF_IE, OFF_LCDC, OFF_SCY, OFF_SCX, OFF_BGP,
     OFF_FRAME_COUNT, OFF_TOTAL_INSNS, OFF_TOTAL_CYCLES, OFF_LAST_INSNS, OFF_LAST_HALT_FF,
-    OFF_LOOP_READ,
+    OFF_LOOP_READ, OFF_ROM_PUBKEY, OFF_AUTH_16,
     OFF_VRAM, OFF_WRAM, OFF_OAM, OFF_HRAM, OFF_FB,
     FB_WIDTH, FB_HEIGHT, FB_PIXELS, FB_SIZE,
     IX_INIT, IX_WRITE_ROM_CHUNK, IX_STEP_FRAME, IX_CLOSE_ACCT,
@@ -124,7 +124,7 @@ def diff_states(label: str, vm_st: bytes, ref_st: bytes) -> int:
 
 def run_isa_test(vm: SbpfVM) -> dict:
     rom = (BUILD / "gb_isa_test.gb").read_bytes()
-    ref = RefGameBoy(rom)
+    ref = RefGameBoy(rom, rom_pubkey=PK_ROM)
     assert ref.init() == 0
     ret, init_cu, vm_st = vm_init(vm, rom, bytes(STATE_SIZE))
     assert ret == 0, f"Init failed: {ret}"
@@ -170,7 +170,7 @@ def run_isa_test(vm: SbpfVM) -> dict:
 
 def run_invaders_gameplay(vm: SbpfVM) -> dict:
     rom = (BUILD / "gb_invaders.gb").read_bytes()
-    ref = RefGameBoy(rom)
+    ref = RefGameBoy(rom, rom_pubkey=PK_ROM)
     assert ref.init() == 0
     ret, init_cu, vm_st = vm_init(vm, rom, bytes(STATE_SIZE))
     assert ret == 0
@@ -322,7 +322,7 @@ def run_edge_case_microtests(vm: SbpfVM) -> tuple[int, int]:
     def check_rom(name: str, rom: bytes, steps: int = 2000, joy: int = 0):
         nonlocal passed, total
         total += 1
-        ref = RefGameBoy(rom)
+        ref = RefGameBoy(rom, rom_pubkey=PK_ROM)
         assert ref.init() == 0
         ret, _, vm_st = vm_init(vm, rom, bytes(STATE_SIZE))
         assert ret == 0
@@ -563,6 +563,128 @@ def run_adversarial_suite(vm: SbpfVM) -> tuple[int, int, list[tuple[str, int, in
     return len(cases), len(cases), cases
 
 
+def run_adversarial_tests(vm: SbpfVM) -> tuple[int, int, list[tuple[str, int, int]]]:
+    """StateAcct header pinning tests (OFF_ROM_PUBKEY 80..111, OFF_AUTH_16 112..127):
+    RomAcct swap rejection, authority-locked StepFrame/Init signer enforcement, anti-wipe."""
+    rom = (BUILD / "gb_isa_test.gb").read_bytes()
+    ix_sf = struct.pack("<BBHB", IX_STEP_FRAME, 0, 100, 0)
+    PK_AUTH = b"\xDD" * 32
+    PK_ROM_BAD = b"\xCC" * 32
+    PK_AUTH_BAD = b"\xEE" * 32
+
+    cases = []
+
+    def run_case(name: str, accounts: list[tuple], ix: bytes, expected_err: int, state_idx: int | None = None):
+        inp = build_input_custom(accounts, ix)
+        res = vm.run(inp)
+        got = res["ret"]
+        assert got == expected_err, f"Pinning test '{name}': expected err={expected_err}, got {got}"
+        st = extract_account_data(inp, state_idx) if state_idx is not None else None
+        cases.append((name, expected_err, got))
+        return inp, st
+
+    def accts(state: bytes, rom_pk: bytes = PK_ROM, include_auth: bool = False,
+              auth: tuple[bytes, bool] = (PK_AUTH, True)):
+        out = [
+            (rom_pk, 1_000_000, rom, False, False, False),
+            (PK_STATE, 1_000_000, state, True, False, False),
+        ]
+        if include_auth:
+            auth_pk, auth_signer = auth
+            out.append((auth_pk, 1_000_000, b"", False, False, auth_signer))
+        return out
+
+    # 2-account Init pins RomAcct pubkey and leaves OFF_AUTH_16 zeroed (backward compatible).
+    _, locked2 = run_case(
+        "pinning_2acct_init",
+        accts(bytes(STATE_SIZE)),
+        bytes([IX_INIT]),
+        0,
+        state_idx=1,
+    )
+    assert locked2[OFF_ROM_PUBKEY : OFF_ROM_PUBKEY + 32] == PK_ROM
+    assert locked2[OFF_AUTH_16 : OFF_AUTH_16 + 16] == b"\x00" * 16
+
+    # 1. swapped_rom_on_step_frame: Init with PK_ROM, StepFrame with a different ROM pubkey -> ERR_BAD_ROM
+    run_case(
+        "swapped_rom_on_step_frame",
+        accts(locked2, rom_pk=PK_ROM_BAD),
+        ix_sf,
+        ERR_BAD_ROM,
+    )
+
+    # 3-account Init with signed PK_AUTH pins both keys.
+    _, locked3 = run_case(
+        "pinning_3acct_init",
+        accts(bytes(STATE_SIZE), include_auth=True, auth=(PK_AUTH, True)),
+        bytes([IX_INIT]),
+        0,
+        state_idx=1,
+    )
+    assert locked3[OFF_ROM_PUBKEY : OFF_ROM_PUBKEY + 32] == PK_ROM
+    assert locked3[OFF_AUTH_16 : OFF_AUTH_16 + 16] == PK_AUTH[:16]
+
+    # 2. auth_locked_step_missing_signer: 2-account StepFrame on authority-locked StateAcct -> ERR_BAD_ACCT
+    run_case("auth_locked_step_missing_signer", accts(locked3), ix_sf, ERR_BAD_ACCT)
+
+    # 3. auth_locked_step_unsigned_acct2: 3-account StepFrame with PK_AUTH (is_signer=False) -> ERR_BAD_ACCT
+    run_case(
+        "auth_locked_step_unsigned_acct2",
+        accts(locked3, include_auth=True, auth=(PK_AUTH, False)),
+        ix_sf,
+        ERR_BAD_ACCT,
+    )
+
+    # 4. auth_locked_step_wrong_signer: 3-account StepFrame with wrong signer -> ERR_BAD_ACCT
+    run_case(
+        "auth_locked_step_wrong_signer",
+        accts(locked3, include_auth=True, auth=(PK_AUTH_BAD, True)),
+        ix_sf,
+        ERR_BAD_ACCT,
+    )
+
+    # 5. auth_locked_wipe_via_2acct_init: 2-account Init on authority-locked StateAcct -> ERR_BAD_ACCT
+    #    and StateAcct bytes remain untouched (anti-wipe check runs before sol_memset_).
+    _, wiped = run_case(
+        "auth_locked_wipe_via_2acct_init",
+        accts(locked3),
+        bytes([IX_INIT]),
+        ERR_BAD_ACCT,
+        state_idx=1,
+    )
+    assert wiped == locked3, "Rejected 2-account Init modified authority-locked StateAcct!"
+
+    # 5b. 3-account Init with wrong authority signer must also be rejected (key mismatch).
+    run_case(
+        "auth_locked_wipe_wrong_authority",
+        accts(locked3, include_auth=True, auth=(PK_AUTH_BAD, True)),
+        bytes([IX_INIT]),
+        ERR_BAD_ACCT,
+    )
+
+    # 6. auth_locked_valid_step_and_reinit: matching signed Acct[2] succeeds for StepFrame and Init.
+    _, stepped = run_case(
+        "auth_locked_valid_step",
+        accts(locked3, include_auth=True, auth=(PK_AUTH, True)),
+        ix_sf,
+        0,
+        state_idx=1,
+    )
+    assert stepped[OFF_ROM_PUBKEY : OFF_ROM_PUBKEY + 32] == PK_ROM
+    assert stepped[OFF_AUTH_16 : OFF_AUTH_16 + 16] == PK_AUTH[:16]
+    _, reinit = run_case(
+        "auth_locked_valid_reinit",
+        accts(stepped, include_auth=True, auth=(PK_AUTH, True)),
+        bytes([IX_INIT]),
+        0,
+        state_idx=1,
+    )
+    assert reinit[OFF_ROM_PUBKEY : OFF_ROM_PUBKEY + 32] == PK_ROM
+    assert reinit[OFF_AUTH_16 : OFF_AUTH_16 + 16] == PK_AUTH[:16]
+
+    return len(cases), len(cases), cases
+
+
 def build_mbc1_test_rom() -> bytes:
     """Build 64 KB MBC1 test ROM (4 x 16 KB banks, CGB-capable 0x0143=0x80)."""
     g = GbAsm("MBC1 KEY1")
@@ -622,7 +744,7 @@ def run_mbc1_key1_test(vm: SbpfVM) -> dict:
     assert rom[0x0143] == 0x80 and rom[0x0147] == 0x01 and rom[0x0148] == 0x01
     (BUILD / "gb_mbc1_test.gb").write_bytes(rom)
 
-    ref = RefGameBoy(rom)
+    ref = RefGameBoy(rom, rom_pubkey=PK_ROM)
     assert ref.init() == 0
     ret, init_cu, vm_st = vm_init(vm, rom, bytes(STATE_SIZE))
     assert ret == 0, f"MBC1 Init failed: {ret}"
@@ -681,7 +803,7 @@ def run_vblank_irq_test(vm: SbpfVM) -> dict:
     g.ld_a_a16(0xC001); g.inc_r("A"); g.ld_a16_a(0xC001)
     g.jr("wait")
     rom = g.build_rom("start")
-    ref = RefGameBoy(rom)
+    ref = RefGameBoy(rom, rom_pubkey=PK_ROM)
     assert ref.init() == 0
     ret, _, vm_st = vm_init(vm, rom, bytes(STATE_SIZE))
     assert ret == 0
@@ -708,7 +830,7 @@ def run_idle_loop_gate_test(vm: SbpfVM) -> dict:
     g.dec_r("B"); g.jr_cc("NZ", "loop")
     g.halt()
     rom_a = g.build_rom("start")
-    ref_a = RefGameBoy(rom_a); assert ref_a.init() == 0
+    ref_a = RefGameBoy(rom_a, rom_pubkey=PK_ROM); assert ref_a.init() == 0
     ret, _, vm_st = vm_init(vm, rom_a, bytes(STATE_SIZE)); assert ret == 0
     assert ref_a.step_frame(0, 25000, render_ppu=1) == 0
     ret, _, vm_st = vm_step_frame(vm, rom_a, vm_st, 0, 25000, render_ppu=1); assert ret == 0
@@ -726,7 +848,7 @@ def run_idle_loop_gate_test(vm: SbpfVM) -> dict:
     g.ldh_a_a8(0x44); g.cp_a_d8(144); g.jr_cc("C", "loop")
     g.halt()
     rom_b = g.build_rom("start")
-    ref_b = RefGameBoy(rom_b); assert ref_b.init() == 0
+    ref_b = RefGameBoy(rom_b, rom_pubkey=PK_ROM); assert ref_b.init() == 0
     ret, _, vm_st = vm_init(vm, rom_b, bytes(STATE_SIZE)); assert ret == 0
     assert ref_b.step_frame(0, 25000, render_ppu=1) == 0
     ret, _, vm_st = vm_step_frame(vm, rom_b, vm_st, 0, 25000, render_ppu=1); assert ret == 0
@@ -743,7 +865,7 @@ def run_idle_loop_gate_test(vm: SbpfVM) -> dict:
     g.ld_rr_d16("SP", 0xFFFC)
     g.jr("loop")
     rom_c = g.build_rom("start")
-    ref_c = RefGameBoy(rom_c); assert ref_c.init() == 0
+    ref_c = RefGameBoy(rom_c, rom_pubkey=PK_ROM); assert ref_c.init() == 0
     ret, _, vm_st = vm_init(vm, rom_c, bytes(STATE_SIZE)); assert ret == 0
     assert ref_c.step_frame(0, 300, render_ppu=0) == 0
     ret, _, vm_st = vm_step_frame(vm, rom_c, vm_st, 0, 300, render_ppu=0); assert ret == 0
@@ -759,7 +881,7 @@ def run_idle_loop_gate_test(vm: SbpfVM) -> dict:
     g.org(0x0160); g.label("after")
     g.nop(); g.jr("after")
     rom_d = g.build_rom("start")
-    ref_d = RefGameBoy(rom_d); assert ref_d.init() == 0
+    ref_d = RefGameBoy(rom_d, rom_pubkey=PK_ROM); assert ref_d.init() == 0
     ret, _, vm_st = vm_init(vm, rom_d, bytes(STATE_SIZE)); assert ret == 0
     assert ref_d.step_frame(0, 300, render_ppu=0) == 0
     ret, _, vm_st = vm_step_frame(vm, rom_d, vm_st, 0, 300, render_ppu=0); assert ret == 0
@@ -921,7 +1043,7 @@ def run_sbc_boundary_test(vm: SbpfVM) -> dict:
     rom[0x014F] = gchk & 0xFF
     rom_bytes = bytes(rom)
 
-    ref = RefGameBoy(rom_bytes)
+    ref = RefGameBoy(rom_bytes, rom_pubkey=PK_ROM)
     assert ref.init() == 0
     ret, _, vm_st = vm_init(vm, rom_bytes, bytes(STATE_SIZE))
     assert ret == 0
@@ -946,7 +1068,7 @@ def run_tetris_test(vm: SbpfVM) -> dict:
     rom_path = ROOT.parent / "docs" / "roms" / "gb_tetris.gb"
     rom = rom_path.read_bytes()
     assert len(rom) == ROM_SIZE
-    ref = RefGameBoy(rom)
+    ref = RefGameBoy(rom, rom_pubkey=PK_ROM)
     assert ref.init() == 0
     ret, init_cu, vm_st = vm_init(vm, rom, bytes(STATE_SIZE))
     assert ret == 0
@@ -1005,6 +1127,11 @@ def main():
     print(f"[PASS] Adversarial suite : {adv_pass}/{adv_tot} REJECTED with exact error codes:")
     for name, exp, got in adv_cases:
         print(f"         - {name:26s}: err={got} (expected {exp})")
+
+    pin_pass, pin_tot, pin_cases = run_adversarial_tests(vm)
+    print(f"[PASS] StateAcct pinning : {pin_pass}/{pin_tot} passed (ROM pin + authority lock + anti-wipe):")
+    for name, exp, got in pin_cases:
+        print(f"         - {name:34s}: err={got} (expected {exp})")
 
     mbc = run_mbc1_key1_test(vm)
     print(f"[PASS] gb_mbc1_test.gb   : 64 KB MBC1 4-bank + GBC KEY1/STOP (wram={[hex(x) for x in mbc['wram']]})")

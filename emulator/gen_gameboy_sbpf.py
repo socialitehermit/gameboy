@@ -37,7 +37,7 @@ from constants import (
     OFF_WY, OFF_WX, OFF_JOYP_STATE, OFF_DIV_COUNTER, OFF_TIMA_COUNTER,
     OFF_FRAME_COUNT, OFF_TOTAL_INSNS, OFF_TOTAL_CYCLES,
     OFF_LAST_INSNS, OFF_LAST_HALT_FF, OFF_INITIALIZED,
-    OFF_LOOP_READ, OFF_LOOP_WRITE,
+    OFF_LOOP_READ, OFF_LOOP_WRITE, OFF_ROM_PUBKEY, OFF_AUTH_16,
     OFF_VRAM, OFF_WRAM, OFF_OAM, OFF_HRAM, OFF_FB,
     FB_WIDTH, FB_HEIGHT, FB_STRIDE, FB_SIZE,
     IX_INIT, IX_WRITE_ROM_CHUNK, IX_STEP_FRAME, IX_CLOSE_ACCT,
@@ -78,6 +78,9 @@ STK_IX_PTR    = -64
 STK_IX_LEN    = -72
 STK_A0_SIGNER = -80
 STK_SAVED_R8  = -88
+STK_A0_KEY_PTR = -96
+STK_A2_KEY_PTR = -104
+STK_A2_SIGNER  = -112
 
 # Negative host_pc sentinel tags for zero-overhead break out of cpu_loop_x16
 TAG_DONE    = -1
@@ -371,6 +374,7 @@ def build_gameboy_elf() -> bytes:
     a.ldxb(0, 6, 8); a.jne_i(0, 0xFF, "err_bad_acct")
     a.ldxb(0, 6, 9); a.stxdw(10, STK_A0_SIGNER, 0)
     a.ldxb(0, 6, 10); a.stxdw(10, STK_A0_WR, 0)
+    a.mov64_r(0, 6); a.add64_i(0, 16); a.stxdw(10, STK_A0_KEY_PTR, 0)
     a.ldxdw(8, 6, 88); a.stxdw(10, STK_A0_LEN, 8)
     a.mov64_r(9, 6); a.add64_i(9, 96)
     a.stxdw(10, STK_A0_PTR, 9)
@@ -380,6 +384,8 @@ def build_gameboy_elf() -> bytes:
     a.stdw(10, STK_A1_LEN, 0)
     a.stdw(10, STK_A1_PTR, 0)
     a.stdw(10, STK_A1_WR, 0)
+    a.stdw(10, STK_A2_KEY_PTR, 0)
+    a.stdw(10, STK_A2_SIGNER, 0)
 
     a.label("walk_acct")
     a.ldxb(0, 2, 0); a.jeq_i(0, 0xFF, "walk_full")
@@ -390,6 +396,10 @@ def build_gameboy_elf() -> bytes:
     a.ldxdw(4, 2, 80); a.stxdw(10, STK_A1_LEN, 4)
     a.mov64_r(0, 2); a.add64_i(0, 88); a.stxdw(10, STK_A1_PTR, 0)
     a.label("walk_skip_a1")
+    a.jne_i(5, 2, "walk_skip_a2")
+    a.ldxb(0, 2, 1); a.stxdw(10, STK_A2_SIGNER, 0)
+    a.mov64_r(0, 2); a.add64_i(0, 8); a.stxdw(10, STK_A2_KEY_PTR, 0)
+    a.label("walk_skip_a2")
     a.ldxdw(4, 2, 80)
     a.add64_i(2, 88 + 10240)
     a.add64_r(2, 4)
@@ -483,6 +493,28 @@ def build_gameboy_elf() -> bytes:
     a.ldxdw(6, 10, STK_A0_PTR)
     a.ldxdw(7, 10, STK_A1_PTR)
 
+    # If 3+ accounts are passed, Account 2 must be a distinct signer account.
+    a.ldxdw(0, 10, STK_NUM_ACCT)
+    a.jlt_i(0, 3, "init_chk_locked")
+    a.ldxdw(0, 10, STK_A2_SIGNER); a.jeq_i(0, 0, "err_bad_acct")
+
+    # Anti-wipe invariant: an already-initialized StateAcct with non-zero OFF_AUTH_16
+    # may only be re-initialized by a matching signed Account 2 (blocks 2-account wipes).
+    a.label("init_chk_locked")
+    a.ldxdw(0, 7, OFF_MAGIC)
+    a.lddw(1, MAGIC_U64)
+    a.jne_r(0, 1, "init_auth_ok")
+    a.ldxb(0, 7, OFF_INITIALIZED); a.jne_i(0, 1, "init_auth_ok")
+    a.ldxdw(0, 7, OFF_AUTH_16)
+    a.ldxdw(1, 7, OFF_AUTH_16 + 8)
+    a.or64_r(0, 1); a.jeq_i(0, 0, "init_auth_ok")
+    a.ldxdw(0, 10, STK_NUM_ACCT); a.jlt_i(0, 3, "err_bad_acct")
+    a.ldxdw(0, 10, STK_A2_SIGNER); a.jeq_i(0, 0, "err_bad_acct")
+    a.ldxdw(3, 10, STK_A2_KEY_PTR)
+    a.ldxdw(0, 3, 0); a.ldxdw(1, 7, OFF_AUTH_16);     a.jne_r(0, 1, "err_bad_acct")
+    a.ldxdw(0, 3, 8); a.ldxdw(1, 7, OFF_AUTH_16 + 8); a.jne_r(0, 1, "err_bad_acct")
+    a.label("init_auth_ok")
+
     a.mov64_r(1, 6); a.add64_i(1, 0x0104)
     a.mov64_i(2, ro_nintendo)
     a.mov64_i(3, 48)
@@ -523,6 +555,19 @@ def build_gameboy_elf() -> bytes:
     a.stb(7, OFF_ROM_BANK, 1)
     a.stb(7, OFF_KEY1, 0)
     a.stb(7, OFF_INITIALIZED, 1)
+    # Pin Account 0 (RomAcct) 32-byte Pubkey at OFF_ROM_PUBKEY (80..111).
+    a.ldxdw(3, 10, STK_A0_KEY_PTR)
+    a.ldxdw(0, 3, 0);  a.stxdw(7, OFF_ROM_PUBKEY, 0)
+    a.ldxdw(0, 3, 8);  a.stxdw(7, OFF_ROM_PUBKEY + 8, 0)
+    a.ldxdw(0, 3, 16); a.stxdw(7, OFF_ROM_PUBKEY + 16, 0)
+    a.ldxdw(0, 3, 24); a.stxdw(7, OFF_ROM_PUBKEY + 24, 0)
+    # In 3-account mode pin Account 2 (AuthoritySigner) first 16 bytes at OFF_AUTH_16 (112..127).
+    a.ldxdw(0, 10, STK_NUM_ACCT)
+    a.jlt_i(0, 3, "init_pin_done")
+    a.ldxdw(3, 10, STK_A2_KEY_PTR)
+    a.ldxdw(0, 3, 0); a.stxdw(7, OFF_AUTH_16, 0)
+    a.ldxdw(0, 3, 8); a.stxdw(7, OFF_AUTH_16 + 8, 0)
+    a.label("init_pin_done")
     a.mov64_i(0, 0); a.exit()
 
     # =========================================================================
@@ -544,6 +589,25 @@ def build_gameboy_elf() -> bytes:
     a.jne_r(0, 1, "err_uninit")
     a.ldxb(0, 7, OFF_INITIALIZED)
     a.jne_i(0, 1, "err_uninit")
+
+    # Verify RomAcct pubkey matches pinned OFF_ROM_PUBKEY (80..111).
+    a.ldxdw(3, 10, STK_A0_KEY_PTR)
+    a.ldxdw(0, 3, 0);  a.ldxdw(1, 7, OFF_ROM_PUBKEY);      a.jne_r(0, 1, "err_bad_rom")
+    a.ldxdw(0, 3, 8);  a.ldxdw(1, 7, OFF_ROM_PUBKEY + 8);  a.jne_r(0, 1, "err_bad_rom")
+    a.ldxdw(0, 3, 16); a.ldxdw(1, 7, OFF_ROM_PUBKEY + 16); a.jne_r(0, 1, "err_bad_rom")
+    a.ldxdw(0, 3, 24); a.ldxdw(1, 7, OFF_ROM_PUBKEY + 24); a.jne_r(0, 1, "err_bad_rom")
+
+    # Authority-locked StateAcct requires signed Account 2 matching OFF_AUTH_16 (112..127).
+    a.ldxdw(0, 7, OFF_AUTH_16)
+    a.ldxdw(1, 7, OFF_AUTH_16 + 8)
+    a.or64_r(0, 1)
+    a.jeq_i(0, 0, "sf_auth_ok")
+    a.ldxdw(0, 10, STK_NUM_ACCT); a.jlt_i(0, 3, "err_bad_acct")
+    a.ldxdw(0, 10, STK_A2_SIGNER); a.jeq_i(0, 0, "err_bad_acct")
+    a.ldxdw(3, 10, STK_A2_KEY_PTR)
+    a.ldxdw(0, 3, 0); a.ldxdw(1, 7, OFF_AUTH_16);     a.jne_r(0, 1, "err_bad_acct")
+    a.ldxdw(0, 3, 8); a.ldxdw(1, 7, OFF_AUTH_16 + 8); a.jne_r(0, 1, "err_bad_acct")
+    a.label("sf_auth_ok")
 
     a.ldxb(0, 2, 1); a.stxb(7, OFF_JOYP_STATE, 0)
     a.ldxh(4, 2, 2)                                # r4 = steps_left (PINNED)

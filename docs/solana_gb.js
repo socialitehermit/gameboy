@@ -14,6 +14,8 @@ const OFF_TOTAL_INSNS = 56;
 const OFF_LAST_INSNS = 72;
 export const OFF_LAST_HALT_FF = 76;
 const OFF_INITIALIZED = 77;
+export const OFF_ROM_PUBKEY = 80;
+export const OFF_AUTH_16 = 112;
 const OFF_WRAM = 8320;
 const OFF_HRAM = 16672;
 const OFF_SIG = OFF_WRAM + 0x100;
@@ -212,6 +214,8 @@ export function parseStateAccount(buf) {
     lastInsns: dv.getUint32(OFF_LAST_INSNS, true),
     haltFf: buf[OFF_LAST_HALT_FF],
     initialized: buf[OFF_INITIALIZED],
+    romPubkeyBytes: buf.subarray(OFF_ROM_PUBKEY, OFF_ROM_PUBKEY + 32),
+    auth16Bytes: buf.subarray(OFF_AUTH_16, OFF_AUTH_16 + 16),
     wram: buf.subarray(OFF_WRAM, OFF_WRAM + 96),
     sig: buf.subarray(OFF_SIG, OFF_SIG + 64),
     fb: buf.subarray(OFF_FB, OFF_FB + FB_SIZE),
@@ -287,24 +291,32 @@ export function transferSolIx(fromPubkey, toPubkey, lamports) {
   };
 }
 
-export function initIx(programId, romPubkey, statePubkey) {
+export function initIx(programId, romPubkey, statePubkey, authorityPubkey = null) {
+  const keys = [
+    { pubkey: romPubkey, isSigner: false, isWritable: false },
+    { pubkey: statePubkey, isSigner: false, isWritable: true },
+  ];
+  if (authorityPubkey != null) {
+    keys.push({ pubkey: authorityPubkey, isSigner: true, isWritable: false });
+  }
   return {
     programId,
-    keys: [
-      { pubkey: romPubkey, isSigner: false, isWritable: false },
-      { pubkey: statePubkey, isSigner: false, isWritable: true },
-    ],
+    keys,
     data: new Uint8Array([IX_INIT]),
   };
 }
 
-export function stepFrameIx(programId, romPubkey, statePubkey, joypadMask, maxInsns = 25000, renderPpu = 1) {
+export function stepFrameIx(programId, romPubkey, statePubkey, joypadMask, maxInsns = 25000, renderPpu = 1, authorityPubkey = null) {
+  const keys = [
+    { pubkey: romPubkey, isSigner: false, isWritable: false },
+    { pubkey: statePubkey, isSigner: false, isWritable: true },
+  ];
+  if (authorityPubkey != null) {
+    keys.push({ pubkey: authorityPubkey, isSigner: true, isWritable: false });
+  }
   return {
     programId,
-    keys: [
-      { pubkey: romPubkey, isSigner: false, isWritable: false },
-      { pubkey: statePubkey, isSigner: false, isWritable: true },
-    ],
+    keys,
     data: concat(
       new Uint8Array([IX_STEP_FRAME, joypadMask & 0xff]),
       u16le(maxInsns),

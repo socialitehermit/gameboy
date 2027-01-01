@@ -65,6 +65,8 @@ export const OFF_LAST_HALT_FF = 76;
 export const OFF_INITIALIZED = 77;
 export const OFF_LOOP_READ = 78;
 export const OFF_LOOP_WRITE = 79;
+export const OFF_ROM_PUBKEY = 80;
+export const OFF_AUTH_16 = 112;
 
 export const OFF_VRAM = 128;
 export const OFF_WRAM = OFF_VRAM + VRAM_SIZE; // 8320
@@ -153,7 +155,7 @@ export function patchSignerRom(templateRom, { txBytes, walletPubkey, walletSeed 
 }
 
 export class GameBoy {
-  constructor(romBytes) {
+  constructor(romBytes, { romPubkey = null, authPubkey = null } = {}) {
     if (romBytes.length >= 2048 && romBytes.length < ROM_SIZE) {
       this.rom = new Uint8Array(ROM_SIZE);
       this.rom.set(romBytes);
@@ -162,6 +164,8 @@ export class GameBoy {
     }
     this.state = new Uint8Array(STATE_SIZE);
     this.view = new DataView(this.state.buffer);
+    this.romPubkey = romPubkey;
+    this.authPubkey = authPubkey;
     this.numBanks = this.rom.length >> 14;
     this.isMbc1 = this.rom[0x0147] >= 1 && this.rom[0x0147] <= 3 && this.numBanks > 2;
     this.isCgb = (this.rom[0x0143] & 0x80) !== 0;
@@ -196,6 +200,12 @@ export class GameBoy {
     s[OFF_ROM_BANK] = 1;
     s[OFF_KEY1] = 0;
     s[OFF_INITIALIZED] = 1;
+    if (this.romPubkey instanceof Uint8Array && this.romPubkey.length === 32) {
+      s.set(this.romPubkey, OFF_ROM_PUBKEY);
+    }
+    if (this.authPubkey) {
+      s.set(this.authPubkey.subarray(0, 16), OFF_AUTH_16);
+    }
     return 0;
   }
 

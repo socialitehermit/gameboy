@@ -17,7 +17,7 @@ from constants import (
     OFF_WY, OFF_WX, OFF_JOYP_STATE, OFF_DIV_COUNTER, OFF_TIMA_COUNTER,
     OFF_FRAME_COUNT, OFF_TOTAL_INSNS, OFF_TOTAL_CYCLES,
     OFF_LAST_INSNS, OFF_LAST_HALT_FF, OFF_INITIALIZED,
-    OFF_LOOP_READ, OFF_LOOP_WRITE,
+    OFF_LOOP_READ, OFF_LOOP_WRITE, OFF_ROM_PUBKEY, OFF_AUTH_16,
     OFF_VRAM, OFF_WRAM, OFF_OAM, OFF_HRAM, OFF_FB,
     FB_WIDTH, FB_HEIGHT, FB_STRIDE, FB_SIZE,
     NINTENDO_LOGO, DMG_PALETTE,
@@ -39,11 +39,15 @@ TIMER_PERIODS = (1024, 16, 64, 256)
 class RefGameBoy:
     """Bit-exact reference model operating directly on (rom: bytearray, state: bytearray)."""
 
-    def __init__(self, rom: bytes | bytearray, state: bytearray | None = None):
+    def __init__(self, rom: bytes | bytearray, rom_pubkey: bytes = b"\x00" * 32, auth_pubkey: bytes | None = None):
         self.rom = bytearray(rom)
         assert len(self.rom) >= MIN_ROM_SIZE
-        self.state = bytearray(STATE_SIZE) if state is None else state
-        assert len(self.state) >= STATE_SIZE
+        assert len(rom_pubkey) == 32, "rom_pubkey must be 32 bytes"
+        if auth_pubkey is not None:
+            assert len(auth_pubkey) == 32, "auth_pubkey must be 32 bytes"
+        self.rom_pubkey = bytes(rom_pubkey)
+        self.auth_pubkey = bytes(auth_pubkey) if auth_pubkey is not None else None
+        self.state = bytearray(STATE_SIZE)
 
     def _u8(self, off: int) -> int:
         return self.state[off]
@@ -82,6 +86,9 @@ class RefGameBoy:
 
         self.state[:STATE_SIZE] = b"\x00" * STATE_SIZE
         self.state[OFF_MAGIC : OFF_MAGIC + 8] = MAGIC_BYTES
+        self.state[OFF_ROM_PUBKEY : OFF_ROM_PUBKEY + 32] = self.rom_pubkey
+        if self.auth_pubkey is not None:
+            self.state[OFF_AUTH_16 : OFF_AUTH_16 + 16] = self.auth_pubkey[:16]
         self._s16(OFF_AF, DMG_INIT_AF)
         self._s16(OFF_BC, DMG_INIT_BC)
         self._s16(OFF_DE, DMG_INIT_DE)
