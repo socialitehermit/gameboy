@@ -91,6 +91,7 @@ function b58encode(bytes) {
 
 export function b58decode(str) {
   if (!str) return new Uint8Array(0);
+  if (str.length > 128) throw new Error(`Base58 input too long (${str.length} chars)`);
   const bytes = [];
   for (let i = 0; i < str.length; i++) {
     const c = str.charCodeAt(i);
@@ -369,7 +370,11 @@ export function compileLegacyMessage(feePayerPubkey, recentBlockhashB58, instruc
       if (raw.length !== 32) throw new Error(`Bad pubkey length for ${a.pubkey}`);
       return raw;
     }),
-    b58decode(recentBlockhashB58),
+    (() => {
+      const bh = b58decode(recentBlockhashB58);
+      if (bh.length !== 32) throw new Error(`Bad recent blockhash length (${bh.length} bytes; expected 32)`);
+      return bh;
+    })(),
     encodeShortVec(instructions.length),
   ];
 

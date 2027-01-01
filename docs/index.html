@@ -3,27 +3,28 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src 'self' blob: https://api.devnet.solana.com https://*.solana.com; worker-src 'self' blob:; object-src 'none'; base-uri 'self'" />
   <title>Chromatic Solana Signer</title>
   <meta name="description" content="A Game Boy emulator running inside a Solana program. Pick a transaction, page through it, sign it on-chain, or play Tetris on the same emulator." />
   <link rel="icon" type="image/svg+xml" href="favicon.svg" />
   <script type="importmap">
   {
     "imports": {
-      "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
-      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+      "three": "./vendor/three/build/three.module.js",
+      "three/addons/": "./vendor/three/addons/"
     }
   }
   </script>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="style.css?v=22" />
+  <link rel="stylesheet" href="style.css?v=23" />
   <link rel="preload" href="assets/modretro.glb?v=4" as="fetch" crossorigin />
-  <link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js" />
-  <link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/loaders/GLTFLoader.js" />
-  <link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/controls/OrbitControls.js" />
-  <link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/environments/RoomEnvironment.js" />
-  <link rel="modulepreload" href="viewer3d.js?v=12" />
+  <link rel="modulepreload" href="vendor/three/build/three.module.js" />
+  <link rel="modulepreload" href="vendor/three/addons/loaders/GLTFLoader.js" />
+  <link rel="modulepreload" href="vendor/three/addons/controls/OrbitControls.js" />
+  <link rel="modulepreload" href="vendor/three/addons/environments/RoomEnvironment.js" />
+  <link rel="modulepreload" href="viewer3d.js?v=13" />
 </head>
 <body>
   <header class="topbar">
@@ -132,6 +133,10 @@
             <span>Session wallet: <code id="sessionPubkey">generating…</code></span>
             <span id="sessionBalance" class="tag">0.0000 SOL</span>
           </div>
+          <label class="session-dest-row">
+            <span>Refund address</span>
+            <input id="closeDestInput" type="text" placeholder="Solana address (required when no wallet is connected)" autocomplete="off" spellcheck="false" />
+          </label>
           <div class="session-btns">
             <button type="button" id="fundWalletBtn" class="btn btn-primary">Fund 0.10 SOL via Wallet</button>
             <button type="button" id="refreshBalBtn" class="btn">Refresh &amp; Boot</button>
@@ -227,6 +232,6 @@
     </div>
   </div>
 
-  <script type="module" src="app.js?v=26"></script>
+  <script type="module" src="app.js?v=27"></script>
 </body>
 </html>

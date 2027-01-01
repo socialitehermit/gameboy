@@ -947,6 +947,26 @@ a:hover { color: var(--aqua-lo); }
   word-break: break-all;
 }
 
+.session-dest-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 0.74rem;
+  color: var(--ink-muted);
+}
+
+.session-dest-row input {
+  width: 100%;
+  box-sizing: border-box;
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  color: var(--ink);
+  background: var(--surface-soft);
+  border: 1px solid var(--hairline);
+  border-radius: 6px;
+  padding: 5px 8px;
+}
+
 .session-btns {
   display: flex;
   gap: 8px;
