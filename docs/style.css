@@ -77,13 +77,13 @@ a:hover { color: var(--aqua-lo); }
 
 .menubar-brand {
   font-size: 0.8rem;
-  font-weight: 500;
-  color: rgba(17, 19, 14, 0.72);
+  font-weight: 600;
+  color: #0e72ff;
   white-space: nowrap;
   text-decoration: none;
   transition: color 0.14s ease;
 }
-.menubar-brand:hover { color: var(--ink); }
+.menubar-brand:hover { color: var(--aqua-border); }
 
 .menubar-right {
   display: inline-flex;
