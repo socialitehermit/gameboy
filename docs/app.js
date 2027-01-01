@@ -28,6 +28,102 @@ const EXPECTED_GENESIS = {
 };
 let rpcTrusted = false;
 
+// ---------------------------------------------------------------------------
+// Sponsored Mainnet arcade pure helpers (DOM-free; tested in tests/test_onchain_batching.mjs)
+// ARCADE_PURE_HELPERS_START
+// ---------------------------------------------------------------------------
+const ARCADE_STORAGE_TOKEN_KEY = 'leangb_arcade_token_v1';
+const ARCADE_SPONSOR_PUBKEY = 'Competes2zprAMzXTGK5m8UG7pC9Cx5pGUJTfHgUNhcA';
+const ARCADE_TOKEN_RE = /^[0-9a-f]{64}$/;
+const ARCADE_SIGN_PER_IX_SAFE = 43_000;
+const ARCADE_SIGN_PER_IX_FAST = 56_000;
+const ARCADE_DEFAULT_LAMPORTS_PER_CREDIT = 5000;
+const ARCADE_TXS_PER_TOPUP = 2000;
+const ARCADE_MAX_SIGN_BURST = 8;
+
+function arcadeTokenFromStorage(storage, cryptoObj) {
+  let stored = null;
+  try { stored = storage.getItem(ARCADE_STORAGE_TOKEN_KEY); } catch { stored = null; }
+  if (stored && ARCADE_TOKEN_RE.test(stored)) return stored;
+  const bytes = new Uint8Array(32);
+  cryptoObj.getRandomValues(bytes);
+  let token = '';
+  for (let i = 0; i < bytes.length; i++) token += bytes[i].toString(16).padStart(2, '0');
+  try { storage.setItem(ARCADE_STORAGE_TOKEN_KEY, token); } catch { /* ignore */ }
+  return token;
+}
+
+function arcadeApiHeaders(token) {
+  return {
+    Authorization: `Bearer ${token}`,
+    'Content-Type': 'application/json',
+  };
+}
+
+function arcadeDockLabelFor(player) {
+  if (!player || typeof player !== 'object') return 'Arcade';
+  if (player.freeState === 1) return 'Free Run';
+  const credits = Number(player.txCredits || 0);
+  if (credits > 0) return `${credits.toLocaleString('en-US')} txs`;
+  if (player.freeState === 0) return '1 Free Run';
+  return 'Top Up';
+}
+
+function arcadeCreditsLabel(player) {
+  if (!player || typeof player !== 'object') return 'Top Up';
+  if (player.freeState === 1) return 'Free Run';
+  const credits = Number(player.txCredits || 0);
+  if (credits > 0) return `${credits.toLocaleString('en-US')} tx credits`;
+  if (player.freeState === 0) return '1 Free Attempt';
+  return 'Top Up';
+}
+
+function arcadeRecoverMessage(senderWallet, ts) {
+  return `gameboy.hrmt.cc recover ${senderWallet} ${ts}`;
+}
+
+function arcadeTopupLamports(lamportsPerCredit) {
+  return (Number(lamportsPerCredit) || ARCADE_DEFAULT_LAMPORTS_PER_CREDIT) * ARCADE_TXS_PER_TOPUP;
+}
+
+function arcadeNeedsTopup(status, data) {
+  return status === 402 || data?.code === 'NEED_TOPUP';
+}
+
+function buildArcadeFrameBatch({ joypadMask = 0, framesPerTx = 1, maxInsns = 17000 } = {}) {
+  const count = Math.max(1, Math.floor(Number(framesPerTx) || 1));
+  const frames = [];
+  for (let i = 0; i < count; i++) {
+    frames.push({
+      joypadMask,
+      maxInsns,
+      renderPpu: i === count - 1 ? 1 : 0,
+    });
+  }
+  return frames;
+}
+
+function arcadeSignPerIxInsns(landedInsns, queuedMaxEnd) {
+  if (landedInsns >= 1_450_000 && queuedMaxEnd + 112_256 <= 16_000_000) return ARCADE_SIGN_PER_IX_FAST;
+  return ARCADE_SIGN_PER_IX_SAFE;
+}
+
+function buildArcadeSignBurst({ landedInsns = 0, queuedInsns = 0, nonce = 1, targetInsns = 17_550_000, maxBurst = ARCADE_MAX_SIGN_BURST } = {}) {
+  let queuedEnd = landedInsns + queuedInsns;
+  const items = [];
+  let burstInsns = 0;
+  for (let i = 0; i < maxBurst && queuedEnd < targetInsns; i++) {
+    const perIx = arcadeSignPerIxInsns(landedInsns, queuedEnd);
+    const ix0Insns = perIx + ((nonce + i) & 0xff);
+    items.push({ ix0Insns, ix1Insns: perIx });
+    const txInsns = ix0Insns + perIx;
+    burstInsns += txInsns;
+    queuedEnd += txInsns;
+  }
+  return { items, nextNonce: nonce + items.length, burstInsns };
+}
+// ARCADE_PURE_HELPERS_END
+
 const CARTRIDGES = [
   { id: 'v2_pq', title: 'V2 PQ', fullTitle: 'V2 PQ (SIMD-0759)', tag: null, tagCls: '', mode: 'signer' },
   { id: 'legacy_multi_danger', title: 'Legacy 3-ix', fullTitle: 'Legacy, 3 instructions', tag: 'DANGER', tagCls: 'tag-danger', mode: 'signer' },
@@ -125,6 +221,31 @@ const exportTxnsBtn = document.getElementById('exportTxnsBtn');
 const sessionRentNote = document.getElementById('sessionRentNote');
 const gameControls = document.getElementById('gameControls');
 const gamePauseBtn = document.getElementById('gamePauseBtn');
+const sessionDrawerTitle = document.getElementById('sessionDrawerTitle');
+const closeSessionDrawerBtn = document.getElementById('closeSessionDrawerBtn');
+const arcadePane = document.getElementById('arcadePane');
+const legacyPane = document.getElementById('legacyPane');
+const arcadeCreditsPill = document.getElementById('arcadeCreditsPill');
+const arcadeBestPill = document.getElementById('arcadeBestPill');
+const arcadeWalletInput = document.getElementById('arcadeWalletInput');
+const arcadeNameInput = document.getElementById('arcadeNameInput');
+const saveWalletBtn = document.getElementById('saveWalletBtn');
+const recoverWalletBtn = document.getElementById('recoverWalletBtn');
+const arcadeSponsorAddr = document.getElementById('arcadeSponsorAddr');
+const copySponsorBtn = document.getElementById('copySponsorBtn');
+const sendSolBtn = document.getElementById('sendSolBtn');
+const checkDepositBtn = document.getElementById('checkDepositBtn');
+const arcadeTopupStatus = document.getElementById('arcadeTopupStatus');
+const legacyReclaimWrap = document.getElementById('legacyReclaimWrap');
+const legacyReclaimToggle = document.getElementById('legacyReclaimToggle');
+const legacySessionBox = document.getElementById('legacySessionBox');
+const openLeaderboardBtn = document.getElementById('openLeaderboardBtn');
+const leaderboardModal = document.getElementById('leaderboardModal');
+const closeLeaderboardBtn = document.getElementById('closeLeaderboardBtn');
+const closeLeaderboardDot = document.getElementById('closeLeaderboardDot');
+const refreshLeaderboardBtn = document.getElementById('refreshLeaderboardBtn');
+const leaderboardEmpty = document.getElementById('leaderboardEmpty');
+const leaderboardRows = document.getElementById('leaderboardRows');
 
 // Runtime state
 let deployment = null;
@@ -178,6 +299,25 @@ let clusterShortLabel = 'Mainnet';
 let clusterPrettyLabel = 'Solana Mainnet';
 let stateRentLamports = null;
 let txLog = loadTxLog();
+
+// Sponsored Mainnet arcade state
+let arcadeMode = false;
+let arcadeConfig = {
+  sponsorPubkey: ARCADE_SPONSOR_PUBKEY,
+  lamportsPerCredit: ARCADE_DEFAULT_LAMPORTS_PER_CREDIT,
+  freeMaxTxs: 180,
+};
+let arcadePlayer = null;
+let arcadeSlotPubkey = null;
+let arcadeWaitingToPlay = false;
+let arcadeTopupTimer = null;
+let arcadeTopupChecking = false;
+let arcadeWalletBusy = false;
+let arcadeSolBusy = false;
+let arcadeRecover = null;
+let modeSwitching = false;
+let leaderboardEntries = [];
+let leaderboardReqSeq = 0;
 
 // 3D Viewer state
 let viewer = null;
@@ -327,7 +467,17 @@ function updateModeLabels() {
   if (!chainLabel) return;
   const isLive = modeSwitchBtn.dataset.mode === 'live';
   chainLabel.textContent = isLive ? clusterShortLabel : 'Simulated';
-  if (sessionDockBtn) sessionDockBtn.hidden = !isLive;
+  if (sessionDockBtn) {
+    sessionDockBtn.hidden = !isLive;
+    const labelEl = sessionDockBtn.querySelector('span') || sessionDockBtn;
+    if (arcadeMode) {
+      labelEl.textContent = arcadeDockLabelFor(arcadePlayer);
+      sessionDockBtn.title = 'Open the Mainnet Arcade credits & top-up panel';
+    } else {
+      labelEl.textContent = 'Session';
+      sessionDockBtn.title = 'Open the Mainnet session panel (fund, backup, restore, close & reclaim)';
+    }
+  }
 }
 
 function updateCartDemoMode() {
@@ -957,6 +1107,803 @@ async function stepLocalButton(bit) {
 }
 
 // ---------------------------------------------------------------------------
+// Sponsored Mainnet Arcade: free attempt, sender-wallet credits, top-up, leaderboard
+// ---------------------------------------------------------------------------
+function bytesToBase64(bytes) {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(bin);
+}
+
+function base64ToBytes(b64) {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+async function arcadeApi(path, { method = 'GET', body = null } = {}) {
+  const token = arcadeTokenFromStorage(localStorage, crypto);
+  const init = { method, headers: arcadeApiHeaders(token), cache: 'no-store' };
+  if (body !== null) init.body = JSON.stringify(body);
+  const res = await fetch(`/api/${path}`, init);
+  let data = null;
+  try { data = await res.json(); } catch { data = null; }
+  return { status: res.status, ok: res.ok, data };
+}
+
+function arcadeStep(payload) {
+  return arcadeApi('step', { method: 'POST', body: payload });
+}
+
+function isValidSolanaAddress(addr) {
+  if (!addr) return false;
+  try { return b58decode(addr).length === 32; } catch { return false; }
+}
+
+function parseArcadeState(stateBase64) {
+  if (!stateBase64) throw new Error('Arcade response missing stateBase64');
+  return parseStateAccount(base64ToBytes(stateBase64));
+}
+
+function setSessionMsg(text, { highlight = false, ok = false } = {}) {
+  if (!sessionMsg) return;
+  sessionMsg.textContent = text || '';
+  sessionMsg.classList.toggle('highlight', Boolean(highlight));
+  sessionMsg.classList.toggle('ok', Boolean(ok));
+}
+
+async function fetchArcadeStatusSafe() {
+  try {
+    const r = await arcadeApi('status');
+    if (r.status === 404 || !r.ok || r.data?.ok !== true || r.data?.arcadeEnabled === false) {
+      return { arcade: false };
+    }
+    return { arcade: true, data: r.data };
+  } catch {
+    return { arcade: false };
+  }
+}
+
+function applyArcadeStatus(data) {
+  if (!data || typeof data !== 'object') return;
+  if (typeof data.sponsorPubkey === 'string' && data.sponsorPubkey) arcadeConfig.sponsorPubkey = data.sponsorPubkey;
+  if (Number.isFinite(Number(data.lamportsPerCredit))) arcadeConfig.lamportsPerCredit = Number(data.lamportsPerCredit);
+  if (Number.isFinite(Number(data.freeMaxTxs))) arcadeConfig.freeMaxTxs = Number(data.freeMaxTxs);
+  if (data.player && typeof data.player === 'object') {
+    arcadePlayer = data.player;
+    updateModeLabels();
+    if (!sessionDrawer.hidden) {
+      updateArcadeDrawer();
+      syncArcadePolling();
+    }
+  }
+}
+
+async function refreshArcadeStatus() {
+  const r = await arcadeApi('status');
+  if (!r.ok || r.data?.ok !== true) throw new Error(r.data?.error || `Arcade status failed (HTTP ${r.status})`);
+  applyArcadeStatus(r.data);
+  return r.data;
+}
+
+async function probeArcadeMode() {
+  const status = await fetchArcadeStatusSafe();
+  if (!status.arcade) {
+    arcadeMode = false;
+    updateModeLabels();
+    return false;
+  }
+  arcadeMode = true;
+  applyArcadeStatus(status.data);
+  updateModeLabels();
+  return true;
+}
+
+function updateDrawerMode() {
+  if (!arcadePane || !legacyPane) return;
+  const isArcade = arcadeMode;
+  arcadePane.hidden = !isArcade;
+  legacyPane.hidden = isArcade;
+  if (sessionDrawerTitle) sessionDrawerTitle.textContent = isArcade ? 'Mainnet Arcade' : 'Mainnet Session';
+  if (isArcade) {
+    let hasLegacy = false;
+    try { hasLegacy = Boolean(localStorage.getItem(STORAGE_KP_KEY)); } catch { hasLegacy = false; }
+    legacyReclaimWrap.hidden = !hasLegacy;
+    legacySessionBox.hidden = true;
+    legacyReclaimToggle.setAttribute('aria-expanded', 'false');
+    arcadeRecover = null;
+    recoverWalletBtn.hidden = true;
+    setSessionMsg('');
+  } else {
+    legacyReclaimWrap.hidden = true;
+    legacySessionBox.hidden = false;
+    setSessionMsg('');
+  }
+}
+
+function updateArcadeDrawer() {
+  if (!arcadeMode || !arcadePane) return;
+  const sponsor = arcadeConfig.sponsorPubkey || ARCADE_SPONSOR_PUBKEY;
+  if (arcadeSponsorAddr) arcadeSponsorAddr.textContent = sponsor;
+  const p = arcadePlayer;
+  if (arcadeCreditsPill) arcadeCreditsPill.textContent = arcadeCreditsLabel(p);
+  if (arcadeBestPill) {
+    const best = Number(p?.bestScore || 0);
+    arcadeBestPill.hidden = !(best > 0);
+    arcadeBestPill.textContent = best > 0 ? `Best: ${best.toLocaleString()} pts` : '';
+  }
+  if (arcadeWalletInput && document.activeElement !== arcadeWalletInput) {
+    arcadeWalletInput.value = p?.senderWallet || '';
+  }
+  if (arcadeNameInput && document.activeElement !== arcadeNameInput) {
+    arcadeNameInput.value = p?.displayName || '';
+  }
+  if (sendSolBtn) {
+    const detected = detectBrowserWallet();
+    sendSolBtn.hidden = !detected;
+    if (detected) sendSolBtn.title = `Send 0.01 SOL to Competes… from ${detected.name} for 2,000 tx credits`;
+  }
+  if (recoverWalletBtn && !arcadeRecover) recoverWalletBtn.hidden = true;
+}
+
+function stopArcadeTopupPolling() {
+  if (arcadeTopupTimer) {
+    clearInterval(arcadeTopupTimer);
+    arcadeTopupTimer = null;
+  }
+  if (arcadeTopupStatus) {
+    arcadeTopupStatus.classList.remove('polling');
+    arcadeTopupStatus.textContent = arcadeMode && !arcadePlayer?.senderWallet
+      ? 'Save your sending wallet to auto-check deposits.'
+      : 'Checking every 5s…';
+  }
+}
+
+function syncArcadePolling() {
+  if (!arcadeTopupStatus || !sessionDrawer) return;
+  const shouldPoll = arcadeMode && !sessionDrawer.hidden && Boolean(arcadePlayer?.senderWallet);
+  if (!shouldPoll) {
+    stopArcadeTopupPolling();
+    return;
+  }
+  if (!arcadeTopupTimer) {
+    arcadeTopupTimer = setInterval(() => {
+      if (!arcadeMode || sessionDrawer.hidden || !arcadePlayer?.senderWallet) {
+        stopArcadeTopupPolling();
+        return;
+      }
+      checkArcadeTopup();
+    }, 5000);
+  }
+  arcadeTopupStatus.classList.add('polling');
+  arcadeTopupStatus.textContent = 'Checking every 5s…';
+}
+
+function handleArcadeNeedTopup(message) {
+  const msg = message || 'Your free attempt is used and tx credits are empty. Top up Competes… to keep playing.';
+  gamePaused = true;
+  stopGameLoop();
+  arcadeSlotPubkey = null;
+  arcadeWaitingToPlay = true;
+  mStatus.textContent = 'TOP UP';
+  mStatus.className = 'metric-v warn';
+  pushTxRow({ title: 'Top-up needed', tag: 'TOP UP', tagCls: 'tag-game', meta: msg });
+  showSessionDrawer();
+  setSessionMsg(msg, { highlight: true });
+  refreshArcadeStatus().catch(() => {});
+  loadLeaderboard().catch(() => {});
+}
+
+async function bootArcadeCartridge(cart) {
+  if (!cart) return false;
+  const r = await arcadeApi('boot', { method: 'POST', body: { cartId: cart.id } });
+  if (arcadeNeedsTopup(r.status, r.data)) {
+    mStatus.textContent = 'TOP UP';
+    mStatus.className = 'metric-v warn';
+    handleArcadeNeedTopup(r.data?.error || 'Your free attempt is used. Top up Competes… to keep playing.');
+    return false;
+  }
+  if (r.status === 503 || r.data?.code === 'POOL_BUSY') {
+    const msg = r.data?.error || 'All Mainnet arcade slots are busy right now. Try again in a moment.';
+    mStatus.textContent = 'POOL BUSY';
+    mStatus.className = 'metric-v warn';
+    pushTxRow({ title: 'Arcade pool busy', tag: 'WAIT', tagCls: 'tag-game', meta: msg });
+    setSessionMsg(msg);
+    return false;
+  }
+  if (!r.ok || r.data?.ok !== true) throw new Error(r.data?.error || `Arcade boot failed (HTTP ${r.status})`);
+  const d = r.data;
+  arcadeSlotPubkey = d.slotPubkey || null;
+  applyArcadeStatus({ player: d.player });
+  if (!d.stateBase64) throw new Error('Arcade boot response missing stateBase64');
+  const st = parseArcadeState(d.stateBase64);
+  const bootCu = deployment?.roms?.[cart.id]?.bootCu ?? null;
+  renderSolanaState(st, { cu: bootCu });
+  if (d.signature) {
+    recordTx({
+      kind: 'boot',
+      title: `Boot ${cart.title}`,
+      signature: d.signature,
+      cu: bootCu,
+      insns: st.totalInsns,
+      frame: cart.mode === 'game' ? st.frameCount : null,
+      slot: d.slotPubkey || null,
+    });
+    pushTxRow({
+      title: `Boot ${cart.title}`,
+      tag: 'CONFIRMED',
+      tagCls: cart.mode === 'game' ? 'tag-game' : 'tag-ok',
+      meta: `${bootCu ? `${bootCu.toLocaleString()} CU · ` : ''}${st.totalInsns.toLocaleString()} insns`,
+      txSig: d.signature,
+    });
+  }
+  arcadeWaitingToPlay = false;
+  liveSessionActive = true;
+  gamePaused = false;
+  hideSessionDrawer();
+  return true;
+}
+
+async function runArcadeGameLoop(epoch) {
+  const title = activeCart.title;
+  const slotPubkey = arcadeSlotPubkey;
+  if (!slotPubkey) throw new Error('No active Mainnet arcade slot.');
+  if (!gameRowEl) {
+    gameRowEl = pushTxRow({
+      title: `${title} · Frame ${lastState?.frameCount ?? 0}`,
+      tag: 'LIVE',
+      tagCls: 'tag-game',
+      meta: 'Sponsored Mainnet arcade',
+      addr: activeRomPubkey,
+    });
+  }
+  const gameCfg = activeCart.onchain || {};
+  const frameInsns = gameCfg.maxInsns ?? 17000;
+  const txCuLimit = gameCfg.cuLimit ?? 1_400_000;
+  const maxFramesPerTx = Math.max(1, Math.min(14, gameCfg.framesPerTx ?? 14));
+  let framesPerTx = Math.min(2, maxFramesPerTx);
+  while (epoch === gameLoopEpoch && gameLoopActive && !gamePaused) {
+    const sentTap = tapGameMask;
+    tapGameMask = 0;
+    const mask = heldGameMask | sentTap;
+    const prevFrame = lastState?.frameCount ?? 0;
+    const frames = buildArcadeFrameBatch({ joypadMask: mask, framesPerTx, maxInsns: frameInsns });
+    const res = await arcadeStep({ slotPubkey, cuLimit: txCuLimit, frames });
+    if (arcadeNeedsTopup(res.status, res.data)) {
+      tapGameMask |= sentTap;
+      handleArcadeNeedTopup(res.data?.error || 'Out of tx credits. Top up Competes… to keep playing.');
+      return;
+    }
+    if (!res.ok || res.data?.ok !== true) {
+      throw new Error(res.data?.error || `Arcade step failed (HTTP ${res.status})`);
+    }
+    const d = res.data;
+    applyArcadeStatus({ player: d.player });
+    const st = parseArcadeState(d.stateBase64);
+    if (epoch !== gameLoopEpoch) return;
+    if (framesPerTx < maxFramesPerTx && (st.haltFf === 1 || st.lastInsns < frameInsns - 80)) {
+      framesPerTx = Math.min(maxFramesPerTx, framesPerTx < 4 ? framesPerTx * 2 : framesPerTx + 2);
+    }
+    recordTx({
+      kind: 'game',
+      title: `${title} · frames ${prevFrame + 1}–${st.frameCount}`,
+      signature: d.signature,
+      cu: txCuLimit,
+      insns: st.totalInsns,
+      frame: st.frameCount,
+      frameFrom: prevFrame + 1,
+    });
+    renderSolanaState(st);
+    updateTxRow(gameRowEl, {
+      title: `${title} · Frame ${st.frameCount}`,
+      tag: 'LIVE',
+      tagCls: 'tag-game',
+      meta: `${st.lastInsns.toLocaleString()} insns · ${framesPerTx} frames/tx · sponsored`,
+      txSig: d.signature,
+    });
+    if (d.tetris?.freeRunJustEnded) {
+      await handleArcadeFreeRunEnd(d.tetris, d.signature);
+      return;
+    }
+    if (d.tetris?.gameOver) {
+      handleArcadePaidGameOver(d.tetris, d.signature);
+      return;
+    }
+  }
+}
+
+async function handleArcadeFreeRunEnd(tetris, sig) {
+  const score = Number(tetris?.score || 0);
+  const lines = Number(tetris?.lines || 0);
+  const level = Number(tetris?.level || 1);
+  gamePaused = true;
+  stopGameLoop();
+  arcadeSlotPubkey = null;
+  arcadeWaitingToPlay = true;
+  const title = activeCart?.title || 'Tetris';
+  updateTxRow(gameRowEl, {
+    title: `${title} · Game Over`,
+    tag: 'COMPLETE',
+    tagCls: 'tag-game',
+    meta: `Score ${score.toLocaleString()} · ${lines.toLocaleString()} lines`,
+    txSig: sig || null,
+    progress: 100,
+  });
+  pushTxRow({
+    title: `Free run complete · Score ${score.toLocaleString()} on leaderboard`,
+    tag: 'GAME OVER',
+    tagCls: 'tag-game',
+    meta: `${lines.toLocaleString()} lines · Level ${level}`,
+    txSig: sig || null,
+  });
+  showSessionDrawer();
+  setSessionMsg(
+    `Free run complete — your score of ${score.toLocaleString()} is recorded on the leaderboard. Top up Competes… (0.01 SOL = 2,000 txs) to keep playing!`,
+    { highlight: true },
+  );
+  await loadLeaderboard().catch(() => {});
+}
+
+function handleArcadePaidGameOver(tetris, sig) {
+  const score = Number(tetris?.score || 0);
+  const lines = Number(tetris?.lines || 0);
+  gamePaused = true;
+  stopGameLoop();
+  arcadeSlotPubkey = null;
+  const title = activeCart?.title || 'Tetris';
+  updateTxRow(gameRowEl, {
+    title: `${title} · Game Over`,
+    tag: 'GAME OVER',
+    tagCls: 'tag-game',
+    meta: `Score ${score.toLocaleString()} · ${lines.toLocaleString()} lines`,
+    txSig: sig || null,
+    progress: 100,
+  });
+  pushTxRow({
+    title: `Game Over · Score ${score.toLocaleString()}`,
+    tag: 'GAME OVER',
+    tagCls: 'tag-game',
+    meta: `${lines.toLocaleString()} lines · Level ${Number(tetris?.level || 1)}`,
+    txSig: sig || null,
+  });
+  loadLeaderboard().catch(() => {});
+}
+
+async function sendArcadeButton(bit) {
+  const slotPubkey = arcadeSlotPubkey;
+  if (!slotPubkey) throw new Error('No active Mainnet arcade slot.');
+  const btnName = BTN_LABEL[bit] || 'Input';
+  const press = await arcadeStep({
+    slotPubkey,
+    cuLimit: 1_400_000,
+    frames: buildArcadeFrameBatch({ joypadMask: bit, framesPerTx: 1, maxInsns: 30000 }),
+  });
+  if (arcadeNeedsTopup(press.status, press.data)) {
+    handleArcadeNeedTopup(press.data?.error || 'Out of tx credits. Top up Competes… to keep playing.');
+    return;
+  }
+  if (!press.ok || press.data?.ok !== true) throw new Error(press.data?.error || `Arcade press failed (HTTP ${press.status})`);
+  applyArcadeStatus({ player: press.data.player });
+  let st = parseArcadeState(press.data.stateBase64);
+  renderSolanaState(st);
+  if (st.wram[0] === 0x51) {
+    await runArcadeEd25519Signing(st.totalInsns, press.data.signature, 1_400_000);
+    return;
+  }
+  recordTx({
+    kind: 'input',
+    title: `${activeCart.title} · ${btnName}`,
+    signature: press.data.signature,
+    cu: 1_400_000,
+    insns: st.totalInsns,
+  });
+  const release = await arcadeStep({
+    slotPubkey,
+    cuLimit: 400_000,
+    frames: buildArcadeFrameBatch({ joypadMask: 0, framesPerTx: 1, maxInsns: 20000 }),
+  });
+  if (arcadeNeedsTopup(release.status, release.data)) {
+    handleArcadeNeedTopup(release.data?.error || 'Out of tx credits. Top up Competes… to keep playing.');
+    return;
+  }
+  if (!release.ok || release.data?.ok !== true) throw new Error(release.data?.error || `Arcade release failed (HTTP ${release.status})`);
+  applyArcadeStatus({ player: release.data.player });
+  st = parseArcadeState(release.data.stateBase64);
+  renderSolanaState(st);
+  if (st.wram[0] === 0x51) {
+    await runArcadeEd25519Signing(st.totalInsns, release.data.signature || press.data.signature, 400_000);
+    return;
+  }
+  recordTx({
+    kind: 'input',
+    title: `${activeCart.title} · ${btnName} release`,
+    signature: release.data.signature,
+    cu: 400_000,
+    insns: st.totalInsns,
+  });
+  pushTxRow({
+    title: `${activeCart.title} · ${btnName}`,
+    tag: 'CONFIRMED',
+    tagCls: 'tag-ok',
+    meta: `${st.totalInsns.toLocaleString()} insns`,
+    txSig: release.data.signature || press.data.signature,
+  });
+}
+
+async function runArcadeEd25519Signing(insnsStart, startSig, startCu = null) {
+  const slotPubkey = arcadeSlotPubkey;
+  const initialState = lastState;
+  if (!slotPubkey) throw new Error('No active Mainnet arcade slot.');
+  if (!initialState || !initialState.wram) throw new Error('Missing signing state.');
+  signingAbort = false;
+  setSigningVisual(true);
+  verifyBadge.textContent = 'Running on-chain signing';
+  verifyBadge.className = 'verify-badge';
+  sigHexEl.classList.add('prose');
+  sigHexEl.textContent = 'Computing RFC 8032 Ed25519 on-chain…';
+
+  signingRowEl = pushTxRow({
+    title: 'On-chain Ed25519 signing',
+    tag: 'SIGNING',
+    tagCls: 'tag-game',
+    meta: '1 tx confirmed · 1%',
+    txSig: startSig,
+    progress: 1,
+  });
+  recordTx({
+    kind: 'sign-start',
+    title: 'On-chain Ed25519 signing start',
+    signature: startSig,
+    cu: startCu,
+    insns: insnsStart,
+  });
+
+  const t0 = performance.now();
+  const MAX_CONCURRENT = 2;
+  let sentTxs = 1;
+  let nonce = 1;
+  let lastSig = startSig;
+  let cur = initialState;
+  let targetInsns = expectedSignInsns(activeCart?.id);
+  let landedInsns = Math.max(0, cur.totalInsns - insnsStart);
+  let queuedInsns = 0;
+  let burstError = null;
+  const inFlight = new Set();
+
+  const launchBurst = () => {
+    if (signingAbort || cur.wram[0] === 0xa1) return;
+    const burst = buildArcadeSignBurst({
+      landedInsns,
+      queuedInsns,
+      nonce,
+      targetInsns,
+      maxBurst: ARCADE_MAX_SIGN_BURST,
+    });
+    if (!burst.items.length) return;
+    nonce = burst.nextNonce;
+    queuedInsns += burst.burstInsns;
+    const promise = arcadeStep({ slotPubkey, signBurst: burst.items })
+      .then((res) => {
+        if (signingAbort) return;
+        if (arcadeNeedsTopup(res.status, res.data)) {
+          burstError = Object.assign(new Error(res.data?.error || 'Out of tx credits during signing.'), { needTopup: true });
+          signingAbort = true;
+          return;
+        }
+        if (!res.ok || res.data?.ok !== true) {
+          throw new Error(res.data?.error || `Signing burst failed (HTTP ${res.status})`);
+        }
+        applyArcadeStatus({ player: res.data.player });
+        const sigs = Array.isArray(res.data.signatures)
+          ? res.data.signatures.filter((s) => typeof s === 'string' && s)
+          : [];
+        sentTxs += sigs.length;
+        if (sigs.length) {
+          lastSig = sigs[sigs.length - 1];
+          recordTxs(sigs.map((signature) => ({
+            kind: 'sign',
+            title: 'On-chain Ed25519 sign batch',
+            signature,
+            cu: 1_400_000,
+            insns: burst.burstInsns,
+          })));
+        }
+        if (res.data.stateBase64) {
+          const next = parseArcadeState(res.data.stateBase64);
+          if (next.totalInsns >= cur.totalInsns || next.wram[0] === 0xa1) cur = next;
+          landedInsns = Math.max(0, cur.totalInsns - insnsStart);
+        }
+        if (cur.wram[0] !== 0xa1 && landedInsns >= targetInsns) {
+          targetInsns = landedInsns + ARCADE_SIGN_PER_IX_SAFE * 2;
+        }
+        const pct = Math.min(99, Math.round((landedInsns / targetInsns) * 100));
+        mStatus.textContent = `SIGNING ${pct}%`;
+        updateTxRow(signingRowEl, {
+          meta: `${sentTxs} txs · ${pct}%`,
+          txSig: lastSig,
+          progress: pct,
+        });
+      })
+      .catch((err) => {
+        if (!burstError) burstError = err;
+      })
+      .finally(() => {
+        queuedInsns = Math.max(0, queuedInsns - burst.burstInsns);
+        inFlight.delete(promise);
+      });
+    inFlight.add(promise);
+  };
+
+  try {
+    while (!signingAbort && cur.wram[0] !== 0xa1) {
+      while (!signingAbort && inFlight.size < MAX_CONCURRENT && cur.wram[0] !== 0xa1) {
+        const before = inFlight.size;
+        launchBurst();
+        if (inFlight.size === before) break;
+      }
+      if (burstError) break;
+      if (!inFlight.size) {
+        if (cur.wram[0] === 0xa1) break;
+        if (landedInsns >= targetInsns) {
+          targetInsns = landedInsns + ARCADE_SIGN_PER_IX_SAFE * 2;
+          continue;
+        }
+        break;
+      }
+      await Promise.race(inFlight);
+    }
+    if (inFlight.size) await Promise.all([...inFlight]);
+    if (burstError) {
+      if (burstError.needTopup) {
+        handleArcadeNeedTopup(burstError.message);
+        return;
+      }
+      throw burstError;
+    }
+    if (signingAbort) return;
+    if (cur.wram[0] !== 0xa1) throw new Error('Signing stalled before completion.');
+    const finalRes = await arcadeStep({
+      slotPubkey,
+      cuLimit: 400_000,
+      frames: buildArcadeFrameBatch({ joypadMask: 0, framesPerTx: 1, maxInsns: 25000 }),
+    });
+    if (arcadeNeedsTopup(finalRes.status, finalRes.data)) {
+      handleArcadeNeedTopup(finalRes.data?.error || 'Out of tx credits.');
+      return;
+    }
+    if (!finalRes.ok || finalRes.data?.ok !== true) {
+      throw new Error(finalRes.data?.error || `Final frame failed (HTTP ${finalRes.status})`);
+    }
+    applyArcadeStatus({ player: finalRes.data.player });
+    const finalState = parseArcadeState(finalRes.data.stateBase64);
+    const finalSig = finalRes.data.signature;
+    const secs = ((performance.now() - t0) / 1000).toFixed(2);
+    renderSolanaState(finalState);
+    recordTx({
+      kind: 'sign',
+      title: 'On-chain Ed25519 final frame',
+      signature: finalSig,
+      cu: 400_000,
+      insns: finalState.totalInsns,
+    });
+    updateTxRow(signingRowEl, {
+      title: 'On-chain Ed25519 signed',
+      tag: 'SIGNED',
+      tagCls: 'tag-ok',
+      meta: `${sentTxs + 1} txs · ${secs}s`,
+      txSig: finalSig,
+      progress: 100,
+    });
+  } finally {
+    signingAbort = true;
+    setSigningVisual(false);
+    signingRowEl = null;
+  }
+}
+
+async function resumeArcadeAfterTopup() {
+  if (busy) return false;
+  arcadeWaitingToPlay = false;
+  const cart = activeCart || CARTRIDGES.find((c) => c.id === 'tetris') || CARTRIDGES[4];
+  liveSessionActive = true;
+  gamePaused = false;
+  arcadeSlotPubkey = null;
+  setModeSwitch('live');
+  hideSessionDrawer();
+  await selectCartridge(cart);
+  return true;
+}
+
+async function maybeResumeArcadeAfterTopup() {
+  if (!arcadeMode || !arcadePlayer?.canPlay) return false;
+  if (busy) {
+    try { await waitForIdle(15000); } catch { return false; }
+  }
+  return resumeArcadeAfterTopup();
+}
+
+async function checkArcadeTopup({ manual = false } = {}) {
+  if (arcadeTopupChecking || !arcadeMode) return null;
+  if (manual && !arcadePlayer?.senderWallet) {
+    setSessionMsg('Save your sending wallet first, then send SOL to Competes… and check again.', { highlight: true });
+    return null;
+  }
+  arcadeTopupChecking = true;
+  try {
+    const r = await arcadeApi('check-topup', { method: 'POST', body: {} });
+    if (!r.ok || r.data?.ok !== true) {
+      if (manual) setSessionMsg(r.data?.error || `Deposit check failed (HTTP ${r.status}).`, { highlight: true });
+      return null;
+    }
+    const d = r.data;
+    applyArcadeStatus({ player: d.player });
+    const newlyTxs = Number(d.newlyCreditedTxs || 0);
+    const newlyLamports = Number(d.newlyCreditedLamports || 0);
+    const matched = Array.isArray(d.matchedSigs) ? d.matchedSigs.filter((sig) => typeof sig === 'string' && sig) : [];
+    if (newlyTxs > 0) {
+      const creditMsg = `+${newlyTxs.toLocaleString()} tx credits added!`;
+      if (matched.length) {
+        recordTxs(matched.map((signature) => ({
+          kind: 'topup',
+          title: `Arcade top-up +${newlyTxs.toLocaleString()} tx credits`,
+          signature,
+        })));
+      }
+      const solText = newlyLamports > 0 ? `${solAmount(newlyLamports, 4)} SOL · ` : '';
+      pushTxRow({
+        title: creditMsg,
+        tag: 'CREDITED',
+        tagCls: 'tag-ok',
+        meta: `${solText}${matched.length} tx${matched.length === 1 ? '' : 's'} matched`,
+        txSig: matched[matched.length - 1] || null,
+      });
+      updateArcadeDrawer();
+      updateModeLabels();
+      setSessionMsg(creditMsg, { ok: true });
+      if (arcadeWaitingToPlay) await maybeResumeArcadeAfterTopup();
+    } else if (manual) {
+      setSessionMsg('No new deposit found yet. Send SOL to Competes… and we\'ll credit it automatically.', { highlight: false });
+    }
+    return d;
+  } catch (err) {
+    if (manual) setSessionMsg(err?.message || String(err), { highlight: true });
+    return null;
+  } finally {
+    arcadeTopupChecking = false;
+  }
+}
+
+function renderLeaderboardError(message) {
+  leaderboardEntries = [];
+  if (leaderboardRows) leaderboardRows.textContent = '';
+  if (leaderboardEmpty) {
+    leaderboardEmpty.hidden = false;
+    leaderboardEmpty.textContent = message;
+  }
+}
+
+function renderLeaderboard(entries) {
+  if (!leaderboardRows || !leaderboardEmpty) return;
+  leaderboardRows.textContent = '';
+  if (!entries.length) {
+    leaderboardEmpty.hidden = false;
+    leaderboardEmpty.textContent = 'No verified runs yet. Play your free attempt on Mainnet to claim #1.';
+    return;
+  }
+  leaderboardEmpty.hidden = true;
+  const selfWallet = arcadePlayer?.senderWallet || null;
+  for (const entry of entries) {
+    const row = document.createElement('div');
+    row.className = 'lb-row';
+    if (selfWallet && entry.senderWallet && entry.senderWallet === selfWallet) row.classList.add('self');
+
+    const rank = Number(entry.rank || 0);
+    const rankEl = document.createElement('span');
+    rankEl.className = 'lb-rank';
+    if (rank >= 1 && rank <= 3) rankEl.classList.add(`lb-rank-${rank}`);
+    rankEl.textContent = rank > 0 ? String(rank) : '–';
+
+    const playerEl = document.createElement('div');
+    playerEl.className = 'lb-player';
+    const nameEl = document.createElement('span');
+    nameEl.className = 'lb-name';
+    nameEl.textContent = entry.displayName || 'Anonymous';
+    const walletEl = document.createElement('span');
+    walletEl.className = 'lb-wallet';
+    walletEl.textContent = entry.walletShort || shortPk(entry.senderWallet);
+    playerEl.append(nameEl, walletEl);
+
+    const scoreEl = document.createElement('span');
+    scoreEl.className = 'lb-score';
+    scoreEl.textContent = Number(entry.score || 0).toLocaleString();
+
+    const linesEl = document.createElement('span');
+    linesEl.className = 'lb-lines';
+    linesEl.textContent = `${Number(entry.lines || 0).toLocaleString()} · Lv ${Number(entry.level || 1)}`;
+
+    const proofEl = document.createElement('a');
+    proofEl.className = 'lb-proof';
+    if (entry.txSig) {
+      proofEl.href = `https://explorer.solana.com/tx/${entry.txSig}`;
+      proofEl.target = '_blank';
+      proofEl.rel = 'noopener noreferrer';
+      proofEl.textContent = 'Proof ↗';
+      proofEl.setAttribute('aria-label', `View proof for ${entry.displayName || 'player'} on Solana Explorer`);
+    } else {
+      proofEl.textContent = '—';
+    }
+
+    row.append(rankEl, playerEl, scoreEl, linesEl, proofEl);
+    leaderboardRows.appendChild(row);
+  }
+}
+
+async function loadLeaderboard() {
+  const seq = ++leaderboardReqSeq;
+  if (refreshLeaderboardBtn) refreshLeaderboardBtn.disabled = true;
+  if (leaderboardEmpty && !leaderboardEntries.length) {
+    leaderboardEmpty.hidden = false;
+    leaderboardEmpty.textContent = 'Loading leaderboard…';
+  }
+  try {
+    const r = await arcadeApi('leaderboard');
+    if (seq !== leaderboardReqSeq) return;
+    if (!r.ok || r.data?.ok !== true) {
+      renderLeaderboardError(r.status === 404
+        ? 'Leaderboard is unavailable in offline preview.'
+        : (r.data?.error || `Could not load leaderboard (HTTP ${r.status}).`));
+      return;
+    }
+    if (typeof r.data.sponsorPubkey === 'string' && r.data.sponsorPubkey) arcadeConfig.sponsorPubkey = r.data.sponsorPubkey;
+    leaderboardEntries = Array.isArray(r.data.entries) ? r.data.entries : [];
+    renderLeaderboard(leaderboardEntries);
+  } catch (err) {
+    if (seq !== leaderboardReqSeq) return;
+    renderLeaderboardError(err?.message ? `Could not load leaderboard: ${err.message}` : 'Could not load leaderboard.');
+  } finally {
+    if (seq === leaderboardReqSeq && refreshLeaderboardBtn) refreshLeaderboardBtn.disabled = false;
+  }
+}
+
+function openLeaderboardModal() {
+  if (!leaderboardModal || !leaderboardModal.hidden) return;
+  heldGameMask = 0;
+  tapGameMask = 0;
+  leaderboardModal.hidden = false;
+  requestAnimationFrame(() => leaderboardModal.classList.add('open'));
+  document.body.classList.add('modal-open');
+  closeLeaderboardBtn.focus({ preventScroll: true });
+  loadLeaderboard();
+}
+
+function closeLeaderboardModal() {
+  if (!leaderboardModal || leaderboardModal.hidden) return;
+  leaderboardModal.classList.remove('open');
+  if (proofsModal.hidden) document.body.classList.remove('modal-open');
+  setTimeout(() => {
+    if (!leaderboardModal.classList.contains('open')) leaderboardModal.hidden = true;
+  }, 200);
+  openLeaderboardBtn.focus({ preventScroll: true });
+}
+
+async function walletMatchesSender(detected, senderWallet) {
+  if (!detected?.provider) return false;
+  let pk = detected.provider.publicKey?.toBase58?.() || null;
+  if (!pk) {
+    try {
+      const resp = await detected.provider.connect();
+      pk = (resp?.publicKey ?? detected.provider.publicKey)?.toBase58?.() || null;
+    } catch {
+      return false;
+    }
+  }
+  return pk === senderWallet;
+}
+
+// ---------------------------------------------------------------------------
 // Mode 2: Live Mainnet Session
 // ---------------------------------------------------------------------------
 async function ensureSessionKeypairs() {
@@ -1090,7 +2037,7 @@ async function activateLiveSession() {
     liveSessionActive = true;
     setModeSwitch('live');
     closeSessionBtn.hidden = false;
-    sessionDrawer.hidden = true;
+    hideSessionDrawer();
     sessionMsg.textContent = sessionNotice;
 
     if (activeCart) await bootCurrentCartridgeOnChain();
@@ -1569,8 +2516,12 @@ async function runOnChainGameLoop(epoch) {
 
 async function runGameLoop(epoch) {
   try {
-    if (liveSessionActive) await runOnChainGameLoop(epoch);
-    else await runSimGameLoop(epoch);
+    if (liveSessionActive) {
+      if (arcadeMode) await runArcadeGameLoop(epoch);
+      else await runOnChainGameLoop(epoch);
+    } else {
+      await runSimGameLoop(epoch);
+    }
   } catch (err) {
     if (epoch !== gameLoopEpoch) return;
     pushTxRow({
@@ -1589,7 +2540,20 @@ async function runGameLoop(epoch) {
 }
 
 function startGameLoop() {
-  if (!activeCart || activeCart.mode !== 'game' || gamePaused || gameLoopActive) return;
+  if (!activeCart || activeCart.mode !== 'game') return;
+  if (arcadeMode && liveSessionActive && !arcadeSlotPubkey) {
+    gamePaused = true;
+    updateGameControlUI();
+    if (arcadePlayer?.canPlay) {
+      resumeArcadeAfterTopup().catch(() => {});
+    } else {
+      arcadeWaitingToPlay = true;
+      showSessionDrawer();
+      setSessionMsg('Top up Competes… to keep playing.', { highlight: true });
+    }
+    return;
+  }
+  if (gamePaused || gameLoopActive) return;
   if (!deployment || !activeRomPubkey) return;
   gameLoopActive = true;
   const epoch = ++gameLoopEpoch;
@@ -1634,11 +2598,16 @@ async function selectCartridge(cart, sourceBtn = null) {
     if (sourceBtn && cart.id !== prevCartId) playCartridgeInsertFor(cart, sourceBtn);
 
     if (liveSessionActive) {
-      await bootCurrentCartridgeOnChain();
+      if (arcadeMode) {
+        bootOk = await bootArcadeCartridge(cart);
+      } else {
+        await bootCurrentCartridgeOnChain();
+        bootOk = true;
+      }
     } else {
       await bootLocalCartridge();
+      bootOk = true;
     }
-    bootOk = true;
   } catch (err) {
     mStatus.textContent = 'RPC ERROR';
     mStatus.className = 'metric-v danger';
@@ -1681,7 +2650,8 @@ async function handleButtonPress(name) {
   busy = true;
   try {
     if (liveSessionActive) {
-      await sendOnChainButton(bit);
+      if (arcadeMode) await sendArcadeButton(bit);
+      else await sendOnChainButton(bit);
     } else {
       await stepLocalButton(bit);
     }
@@ -1802,7 +2772,7 @@ function openProofsModal() {
 function closeProofsModal() {
   if (proofsModal.hidden) return;
   proofsModal.classList.remove('open');
-  document.body.classList.remove('modal-open');
+  if (!leaderboardModal || leaderboardModal.hidden) document.body.classList.remove('modal-open');
   setTimeout(() => {
     if (!proofsModal.classList.contains('open')) proofsModal.hidden = true;
   }, 200);
@@ -1865,7 +2835,21 @@ const KEY_MAP = {
   KeyQ: 'select', Backspace: 'select',
 };
 
+function isTypingTarget(target) {
+  if (!target || typeof target !== 'object') return false;
+  if (target.isContentEditable) return true;
+  const tag = target.tagName;
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+}
+
 window.addEventListener('keydown', (e) => {
+  if (leaderboardModal && !leaderboardModal.hidden) {
+    if (e.code === 'Escape') {
+      e.preventDefault();
+      closeLeaderboardModal();
+    }
+    return;
+  }
   if (!proofsModal.hidden) {
     if (e.code === 'Escape') {
       e.preventDefault();
@@ -1873,6 +2857,7 @@ window.addEventListener('keydown', (e) => {
     }
     return;
   }
+  if (isTypingTarget(e.target)) return;
   if (e.code === 'KeyP' && activeCart?.mode === 'game') {
     e.preventDefault();
     gamePauseBtn.click();
@@ -1888,6 +2873,8 @@ window.addEventListener('keydown', (e) => {
 
 window.addEventListener('keyup', (e) => {
   if (!proofsModal.hidden) return;
+  if (leaderboardModal && !leaderboardModal.hidden) return;
+  if (isTypingTarget(e.target)) return;
   const name = KEY_MAP[e.code];
   if (!name) return;
   if (viewer) viewer.pressVisual(name, false);
@@ -1899,8 +2886,18 @@ window.addEventListener('blur', () => {
   tapGameMask = 0;
 });
 
-gamePauseBtn.addEventListener('click', () => {
+gamePauseBtn.addEventListener('click', async () => {
   if (busy || !activeCart || activeCart.mode !== 'game') return;
+  if (arcadeMode && liveSessionActive && !arcadeSlotPubkey) {
+    if (arcadePlayer?.canPlay) {
+      await resumeArcadeAfterTopup();
+      return;
+    }
+    arcadeWaitingToPlay = true;
+    showSessionDrawer();
+    setSessionMsg('Top up Competes… to keep playing.', { highlight: true });
+    return;
+  }
   if (gamePaused) {
     gamePaused = false;
     startGameLoop();
@@ -1941,15 +2938,29 @@ function centerSessionDrawer() {
 let sessionDrawerMoved = false;
 
 function showSessionDrawer() {
+  const wasHidden = sessionDrawer.hidden;
   sessionDrawer.hidden = false;
   sessionDrawer.classList.remove('dragging');
   sessionDrawerMoved = false;
   sessionDrawer.style.left = '0px';
   sessionDrawer.style.top = '0px';
   centerSessionDrawer();
+  if (wasHidden) updateDrawerMode();
+  updateArcadeDrawer();
+  syncArcadePolling();
+  if (wasHidden && arcadeMode && arcadePlayer?.senderWallet) {
+    checkArcadeTopup();
+  }
   requestAnimationFrame(() => {
     if (!sessionDrawer.hidden && !sessionDrawerMoved) centerSessionDrawer();
   });
+}
+
+function hideSessionDrawer() {
+  if (!sessionDrawer) return;
+  sessionDrawer.hidden = true;
+  sessionDrawer.classList.remove('dragging');
+  stopArcadeTopupPolling();
 }
 
 if (typeof ResizeObserver !== 'undefined') {
@@ -2001,8 +3012,7 @@ window.addEventListener('resize', () => {
 });
 
 // Left-to-right mode toggle: Simulate <-> Mainnet
-modeSwitchBtn.addEventListener('click', async () => {
-  if (busy) return;
+async function handleModeToggle() {
   await haltGameLoop();
   heldGameMask = 0;
   tapGameMask = 0;
@@ -2011,13 +3021,38 @@ modeSwitchBtn.addEventListener('click', async () => {
   localGb = null;
   const wantLive = modeSwitchBtn.dataset.mode !== 'live';
   if (!wantLive) {
-    sessionDrawer.hidden = true;
-    sessionDrawer.classList.remove('dragging');
+    hideSessionDrawer();
     liveSessionActive = false;
+    arcadeSlotPubkey = null;
+    arcadeWaitingToPlay = false;
     setModeSwitch('sim');
     if (activeCart) await selectCartridge(activeCart);
     return;
   }
+
+  // Sponsored Mainnet arcade: zero-deposit flip when /api/status is live.
+  const arcadeStatus = await fetchArcadeStatusSafe();
+  if (arcadeStatus.arcade) {
+    arcadeMode = true;
+    applyArcadeStatus(arcadeStatus.data);
+    updateModeLabels();
+    if (arcadePlayer?.canPlay) {
+      liveSessionActive = true;
+      setModeSwitch('live');
+      hideSessionDrawer();
+      const cart = activeCart || CARTRIDGES.find((c) => c.id === 'tetris') || CARTRIDGES[4];
+      await selectCartridge(cart);
+      return;
+    }
+    arcadeWaitingToPlay = true;
+    setModeSwitch('sim');
+    showSessionDrawer();
+    setSessionMsg('Your free attempt is used. Link your sending wallet and top up Competes… to play on Mainnet.', { highlight: true });
+    return;
+  }
+  arcadeMode = false;
+  updateModeLabels();
+  updateDrawerMode();
 
   showSessionDrawer();
   setModeSwitch('live');
@@ -2063,6 +3098,16 @@ modeSwitchBtn.addEventListener('click', async () => {
     }
   } catch (err) {
     sessionMsg.textContent = err.message || String(err);
+  }
+}
+
+modeSwitchBtn.addEventListener('click', async () => {
+  if (busy || modeSwitching) return;
+  modeSwitching = true;
+  try {
+    await handleModeToggle();
+  } finally {
+    modeSwitching = false;
   }
 });
 
@@ -2238,9 +3283,226 @@ refreshBalBtn.addEventListener('click', () => activateLiveSession());
 if (sessionDockBtn) {
   sessionDockBtn.addEventListener('click', () => {
     showSessionDrawer();
-    if (rpc) refreshSessionBalance().catch(() => {});
+    if (arcadeMode) refreshArcadeStatus().catch(() => {});
+    else if (rpc) refreshSessionBalance().catch(() => {});
   });
 }
+
+// ---------------------------------------------------------------------------
+// Sponsored arcade drawer, wallet link/recovery, top-up, legacy reclaim, leaderboard
+// ---------------------------------------------------------------------------
+function resetArcadeRecover() {
+  arcadeRecover = null;
+  if (recoverWalletBtn) recoverWalletBtn.hidden = true;
+}
+
+arcadeWalletInput.addEventListener('input', () => {
+  if (arcadeRecover && arcadeWalletInput.value.trim() !== arcadeRecover.senderWallet) resetArcadeRecover();
+});
+
+saveWalletBtn.addEventListener('click', async () => {
+  if (arcadeWalletBusy) return;
+  const senderWallet = (arcadeWalletInput.value || '').trim();
+  const displayName = (arcadeNameInput.value || '').trim();
+  if (!isValidSolanaAddress(senderWallet)) {
+    setSessionMsg('Enter a valid Solana wallet address (32-byte base58).', { highlight: true });
+    return;
+  }
+  arcadeWalletBusy = true;
+  saveWalletBtn.disabled = true;
+  try {
+    const body = { senderWallet };
+    if (displayName) body.displayName = displayName;
+    const r = await arcadeApi('register-wallet', { method: 'POST', body });
+    if (r.status === 409) {
+      const err = r.data?.error || 'This wallet is already linked to another browser.';
+      const detected = detectBrowserWallet();
+      if (detected && await walletMatchesSender(detected, senderWallet)) {
+        arcadeRecover = { senderWallet, displayName };
+        recoverWalletBtn.hidden = false;
+        setSessionMsg(`${err} Sign a recovery message with ${detected.name} to verify ownership.`, { highlight: true });
+      } else {
+        resetArcadeRecover();
+        setSessionMsg(`${err} Open this site in the wallet's original browser, or use a different wallet.`, { highlight: true });
+      }
+      return;
+    }
+    if (!r.ok || r.data?.ok !== true) throw new Error(r.data?.error || `Wallet link failed (HTTP ${r.status})`);
+    resetArcadeRecover();
+    applyArcadeStatus({ player: r.data.player });
+    updateArcadeDrawer();
+    syncArcadePolling();
+    setSessionMsg(r.data.player?.displayName ? `Wallet linked as ${r.data.player.displayName}.` : 'Sending wallet linked.', { ok: true });
+  } catch (err) {
+    setSessionMsg(err?.message || String(err), { highlight: true });
+  } finally {
+    arcadeWalletBusy = false;
+    saveWalletBtn.disabled = false;
+  }
+});
+
+recoverWalletBtn.addEventListener('click', async () => {
+  if (arcadeWalletBusy || !arcadeRecover) return;
+  const detected = detectBrowserWallet();
+  if (!detected) {
+    setSessionMsg('No Solana wallet extension found to verify ownership.', { highlight: true });
+    return;
+  }
+  const { senderWallet, displayName } = arcadeRecover;
+  arcadeWalletBusy = true;
+  recoverWalletBtn.disabled = true;
+  try {
+    const resp = await detected.provider.connect();
+    const walletPk = (resp?.publicKey ?? detected.provider.publicKey).toBase58();
+    if (walletPk !== senderWallet) {
+      throw new Error(`Connected ${detected.name} wallet ${shortPk(walletPk)} does not match ${shortPk(senderWallet)}.`);
+    }
+    const ts = Math.floor(Date.now() / 1000);
+    const msgBytes = new TextEncoder().encode(arcadeRecoverMessage(senderWallet, ts));
+    const sig = normalizeWalletSignature(await detected.provider.signMessage(msgBytes, 'utf8'));
+    const body = {
+      senderWallet,
+      recoverSignatureBase64: bytesToBase64(sig),
+      recoverTimestamp: ts,
+    };
+    if (displayName) body.displayName = displayName;
+    const r = await arcadeApi('register-wallet', { method: 'POST', body });
+    if (!r.ok || r.data?.ok !== true) throw new Error(r.data?.error || `Recovery failed (HTTP ${r.status})`);
+    resetArcadeRecover();
+    applyArcadeStatus({ player: r.data.player });
+    updateArcadeDrawer();
+    syncArcadePolling();
+    setSessionMsg('Wallet verified and linked to this browser.', { ok: true });
+  } catch (err) {
+    setSessionMsg(err?.message || String(err), { highlight: true });
+  } finally {
+    arcadeWalletBusy = false;
+    recoverWalletBtn.disabled = false;
+  }
+});
+
+copySponsorBtn.addEventListener('click', async () => {
+  const sponsor = arcadeConfig.sponsorPubkey || ARCADE_SPONSOR_PUBKEY;
+  try {
+    await navigator.clipboard.writeText(sponsor);
+    copySponsorBtn.textContent = 'Copied!';
+    setTimeout(() => { copySponsorBtn.textContent = 'Copy Address'; }, 1500);
+    setSessionMsg('Sponsor address copied.');
+  } catch {
+    setSessionMsg('Copy failed — select the address above and copy it manually.', { highlight: true });
+  }
+});
+
+checkDepositBtn.addEventListener('click', async () => {
+  if (arcadeTopupChecking) return;
+  checkDepositBtn.disabled = true;
+  try {
+    await checkArcadeTopup({ manual: true });
+  } finally {
+    checkDepositBtn.disabled = false;
+  }
+});
+
+sendSolBtn.addEventListener('click', async () => {
+  if (arcadeSolBusy) return;
+  const detected = detectBrowserWallet();
+  if (!detected) {
+    setSessionMsg('No Solana wallet extension found. Send 0.01 SOL manually to Competes… and click Check Deposit.', { highlight: true });
+    return;
+  }
+  arcadeSolBusy = true;
+  sendSolBtn.disabled = true;
+  try {
+    const resp = await detected.provider.connect();
+    const walletPk = (resp?.publicKey ?? detected.provider.publicKey).toBase58();
+    arcadeWalletInput.value = walletPk;
+    const displayName = (arcadeNameInput.value || '').trim();
+    if (arcadePlayer?.senderWallet !== walletPk) {
+      const body = { senderWallet: walletPk };
+      if (displayName) body.displayName = displayName;
+      const reg = await arcadeApi('register-wallet', { method: 'POST', body });
+      if (reg.status === 409) {
+        const err = reg.data?.error || 'This wallet is already linked to another browser.';
+        arcadeRecover = { senderWallet: walletPk, displayName };
+        recoverWalletBtn.hidden = false;
+        setSessionMsg(`${err} Click "Verify & Recover via Wallet Signature" to link it to this browser.`, { highlight: true });
+        return;
+      }
+      if (!reg.ok || reg.data?.ok !== true) throw new Error(reg.data?.error || `Wallet link failed (HTTP ${reg.status})`);
+      applyArcadeStatus({ player: reg.data.player });
+      updateArcadeDrawer();
+      syncArcadePolling();
+    }
+    if (!rpc) throw new Error('Solana RPC is not configured.');
+    const sponsor = arcadeConfig.sponsorPubkey || ARCADE_SPONSOR_PUBKEY;
+    const lamports = arcadeTopupLamports(arcadeConfig.lamportsPerCredit);
+    const amountSol = solAmount(lamports, 4);
+    setSessionMsg(`Approve ${amountSol} SOL top-up to ${shortPk(sponsor)} in ${detected.name}…`);
+    const web3 = await loadWeb3();
+    const bh = await rpc.getLatestBlockhash();
+    const fromPub = new web3.PublicKey(walletPk);
+    const toPub = new web3.PublicKey(sponsor);
+    const tx = new web3.Transaction({ recentBlockhash: bh, feePayer: fromPub }).add(
+      web3.SystemProgram.transfer({ fromPubkey: fromPub, toPubkey: toPub, lamports }),
+    );
+    let sig;
+    if (typeof detected.provider.signAndSendTransaction === 'function') {
+      const sent = await detected.provider.signAndSendTransaction(tx);
+      sig = typeof sent === 'string' ? sent : sent?.signature;
+    } else if (typeof detected.provider.signTransaction === 'function') {
+      const signed = await detected.provider.signTransaction(tx);
+      const b64 = bytesToBase64(signed.serialize());
+      sig = await rpc.call('sendTransaction', [b64, { encoding: 'base64', preflightCommitment: 'confirmed' }]);
+    } else {
+      throw new Error(`${detected.name} does not support signAndSendTransaction.`);
+    }
+    if (typeof sig !== 'string' || !sig) throw new Error(`${detected.name} did not return a transaction signature.`);
+    if (b58decode(sig).length !== 64) throw new Error(`${detected.name} returned an invalid transaction signature.`);
+    setSessionMsg(`Confirming ${shortPk(sig)}…`);
+    await rpc.confirmSignatures([sig]);
+    recordTx({ kind: 'topup', title: `Arcade top-up ${amountSol} SOL`, signature: sig });
+    pushTxRow({
+      title: `Arcade top-up sent · ${amountSol} SOL`,
+      tag: 'SENT',
+      tagCls: 'tag-ok',
+      meta: `Crediting ${shortPk(sponsor)}…`,
+      txSig: sig,
+    });
+    setSessionMsg(`Top-up sent (${shortPk(sig)}). Checking for credit…`);
+    await checkArcadeTopup({ manual: true });
+  } catch (err) {
+    setSessionMsg(err?.message || String(err), { highlight: true });
+  } finally {
+    arcadeSolBusy = false;
+    sendSolBtn.disabled = false;
+  }
+});
+
+if (closeSessionDrawerBtn) closeSessionDrawerBtn.addEventListener('click', hideSessionDrawer);
+
+legacyReclaimToggle.addEventListener('click', async () => {
+  const show = legacySessionBox.hidden;
+  legacySessionBox.hidden = !show;
+  legacyReclaimToggle.setAttribute('aria-expanded', String(show));
+  if (!show) return;
+  closeSessionBtn.hidden = false;
+  try {
+    if (!globalThis.crypto?.subtle) throw new Error('Legacy reclaim requires HTTPS (or localhost) for WebCrypto.');
+    await ensureSessionKeypairs();
+    if (rpc) await refreshSessionBalance();
+    setSessionMsg('Legacy session ready. Enter a refund address, then Close & reclaim rent.');
+  } catch (err) {
+    setSessionMsg(err?.message || String(err), { highlight: true });
+  }
+});
+
+openLeaderboardBtn.addEventListener('click', openLeaderboardModal);
+refreshLeaderboardBtn.addEventListener('click', () => { loadLeaderboard(); });
+closeLeaderboardBtn.addEventListener('click', closeLeaderboardModal);
+if (closeLeaderboardDot) closeLeaderboardDot.addEventListener('click', closeLeaderboardModal);
+leaderboardModal.addEventListener('click', (e) => {
+  if (e.target === leaderboardModal) closeLeaderboardModal();
+});
 
 backupSessionBtn.addEventListener('click', async () => {
   if (busy) return;
@@ -2323,15 +3585,18 @@ restoreSessionFile.addEventListener('change', async () => {
 
 closeSessionBtn.addEventListener('click', async () => {
   if (busy) return;
+  const preserveArcade = arcadeMode;
   busy = true;
   try {
     await verifyRpcTrust();
     await ensureSessionKeypairs();
-    await haltGameLoop();
-    heldGameMask = 0;
-    tapGameMask = 0;
-    gamePaused = false;
-    gameRowEl = null;
+    if (!preserveArcade) {
+      await haltGameLoop();
+      heldGameMask = 0;
+      tapGameMask = 0;
+      gamePaused = false;
+      gameRowEl = null;
+    }
     const stateExists = await rpc.getAccountBytes(stateKp.pubkey);
     const sessionBal = await rpc.getBalance(sessionKp.pubkey);
     if (!stateExists && sessionBal <= 10_000) {
@@ -2366,7 +3631,7 @@ closeSessionBtn.addEventListener('click', async () => {
         }
       } catch { /* rent already reclaimed */ }
     }
-    liveSessionActive = false;
+    if (!preserveArcade) liveSessionActive = false;
     const derived = Boolean(connectedWalletPubkey && localStorage.getItem(STORAGE_WALLET_KEY) === connectedWalletPubkey);
     if (!derived) {
       stateKp = await generateKeypair();
@@ -2375,9 +3640,9 @@ closeSessionBtn.addEventListener('click', async () => {
     sessionNotice = '';
     sessionMsg.textContent = '';
 
-    setModeSwitch('sim');
+    if (!preserveArcade) setModeSwitch('sim');
     closeSessionBtn.hidden = true;
-    sessionDrawer.hidden = true;
+    hideSessionDrawer();
     pushTxRow({
       title: 'Closed StateAcct',
       tag: 'RECLAIMED',
@@ -2385,7 +3650,12 @@ closeSessionBtn.addEventListener('click', async () => {
       meta: `Refunded to ${shortPk(dest)}`,
       txSig: sig,
     });
-    await refreshSessionBalance();
+    if (preserveArcade) {
+      sessionBalanceEl.textContent = '0.0000 SOL';
+      sessionBalanceEl.className = 'tag';
+    } else {
+      await refreshSessionBalance();
+    }
   } catch (err) {
     pushTxRow({
       title: 'Close error',
@@ -2483,6 +3753,7 @@ async function bootstrap() {
     explorerProgramLink.href = explorerAddress(deployment.programId);
     mStatus.textContent = 'STANDBY';
     updateExportBtn();
+    await probeArcadeMode();
   } catch (err) {
     mStatus.textContent = 'OFFLINE';
     mStatus.className = 'metric-v danger';
