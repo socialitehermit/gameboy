@@ -30,7 +30,7 @@ const CARTRIDGES = [
   { id: 'legacy_multi_danger', title: 'Legacy 3-ix', fullTitle: 'Legacy, 3 instructions', tag: 'DANGER', tagCls: 'tag-danger', mode: 'signer' },
   { id: 'v0_alt', title: 'V0 + ALT', fullTitle: 'V0 + Lookup Table', tag: null, tagCls: '', mode: 'signer' },
   { id: 'v1', title: 'V1 TX', fullTitle: 'V1 (0x81) Transfer', tag: null, tagCls: '', mode: 'signer' },
-  { id: 'tetris', title: 'Tetris', fullTitle: 'Tetris', tag: 'GAME', tagCls: 'tag-game', mode: 'game', onchain: { framesPerTx: 6, maxInsns: 20000, cuLimit: 1400000 } },
+  { id: 'tetris', title: 'Tetris', fullTitle: 'Tetris', tag: 'GAME', tagCls: 'tag-game', mode: 'game', onchain: { framesPerTx: 6, maxInsns: 5000, cuLimit: 1400000 } },
 ];
 
 const PROOFS = [
@@ -1178,13 +1178,13 @@ async function runOnChainGameLoop(epoch) {
     });
   }
   let tickNonce = 0;
+  const gameCfg = activeCart.onchain || {};
+  const frameInsns = gameCfg.maxInsns ?? 15000;
+  const txCuLimit = gameCfg.cuLimit ?? 800_000;
+  let framesPerTx = gameCfg.framesPerTx ?? ONCHAIN_GAME_FRAMES_PER_TX;
   while (epoch === gameLoopEpoch && gameLoopActive && !gamePaused) {
     const mask = heldGameMask | tapGameMask;
     tapGameMask = 0;
-    const gameCfg = activeCart.onchain || {};
-    const framesPerTx = gameCfg.framesPerTx ?? ONCHAIN_GAME_FRAMES_PER_TX;
-    const frameInsns = gameCfg.maxInsns ?? 15000;
-    const txCuLimit = gameCfg.cuLimit ?? 800_000;
     const ixs = [];
     const nonce = tickNonce++ & 0xff;
     for (let i = 0; i < framesPerTx; i++) {
@@ -1203,6 +1203,12 @@ async function runOnChainGameLoop(epoch) {
     } catch (err) {
       // One dropped frame batch must not end the game: refresh the blockhash and send the next batch.
       if (err instanceof ConfirmTimeoutError) continue;
+      const msg = err instanceof Error ? err.message : '';
+      if (framesPerTx > 1 && (msg.includes('ProgramFailedToComplete') || msg.includes('exceeded CUs') || msg.includes('ComputationalBudgetExceeded'))) {
+        // A batch blew the compute budget: send fewer stepFrame instructions per tx from now on.
+        framesPerTx = Math.max(1, Math.floor(framesPerTx / 2));
+        continue;
+      }
       throw err;
     }
     if (epoch !== gameLoopEpoch) {
