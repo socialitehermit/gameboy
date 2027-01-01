@@ -17,13 +17,13 @@
   }
   </script>
   <link rel="stylesheet" href="vendor/fonts/fonts.css?v=1" />
-  <link rel="stylesheet" href="style.css?v=23" />
+  <link rel="stylesheet" href="style.css?v=24" />
   <link rel="preload" href="assets/modretro.glb?v=4" as="fetch" crossorigin />
   <link rel="modulepreload" href="vendor/three/build/three.module.js" />
   <link rel="modulepreload" href="vendor/three/addons/loaders/GLTFLoader.js" />
   <link rel="modulepreload" href="vendor/three/addons/controls/OrbitControls.js" />
   <link rel="modulepreload" href="vendor/three/addons/environments/RoomEnvironment.js" />
-  <link rel="modulepreload" href="viewer3d.js?v=13" />
+  <link rel="modulepreload" href="viewer3d.js?v=14" />
 </head>
 <body>
   <header class="topbar">
@@ -137,15 +137,21 @@
             <input id="closeDestInput" type="text" placeholder="Solana address (required when no wallet is connected)" autocomplete="off" spellcheck="false" />
           </label>
           <div class="session-btns">
-            <button type="button" id="fundWalletBtn" class="btn btn-primary">Fund 0.10 SOL via Wallet</button>
-            <button type="button" id="refreshBalBtn" class="btn">Refresh &amp; Boot</button>
-            <button type="button" id="closeSessionBtn" class="btn" hidden>Close &amp; Reclaim Rent</button>
+            <button type="button" id="fundWalletBtn" class="btn btn-primary" title="Connect a Solana wallet, sign twice to derive this browser's session keys, then approve 0.10 SOL funding">Fund 0.10 SOL via Wallet</button>
+            <button type="button" id="refreshBalBtn" class="btn" title="Re-check the session balance and boot the selected cartridge on Solana">Refresh balance &amp; boot</button>
+            <button type="button" id="closeSessionBtn" class="btn" hidden title="Close the StateAcct and send remaining SOL to the refund address">Close &amp; reclaim rent</button>
           </div>
           <div class="session-btns">
-            <button type="button" id="backupSessionBtn" class="btn" title="Download a private-key backup file — keep it secret">Backup session</button>
-            <button type="button" id="restoreSessionBtn" class="btn">Restore backup</button>
+            <button type="button" id="backupSessionBtn" class="btn" title="Download a private-key backup file — keep it secret">Download session backup</button>
+            <button type="button" id="restoreSessionBtn" class="btn" title="Load a previously downloaded session backup file">Restore session backup</button>
             <input type="file" id="restoreSessionFile" accept="application/json,.json" hidden />
           </div>
+          <ul class="session-help">
+            <li><strong>Connect</strong> — link your wallet, sign twice to derive this browser's session keys, then send 0.10 SOL.</li>
+            <li><strong>Refresh balance &amp; boot</strong> — re-check the balance and start the selected cartridge on-chain.</li>
+            <li><strong>Download session backup</strong> — save a private-key recovery file for this session (keep it secret).</li>
+            <li><strong>Restore session backup</strong> — load a backup file to recover a previous session.</li>
+          </ul>
           <div id="sessionMsg" class="session-msg"></div>
         </div>
       </div>
@@ -236,6 +242,6 @@
     </div>
   </div>
 
-  <script type="module" src="app.js?v=29"></script>
+  <script type="module" src="app.js?v=30"></script>
 </body>
 </html>

@@ -18,7 +18,7 @@ const STORAGE_NONCE_KEY = 'leangb_session_nonce_v1';
 const MAX_FEED_ROWS = 60;
 const SESSION_KEY_MESSAGE_PREFIX = 'hrmt.cc/gameboy session key v1';
 const NON_DETERMINISTIC_WALLET_MSG = "Your wallet signs non-deterministically, so this session can't be recovered after clearing browser data. Use Backup session or Close & Reclaim before leaving.";
-const NO_WALLET_MSG = 'No Solana wallet extension found. This session wallet is stored only in this browser — clearing browser data loses it and any SOL sent to it. Use Backup session to save a private-key backup file, send ~0.10 SOL to the session address above, then enter a refund address below before using Close & Reclaim.';
+const NO_WALLET_MSG = 'No Solana wallet extension found. This session wallet is stored only in this browser — clearing browser data loses it and any SOL sent to it. Use Backup session to save a private-key backup file, send ~0.10 SOL to the session address above, then enter a refund address above before using Close & Reclaim.';
 const EXPECTED_GENESIS = {
   'mainnet-beta': '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d',
   devnet: 'EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG',
@@ -2016,7 +2016,7 @@ async function initViewer3D() {
   if (viewer || viewerLoading) return;
   viewerLoading = true;
   try {
-    const mod = await import('./viewer3d.js?v=12');
+    const mod = await import('./viewer3d.js?v=14');
     const instance = await mod.createModRetroViewer(viewer3dMount, canvas, {
       onButtonDown: (name) => {
         if (activeCart?.mode === 'game') handleGameHold(name, true);

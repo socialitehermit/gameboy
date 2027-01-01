@@ -59,7 +59,7 @@ const CART_HEIGHT = 0.94;
 const SLOT_Z = -0.12;
 const DESCENT_START_Y = 2.85;
 const MOUTH_Y = 1.56;
-const SEATED_Y = 0.91;
+const SEATED_Y = 0.62;
 const CARD_ART_FILL = 0.725;
 // Extra canvas space above the normal Chromatic view so the inserted cartridge can protrude
 // above the console's top edge without being clipped by the stage box.
@@ -908,6 +908,8 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
     const tmpVecA = new THREE.Vector3();
     const tmpTarget = new THREE.Vector3();
     const tmpQuat = new THREE.Quaternion();
+    const AXIS_Y = new THREE.Vector3(0, 1, 0);
+    const LABEL_TO_FRONT = new THREE.Quaternion().setFromAxisAngle(AXIS_Y, Math.PI);
 
     function snapControlsToHero() {
       if (!controls || !camera) return;
@@ -1191,7 +1193,7 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
           const worldH = (a.rect.height * CARD_ART_FILL / a.H) * growth * 2 * d * a.tanHalf;
           cartHolder.scale.setScalar(worldH);
           const roll = 0.12 * Math.sin(tA * Math.PI * 1.1);
-          cartHolder.quaternion.copy(camera.quaternion).multiply(CARD_VIEW_OFFSET).multiply(tmpQuat.setFromAxisAngle(AXIS_Z, roll));
+          cartHolder.quaternion.copy(camera.quaternion).multiply(CARD_VIEW_OFFSET).multiply(LABEL_TO_FRONT).multiply(tmpQuat.setFromAxisAngle(AXIS_Z, roll));
         } else if (t < INSERT_SEAT_END) {
           // Phase 2/3: drop straight down from off-screen above, vertically aligned with the
           // top-back slot (x=0, yaw/roll=0, label facing front), then seat with a small bounce.

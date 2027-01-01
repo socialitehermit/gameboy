@@ -383,7 +383,15 @@ export async function createCartridgeObject(cartId) {
   if (!mesh) throw new Error('cartridge.glb clone missing mesh');
   const material = base.material.clone();
   material.map = texture;
-  material.envMapIntensity = 1.0;
+  // Paint the whole shell cleanly in its cartridge color: drop the baked AO/metal maps that
+  // leave dark lines on the back and sides, keeping only subtle normal shading for the ridges.
+  material.aoMap = null;
+  material.metalnessMap = null;
+  material.roughnessMap = null;
+  material.metalness = 0.04;
+  material.roughness = 0.62;
+  if (material.normalScale) material.normalScale.set(0.55, 0.55);
+  material.envMapIntensity = 0.85;
   material.needsUpdate = true;
   mesh.material = material;
 
@@ -391,12 +399,12 @@ export async function createCartridgeObject(cartId) {
 
   const group = new THREE.Group();
   group.add(root);
-  // Raw GLB lies sideways: map old +X -> -Y (Nintendo oval up), old +Y -> +Z (label front),
-  // old +Z -> -X, then normalize the height (old X extent) to 1.
+  // Raw GLB lies sideways: map old +X -> -Y (Nintendo oval up), old +Y -> -Z (label faces
+  // the Chromatic's rear cartridge bay), old +Z -> +X, then normalize the height to 1.
   const basis = new THREE.Matrix4().makeBasis(
     new THREE.Vector3(0, -1, 0),
-    new THREE.Vector3(0, 0, 1),
-    new THREE.Vector3(-1, 0, 0),
+    new THREE.Vector3(0, 0, -1),
+    new THREE.Vector3(1, 0, 0),
   );
   group.quaternion.setFromRotationMatrix(basis);
   group.scale.setScalar(1 / base.size.x);

@@ -1011,6 +1011,22 @@ a:hover { color: var(--aqua-lo); }
   color: #ffffff;
 }
 
+.session-help {
+  margin: 0;
+  padding: 0 0 0 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 0.7rem;
+  line-height: 1.45;
+  color: var(--ink-muted);
+}
+
+.session-help strong {
+  color: var(--ink);
+  font-weight: 600;
+}
+
 .session-msg {
   font-size: 0.76rem;
   color: var(--ink-muted);
