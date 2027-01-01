@@ -8,6 +8,7 @@ from PIL import Image
 
 from constants import (
     MAGIC_BYTES, MAGIC_U64, MIN_ROM_SIZE, ROM_SIZE, MAX_ROM_SIZE, STATE_SIZE,
+    COMPACT_STATE_SIZE, pack_compact_state, unpack_compact_state,
     OFF_MAGIC, OFF_C, OFF_B, OFF_BC, OFF_E, OFF_D, OFF_DE,
     OFF_L, OFF_H, OFF_HL, OFF_F, OFF_A, OFF_AF, OFF_SP, OFF_PC,
     OFF_IME, OFF_HALTED, OFF_EI_DELAY, OFF_JOYP_SEL,
@@ -72,6 +73,14 @@ class RefGameBoy:
 
     def _s64(self, off: int, v: int):
         struct.pack_into("<Q", self.state, off, v & 0xFFFFFFFFFFFFFFFF)
+
+    def pack_compact(self, out_size: int = COMPACT_STATE_SIZE) -> bytes:
+        """Encode this model's raw StateAcct into Compact Zero-RLE wire format (no FB)."""
+        return pack_compact_state(self.state, out_size)
+
+    def load_compact(self, buf: bytes | bytearray):
+        """Load Compact Zero-RLE wire bytes into this model's 22,560 B raw state (FB zeroed)."""
+        self.state[:] = unpack_compact_state(buf)
 
     def init(self) -> int:
         n_rom = len(self.rom)

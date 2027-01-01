@@ -82,6 +82,9 @@ OFF_OAM    = OFF_WRAM + WRAM_SIZE          # 16,512
 OFF_HRAM   = OFF_OAM  + OAM_SIZE           # 16,672
 OFF_FB     = OFF_HRAM + HRAM_SIZE          # 16,800
 STATE_SIZE = OFF_FB   + FB_SIZE            # 22,560
+# Compact Zero-RLE StateAcct: 128 B raw header + RLE(16,672 B payload, no FB).
+# Fits 8 KB (0.0216 SOL rent) while remaining lossless for Header+VRAM+WRAM+OAM+HRAM.
+COMPACT_STATE_SIZE = 8192
 
 # Instruction opcodes
 IX_INIT            = 0
@@ -161,3 +164,88 @@ def calc_global_checksum(rom: bytes | bytearray) -> int:
         if i != 0x014E and i != 0x014F:
             s = (s + b) & 0xFFFF
     return s
+
+
+def pack_compact_state(raw_state: bytes | bytearray, out_size: int = COMPACT_STATE_SIZE) -> bytes:
+    """Encode raw StateAcct[0..OFF_FB] into Compact Zero-RLE wire format (exact on-chain mirror).
+
+    Layout: raw 128 B header + Zero-Run RLE of raw_state[128..16800]:
+      - non-zero byte b -> literal b
+      - zero run length 1..255 -> 0x00, run
+      - EOF -> 0x00, 0x00 (remaining decoded payload bytes are zero)
+    Trailing zero bytes are stripped before RLE encoding. Raises ValueError (ERR_BAD_ACCT)
+    when the encoded stream does not fit in `out_size`.
+    """
+    if len(raw_state) < OFF_FB:
+        raise ValueError("ERR_BAD_ACCT: raw_state shorter than OFF_FB")
+    if out_size < HDR_SIZE:
+        raise ValueError("ERR_BAD_ACCT: out_size smaller than header")
+    out = bytearray(out_size)
+    out[:HDR_SIZE] = raw_state[:HDR_SIZE]
+
+    end = OFF_FB
+    while end > HDR_SIZE and raw_state[end - 1] == 0:
+        end -= 1
+
+    src = HDR_SIZE
+    out_pos = HDR_SIZE
+    while src < end:
+        b = raw_state[src]
+        if b != 0:
+            if out_pos >= out_size:
+                raise ValueError("ERR_BAD_ACCT: compact state overflow")
+            out[out_pos] = b
+            out_pos += 1
+            src += 1
+        else:
+            run = 1
+            while src + run < end and raw_state[src + run] == 0 and run < 255:
+                run += 1
+            if out_pos + 2 > out_size:
+                raise ValueError("ERR_BAD_ACCT: compact state overflow")
+            out[out_pos] = 0
+            out[out_pos + 1] = run
+            out_pos += 2
+            src += run
+
+    if end < OFF_FB:
+        if out_pos + 2 > out_size:
+            raise ValueError("ERR_BAD_ACCT: compact state overflow")
+        out[out_pos] = 0
+        out[out_pos + 1] = 0
+    elif out_pos + 2 <= out_size:
+        out[out_pos] = 0
+        out[out_pos + 1] = 0
+    return bytes(out)
+
+
+def unpack_compact_state(buf: bytes | bytearray) -> bytearray:
+    """Decode Compact Zero-RLE StateAcct into a 22,560 B raw StateAcct bytearray (FB zeroed).
+
+    Raises ValueError (ERR_BAD_ACCT) on truncated zero-run (trailing 0x00 with no length byte)
+    or a zero-run overflowing OFF_FB (16,800).
+    """
+    acct_len = len(buf)
+    if acct_len < HDR_SIZE:
+        raise ValueError("ERR_BAD_ACCT: compact state shorter than header")
+    raw = bytearray(STATE_SIZE)
+    raw[:HDR_SIZE] = buf[:HDR_SIZE]
+    pos = HDR_SIZE
+    dst = HDR_SIZE
+    while pos < acct_len and dst < OFF_FB:
+        b = buf[pos]
+        pos += 1
+        if b != 0:
+            raw[dst] = b
+            dst += 1
+        else:
+            if pos >= acct_len:
+                raise ValueError("ERR_BAD_ACCT: truncated zero-run")
+            run = buf[pos]
+            pos += 1
+            if run == 0:
+                break
+            if dst + run > OFF_FB:
+                raise ValueError("ERR_BAD_ACCT: zero-run overflow")
+            dst += run
+    return raw
