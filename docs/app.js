@@ -1365,6 +1365,8 @@ async function runArcadeGameLoop(epoch) {
   const txCuLimit = gameCfg.cuLimit ?? 1_400_000;
   const maxFramesPerTx = Math.max(1, Math.min(14, gameCfg.framesPerTx ?? 14));
   let framesPerTx = Math.min(2, maxFramesPerTx);
+  let safeCeiling = maxFramesPerTx;
+  let steadyAtCeiling = 0;
   while (epoch === gameLoopEpoch && gameLoopActive && !gamePaused) {
     const sentTap = tapGameMask;
     tapGameMask = 0;
@@ -1388,7 +1390,9 @@ async function runArcadeGameLoop(epoch) {
       || errMsg.includes('exceeded CUs')
       || errMsg.includes('ComputationalBudgetExceeded');
     if (framesPerTx > 1 && isCuOverflow) {
-      framesPerTx = framesPerTx > 2 ? 2 : 1;
+      safeCeiling = Math.max(1, framesPerTx - 1);
+      framesPerTx = Math.max(1, framesPerTx - 2);
+      steadyAtCeiling = 0;
       tapGameMask |= sentTap;
       continue;
     }
@@ -1399,8 +1403,13 @@ async function runArcadeGameLoop(epoch) {
     applyArcadeStatus({ player: d.player });
     const st = parseArcadeState(d.stateBase64);
     if (epoch !== gameLoopEpoch) return;
-    if (framesPerTx < maxFramesPerTx && (st.haltFf === 1 || st.lastInsns < frameInsns - 80)) {
-      framesPerTx = Math.min(maxFramesPerTx, framesPerTx < 4 ? framesPerTx * 2 : framesPerTx + 2);
+    if (st.haltFf === 1 || st.lastInsns < frameInsns - 80) {
+      if (framesPerTx < safeCeiling) {
+        framesPerTx = Math.min(safeCeiling, framesPerTx < 4 ? framesPerTx * 2 : framesPerTx + 2);
+      } else if (safeCeiling < maxFramesPerTx && ++steadyAtCeiling >= 12) {
+        steadyAtCeiling = 0;
+        safeCeiling = Math.min(maxFramesPerTx, safeCeiling + 1);
+      }
     }
     recordTx({
       kind: 'game',
@@ -1956,7 +1965,7 @@ async function ensureSessionKeypairs() {
 
 async function ensureStateRent() {
   if (stateRentLamports == null) {
-    stateRentLamports = await rpc.getMinimumBalanceForRentExemption(STATE_SIZE);
+    stateRentLamports = await rpc.getMinimumBalanceForRentExemption(COMPACT_STATE_SIZE);
   }
   return stateRentLamports;
 }
@@ -2022,7 +2031,7 @@ async function ensureOnChainStateAccount() {
   const sig = await rpc.sendAndConfirm(
     sessionKp,
     [stateKp],
-    [createAccountIx(sessionKp.pubkey, stateKp.pubkey, rent, STATE_SIZE, deployment.programId)],
+    [createAccountIx(sessionKp.pubkey, stateKp.pubkey, rent, COMPACT_STATE_SIZE, deployment.programId)],
     { cuLimit: 100_000 },
   );
   recordTx({ kind: 'init', title: 'Create StateAcct', signature: sig, cu: 100_000 });
@@ -2457,6 +2466,8 @@ async function runOnChainGameLoop(epoch) {
   const txCuLimit = gameCfg.cuLimit ?? 800_000;
   const maxFramesPerTx = Math.max(1, gameCfg.framesPerTx ?? ONCHAIN_GAME_FRAMES_PER_TX);
   let framesPerTx = Math.min(2, maxFramesPerTx);
+  let safeCeiling = maxFramesPerTx;
+  let steadyAtCeiling = 0;
   while (epoch === gameLoopEpoch && gameLoopActive && !gamePaused) {
     // Consume the tap bits for this batch; a CU overflow restores them so the tap is retried,
     // and a tap pressed while the batch is in flight stays queued for the next batch.
@@ -2489,9 +2500,11 @@ async function runOnChainGameLoop(epoch) {
         || msg.includes('exceeded CUs')
         || msg.includes('ComputationalBudgetExceeded');
       if (framesPerTx > 1 && isCuOverflow) {
-        // A batch blew the compute budget: drop straight back to 2 (or 1) framesPerTx and retry
+        // A batch blew the compute budget: remember ceiling and step back cleanly
         // with the same mask (the failed tx rolled back, so the tap must not be lost).
-        framesPerTx = framesPerTx > 2 ? 2 : 1;
+        safeCeiling = Math.max(1, framesPerTx - 1);
+        framesPerTx = Math.max(1, framesPerTx - 2);
+        steadyAtCeiling = 0;
         tapGameMask |= sentTap;
         continue;
       }
@@ -2503,8 +2516,13 @@ async function runOnChainGameLoop(epoch) {
     const st = parseStateAccount(await rpc.getAccountBytes(stateKp.pubkey, 'processed'));
     // A batch finished light/VBlank-early iff the last frame HALT-fast-forwarded or stopped short
     // of its instruction ceiling (VBlank ISR RETI leaves r9 > 0 at ~16,520..16,780 < 16,920).
-    if (framesPerTx < maxFramesPerTx && (st.haltFf === 1 || st.lastInsns < lastStepMaxInsns - 80)) {
-      framesPerTx = Math.min(maxFramesPerTx, framesPerTx < 4 ? framesPerTx * 2 : framesPerTx + 2);
+    if (st.haltFf === 1 || st.lastInsns < lastStepMaxInsns - 80) {
+      if (framesPerTx < safeCeiling) {
+        framesPerTx = Math.min(safeCeiling, framesPerTx < 4 ? framesPerTx * 2 : framesPerTx + 2);
+      } else if (safeCeiling < maxFramesPerTx && ++steadyAtCeiling >= 12) {
+        steadyAtCeiling = 0;
+        safeCeiling = Math.min(maxFramesPerTx, safeCeiling + 1);
+      }
     }
     recordTx({
       kind: 'game',

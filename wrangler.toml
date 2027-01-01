@@ -11,7 +11,7 @@ compatibility_date = "2026-12-01"
 [[d1_databases]]
 binding = "DB"
 database_name = "gameboy-arcade"
-database_id = "00000000-0000-0000-0000-000000000000"
+database_id = "7ab24353-ce25-4cde-a387-2e436367d22d"
 
 # Apply the schema:
 #   wrangler d1 execute gameboy-arcade --remote --file=migrations/0001_arcade.sql

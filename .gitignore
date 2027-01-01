@@ -7,3 +7,5 @@ test-ledger/
 .tmp-*
 payer.json
 *.keypair.json
+.wrangler/
+.pool-keypairs/

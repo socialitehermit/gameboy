@@ -416,9 +416,10 @@ async function main() {
             if (simd0685Active) {
               console.log(`SIMD-0685 active -> ProgramData auto-resizes by +${extraBytes} bytes during deploy.`);
             } else {
-              console.log(`Extending ${progAddr} ProgramData by ${extraBytes} bytes (${programData.length} -> ${45 + localElfBytes} B)...`);
+              const extendBytes = Math.max(10240, extraBytes);
+              console.log(`Extending ${progAddr} ProgramData by ${extendBytes} bytes (${programData.length} -> ${programData.length + extendBytes} B)...`);
               execFileSync(SOLANA_BIN, [
-                'program', 'extend', String(progAddr), String(extraBytes),
+                'program', 'extend', String(progAddr), String(extendBytes),
                 '--url', RPC_URL,
                 '--keypair', PAYER_PATH,
                 '--commitment', 'confirmed',
