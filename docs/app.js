@@ -14,10 +14,11 @@ const REPO = 'https://github.com/socialitehermit/gameboy/blob/main/';
 const STORAGE_KP_KEY = 'leangb_solana_session_jwk_v1';
 const STORAGE_STATE_KEY = 'leangb_solana_state_jwk_v1';
 const STORAGE_WALLET_KEY = 'leangb_session_wallet_v1';
+const STORAGE_NONCE_KEY = 'leangb_session_nonce_v1';
 const MAX_FEED_ROWS = 60;
 const SESSION_KEY_MESSAGE_PREFIX = 'hrmt.cc/gameboy session key v1';
-const NON_DETERMINISTIC_WALLET_MSG = "Your wallet signs non-deterministically, so this session can't be recovered after clearing browser data. Use Close & Reclaim before leaving.";
-const NO_WALLET_MSG = 'No Solana wallet extension found. This session wallet is stored only in this browser — clearing browser data loses it and any SOL sent to it. Send ~0.10 SOL to the session address above directly, then enter a refund address below before using Close & Reclaim.';
+const NON_DETERMINISTIC_WALLET_MSG = "Your wallet signs non-deterministically, so this session can't be recovered after clearing browser data. Use Backup session or Close & Reclaim before leaving.";
+const NO_WALLET_MSG = 'No Solana wallet extension found. This session wallet is stored only in this browser — clearing browser data loses it and any SOL sent to it. Use Backup session to save a private-key backup file, send ~0.10 SOL to the session address above, then enter a refund address below before using Close & Reclaim.';
 const EXPECTED_GENESIS = {
   'mainnet-beta': '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d',
   devnet: 'EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG',
@@ -111,6 +112,9 @@ const sessionPubkeyEl = document.getElementById('sessionPubkey');
 const sessionBalanceEl = document.getElementById('sessionBalance');
 const fundWalletBtn = document.getElementById('fundWalletBtn');
 const refreshBalBtn = document.getElementById('refreshBalBtn');
+const backupSessionBtn = document.getElementById('backupSessionBtn');
+const restoreSessionBtn = document.getElementById('restoreSessionBtn');
+const restoreSessionFile = document.getElementById('restoreSessionFile');
 const sessionMsg = document.getElementById('sessionMsg');
 const downloadRomBtn = document.getElementById('downloadRomBtn');
 const gameControls = document.getElementById('gameControls');
@@ -342,13 +346,26 @@ async function verifyRpcTrust() {
   rpcTrusted = true;
 }
 
-// Bind the wallet-derived session key to this origin + program so the same signed message
-// cannot be replayed by another site to derive the same session/state keypairs.
-function walletSessionBinding() {
+// Bind the wallet-derived session key to this origin + program + a per-browser random nonce
+// so the same signed message cannot be replayed by another same-origin page to derive the
+// session/state keypairs. Recovery after clearing storage is via the signed backup file.
+function getOrCreateSessionNonce() {
+  let nonce = localStorage.getItem(STORAGE_NONCE_KEY);
+  if (!nonce || !/^[0-9a-f]{64}$/.test(nonce)) {
+    const bytes = new Uint8Array(32);
+    crypto.getRandomValues(bytes);
+    nonce = bytesToHex(bytes);
+    localStorage.setItem(STORAGE_NONCE_KEY, nonce);
+  }
+  return nonce;
+}
+
+function walletSessionBinding(nonce) {
   return {
     origin: location.origin,
     programId: deployment?.programId || '',
     cluster: deployment?.cluster || '',
+    nonce,
   };
 }
 
@@ -358,6 +375,7 @@ function walletSessionMessage(walletPk, binding) {
     `origin: ${binding.origin}`,
     `cluster: ${binding.cluster}`,
     `program: ${binding.programId}`,
+    `nonce: ${binding.nonce}`,
     `wallet: ${walletPk}`,
     'This signature derives a temporary session key that controls a session wallet funded with your SOL. It cannot move funds from your main wallet.',
   ].join('\n');
@@ -1726,10 +1744,11 @@ fundWalletBtn.addEventListener('click', async () => {
       localStorage.removeItem(STORAGE_KP_KEY);
       localStorage.removeItem(STORAGE_STATE_KEY);
       localStorage.removeItem(STORAGE_WALLET_KEY);
+      localStorage.removeItem(STORAGE_NONCE_KEY);
       sessionPubkeyEl.textContent = '—';
     }
 
-    const binding = walletSessionBinding();
+    const binding = walletSessionBinding(getOrCreateSessionNonce());
     const msgBytes = new TextEncoder().encode(walletSessionMessage(walletPk, binding));
     sessionMsg.textContent = `Approve signature 1 of 2 in ${detected.name} to derive your session keys…`;
     const sigA = normalizeWalletSignature(await detected.provider.signMessage(msgBytes, 'utf8'));
@@ -1762,7 +1781,7 @@ fundWalletBtn.addEventListener('click', async () => {
 
     if (deterministic) {
       const enc = new TextEncoder();
-      const bindingBytes = enc.encode(`\norigin:${binding.origin}\ncluster:${binding.cluster}\nprogram:${binding.programId}\n`);
+      const bindingBytes = enc.encode(`\norigin:${binding.origin}\ncluster:${binding.cluster}\nprogram:${binding.programId}\nnonce:${binding.nonce}\n`);
       const sessionSeed = new Uint8Array(await crypto.subtle.digest('SHA-256', concat(enc.encode('gb-session-v1'), bindingBytes, sigA)));
       const stateSeed = new Uint8Array(await crypto.subtle.digest('SHA-256', concat(enc.encode('gb-state-v1'), bindingBytes, sigA)));
       sessionKp = await keypairFromSeed(sessionSeed);
@@ -1822,6 +1841,85 @@ fundWalletBtn.addEventListener('click', async () => {
 });
 
 refreshBalBtn.addEventListener('click', () => activateLiveSession());
+
+backupSessionBtn.addEventListener('click', async () => {
+  if (busy) return;
+  busy = true;
+  try {
+    await ensureSessionKeypairs();
+    const payload = {
+      version: 1,
+      app: 'hrmt.cc/gameboy',
+      origin: location.origin,
+      cluster: deployment?.cluster || '',
+      programId: deployment?.programId || '',
+      wallet: connectedWalletPubkey || localStorage.getItem(STORAGE_WALLET_KEY) || null,
+      nonce: localStorage.getItem(STORAGE_NONCE_KEY) || null,
+      sessionJwk: sessionKp.jwk,
+      stateJwk: stateKp.jwk,
+      exportedAt: new Date().toISOString(),
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `gameboy-session-${shortPk(sessionKp.pubkey)}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    sessionMsg.textContent = 'Backup downloaded. The file contains private session keys — keep it secret.';
+  } catch (err) {
+    sessionMsg.textContent = err.message || String(err);
+  } finally {
+    busy = false;
+  }
+});
+
+restoreSessionBtn.addEventListener('click', () => {
+  if (busy) return;
+  restoreSessionFile.value = '';
+  restoreSessionFile.click();
+});
+
+restoreSessionFile.addEventListener('change', async () => {
+  if (busy || !restoreSessionFile.files?.length) return;
+  busy = true;
+  try {
+    const file = restoreSessionFile.files[0];
+    const data = JSON.parse(await file.text());
+    if (!data || data.version !== 1 || !data.sessionJwk || !data.stateJwk) {
+      throw new Error('Not a valid Game Boy session backup file.');
+    }
+    if (data.programId && deployment?.programId && data.programId !== deployment.programId) {
+      throw new Error('Backup belongs to a different Solana program.');
+    }
+    const nextSession = await importKeypairFromJwk(data.sessionJwk);
+    const nextState = await importKeypairFromJwk(data.stateJwk);
+    sessionKp = nextSession;
+    stateKp = nextState;
+    localStorage.setItem(STORAGE_KP_KEY, JSON.stringify(data.sessionJwk));
+    localStorage.setItem(STORAGE_STATE_KEY, JSON.stringify(data.stateJwk));
+    if (typeof data.nonce === 'string' && /^[0-9a-f]{64}$/.test(data.nonce)) {
+      localStorage.setItem(STORAGE_NONCE_KEY, data.nonce);
+    }
+    if (typeof data.wallet === 'string' && data.wallet) {
+      connectedWalletPubkey = data.wallet;
+      localStorage.setItem(STORAGE_WALLET_KEY, data.wallet);
+    } else {
+      connectedWalletPubkey = null;
+      localStorage.removeItem(STORAGE_WALLET_KEY);
+    }
+    sessionPubkeyEl.textContent = sessionKp.pubkey;
+    sessionNotice = '';
+    sessionMsg.textContent = `Session restored (${shortPk(sessionKp.pubkey)}).`;
+    if (rpc) refreshSessionBalance().catch(() => {});
+  } catch (err) {
+    sessionMsg.textContent = `Restore failed: ${err.message || err}`;
+  } finally {
+    busy = false;
+  }
+});
 
 closeSessionBtn.addEventListener('click', async () => {
   if (!liveSessionActive || busy) return;

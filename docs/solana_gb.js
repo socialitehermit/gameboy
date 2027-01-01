@@ -483,11 +483,14 @@ export class SolanaRpc {
   async call(method, params = []) {
     let lastErr;
     for (let attempt = 0; attempt < 3; attempt++) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 12000);
       try {
         const res = await fetch(this.url, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ jsonrpc: '2.0', id: this._id++, method, params }),
+          signal: controller.signal,
         });
         if (!res.ok) throw new Error(`RPC HTTP ${res.status}`);
         const json = await res.json();
@@ -496,6 +499,8 @@ export class SolanaRpc {
       } catch (err) {
         lastErr = err;
         if (attempt < 2) await new Promise((r) => setTimeout(r, 250 * (attempt + 1)));
+      } finally {
+        clearTimeout(timer);
       }
     }
     throw lastErr;
