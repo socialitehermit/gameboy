@@ -12,7 +12,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "common"))
 from sbpf_sim import SbpfVM
 
 from constants import (
-    ROM_SIZE, STATE_SIZE, OFF_ROM_BANK, OFF_KEY1, OFF_B,
+    ROM_SIZE, STATE_SIZE, COMPACT_STATE_SIZE, HDR_SIZE,
+    pack_compact_state, unpack_compact_state,
+    OFF_ROM_BANK, OFF_KEY1, OFF_B,
     OFF_AF, OFF_BC, OFF_DE, OFF_HL, OFF_SP, OFF_PC,
     OFF_LY, OFF_DIV, OFF_TIMA, OFF_IF, OFF_IE, OFF_LCDC, OFF_SCY, OFF_SCX, OFF_BGP,
     OFF_FRAME_COUNT, OFF_TOTAL_INSNS, OFF_TOTAL_CYCLES, OFF_LAST_INSNS, OFF_LAST_HALT_FF,
@@ -21,7 +23,7 @@ from constants import (
     FB_WIDTH, FB_HEIGHT, FB_PIXELS, FB_SIZE,
     IX_INIT, IX_WRITE_ROM_CHUNK, IX_STEP_FRAME, IX_CLOSE_ACCT,
     ERR_BAD_IX, ERR_BAD_ACCT, ERR_BAD_ROM, ERR_UNINIT, ERR_ILLEGAL_OP,
-    BTN_RIGHT, BTN_LEFT, BTN_UP, BTN_DOWN, BTN_A, BTN_B,
+    BTN_RIGHT, BTN_LEFT, BTN_UP, BTN_DOWN, BTN_A, BTN_B, BTN_START,
     calc_header_checksum, calc_global_checksum,
 )
 from gb_asm import GbAsm, encode_tile_2bpp
@@ -103,6 +105,25 @@ def vm_step_frame(vm: SbpfVM, rom: bytes, state: bytes, joy: int, max_insns: int
     inp = vm.build_input([(PK_ROM, 1_000_000, rom), (PK_STATE, 1_000_000, state)], ix)
     res = vm.run(inp, cu_limit=cu_limit)
     return res["ret"], res["total_cu"], extract_account_data(inp, 1)
+
+
+def compact_wire_len(buf: bytes | bytearray) -> int:
+    """Length of the Compact Zero-RLE wire stream (header + RLE payload up to EOF/end)."""
+    pos = HDR_SIZE
+    dst = HDR_SIZE
+    n = len(buf)
+    while pos < n and dst < OFF_FB:
+        b = buf[pos]
+        pos += 1
+        if b != 0:
+            dst += 1
+        else:
+            run = buf[pos]
+            pos += 1
+            if run == 0:
+                break
+            dst += run
+    return pos
 
 
 def diff_states(label: str, vm_st: bytes, ref_st: bytes) -> int:
@@ -511,8 +532,9 @@ def run_adversarial_suite(vm: SbpfVM) -> tuple[int, int, list[tuple[str, int, in
     # 8. Undersized RomAcct (< 2,048 B)
     check("undersized_rom_acct", vm.build_input([(PK_ROM, 1_000_000, bytes(1024)), (PK_STATE, 1_000_000, bytes(STATE_SIZE))], bytes([IX_INIT])), ERR_BAD_ACCT)
 
-    # 9. Undersized StateAcct (< 22,560 B)
-    check("undersized_state_acct", vm.build_input([(PK_ROM, 1_000_000, bytes(valid_rom)), (PK_STATE, 1_000_000, bytes(4096))], bytes([IX_INIT])), ERR_BAD_ACCT)
+    # 9. Undersized StateAcct (< COMPACT_STATE_SIZE 8,192 B; full 22,560 B and compact >= 8,192 B accepted)
+    check("undersized_state_acct_4k", vm.build_input([(PK_ROM, 1_000_000, bytes(valid_rom)), (PK_STATE, 1_000_000, bytes(4096))], bytes([IX_INIT])), ERR_BAD_ACCT)
+    check("undersized_state_acct_8191", vm.build_input([(PK_ROM, 1_000_000, bytes(valid_rom)), (PK_STATE, 1_000_000, bytes(8191))], bytes([IX_INIT])), ERR_BAD_ACCT)
 
     # 10. Duplicate accounts (StateAcct == RomAcct)
     inp_dup = build_input_custom([
@@ -1063,6 +1085,208 @@ def run_sbc_boundary_test(vm: SbpfVM) -> dict:
     return {"cu": cu, "checks": (out_ptr - 0xC200) // 2}
 
 
+def run_compact_rle_test(vm: SbpfVM) -> dict:
+    """Compact Zero-RLE StateAcct (8,192 B) lossless parity vs RefGameBoy on real ROMs."""
+    PK_AUTH = b"\xDD" * 32
+
+    def vm_step_compact(rom: bytes, st: bytes, joy: int, max_insns: int, auth: bool = False,
+                        cu_limit: int = 1_400_000) -> tuple[int, int, bytes]:
+        ix = struct.pack("<BBHB", IX_STEP_FRAME, joy & 0xFF, max_insns & 0xFFFF, 1)
+        accts = [
+            (PK_ROM, 1_000_000, rom, False, False, False),
+            (PK_STATE, 1_000_000, st, True, False, False),
+        ]
+        if auth:
+            accts.append((PK_AUTH, 1_000_000, b"", False, False, True))
+        inp = build_input_custom(accts, ix)
+        res = vm.run(inp, cu_limit=cu_limit)
+        return res["ret"], res["total_cu"], extract_account_data(inp, 1)
+
+    def check_frame(label: str, rom: bytes, ref: RefGameBoy, st: bytes, joy: int,
+                    max_insns: int, auth: bool = False) -> tuple[int, int, bytes]:
+        assert ref.step_frame(joy, max_insns, render_ppu=0) == 0, f"{label}: ref StepFrame failed"
+        ret, cu, st2 = vm_step_compact(rom, st, joy, max_insns, auth=auth)
+        assert ret == 0, f"{label}: compact StepFrame returned {ret}"
+        assert len(st2) == COMPACT_STATE_SIZE
+        raw = unpack_compact_state(st2)
+        ref_raw = bytes(ref.state)
+        if raw[:OFF_FB] != ref_raw[:OFF_FB]:
+            diffs = [(i, raw[i], ref_raw[i]) for i in range(OFF_FB) if raw[i] != ref_raw[i]]
+            raise AssertionError(
+                f"{label}: {len(diffs)} byte diffs over 0..{OFF_FB}; first {diffs[:16]}"
+            )
+        assert raw[OFF_FB:] == bytes(STATE_SIZE - OFF_FB), f"{label}: compact FB must be omitted/zero"
+        pk = ref.pack_compact()
+        wlen = compact_wire_len(st2)
+        assert wlen == compact_wire_len(pk), f"{label}: wire len {wlen} != packed {compact_wire_len(pk)}"
+        assert st2[:wlen] == pk[:wlen], f"{label}: compact RLE stream mismatch vs pack_compact_state"
+        return cu, wlen, st2
+
+    # 1. Real Tetris: boot (320 frames) + Start pulses (320/330/340) + active Type-A gameplay.
+    tet_rom = (ROOT.parent / "docs" / "roms" / "gb_tetris.gb").read_bytes()
+    tet_ref = RefGameBoy(tet_rom, rom_pubkey=PK_ROM)
+    assert tet_ref.init() == 0
+    ret, tet_init_cu, tet_st = vm_init(vm, tet_rom, bytes(COMPACT_STATE_SIZE))
+    assert ret == 0, f"compact Tetris Init failed: {ret}"
+    assert tet_st == tet_ref.pack_compact(), "compact Init bytes != pack_compact_state"
+    assert unpack_compact_state(tet_st)[:OFF_FB] == bytes(tet_ref.state)[:OFF_FB]
+    tmp_ref = RefGameBoy(tet_rom, rom_pubkey=PK_ROM)
+    tmp_ref.load_compact(tet_st)
+    assert bytes(tmp_ref.state)[:OFF_FB] == bytes(tet_ref.state)[:OFF_FB]
+
+    gameplay_seq = [
+        BTN_LEFT, 0, BTN_RIGHT, 0, BTN_DOWN, 0, BTN_A, 0,
+        BTN_RIGHT | BTN_A, 0, BTN_LEFT, 0, BTN_DOWN, BTN_B, 0,
+    ]
+    tet_frames = 360
+    tet_max_wire = 0
+    tet_max_cu = 0
+    tet_total_cu = 0
+    gameplay_wram = set()
+    for f in range(tet_frames):
+        if f in (320, 321, 330, 331, 340, 341):
+            joy = BTN_START
+        elif 345 <= f < 345 + len(gameplay_seq):
+            joy = gameplay_seq[f - 345]
+        else:
+            joy = 0
+        cu, wlen, tet_st = check_frame(f"tetris_compact_f{f}", tet_rom, tet_ref, tet_st, joy, 25000)
+        tet_max_wire = max(tet_max_wire, wlen)
+        tet_max_cu = max(tet_max_cu, cu)
+        tet_total_cu += cu
+        if 345 <= f < 345 + len(gameplay_seq):
+            gameplay_wram.add(bytes(tet_ref.state[OFF_WRAM : OFF_WRAM + 4]))
+    assert tet_ref.state[OFF_HRAM + 0x61] == 0x00, (
+        f"Tetris did not reach active Type-A gameplay (HRAM61={tet_ref.state[OFF_HRAM + 0x61]:#x})"
+    )
+    assert tet_ref.state[OFF_HRAM + 0x40] != 0x00, "Tetris active gameplay marker HRAM40 == 0"
+    assert len(gameplay_wram) >= 2, "Tetris gameplay inputs did not mutate WRAM state"
+    assert tet_max_wire < 7_500, f"Tetris compact wire size {tet_max_wire:,} B >= 7,500 B"
+    assert tet_max_wire <= COMPACT_STATE_SIZE
+
+    # 2. Real signer_multi4.gb with 3-account authority lock (PK_AUTH) on 8,192 B compact StateAcct.
+    sig_rom = (ROOT.parent / "docs" / "roms" / "signer_multi4.gb").read_bytes()
+    sig_ref = RefGameBoy(sig_rom, rom_pubkey=PK_ROM, auth_pubkey=PK_AUTH)
+    assert sig_ref.init() == 0
+    inp_sig_init = build_input_custom([
+        (PK_ROM, 1_000_000, sig_rom, False, False, False),
+        (PK_STATE, 1_000_000, bytes(COMPACT_STATE_SIZE), True, False, False),
+        (PK_AUTH, 1_000_000, b"", False, False, True),
+    ], bytes([IX_INIT]))
+    res_sig_init = vm.run(inp_sig_init)
+    assert res_sig_init["ret"] == 0, f"compact signer 3-acct Init failed: {res_sig_init['ret']}"
+    sig_init_cu = res_sig_init["total_cu"]
+    sig_st = extract_account_data(inp_sig_init, 1)
+    assert sig_st == sig_ref.pack_compact(), "compact signer Init bytes != pack_compact_state"
+    assert sig_st[OFF_ROM_PUBKEY : OFF_ROM_PUBKEY + 32] == PK_ROM
+    assert sig_st[OFF_AUTH_16 : OFF_AUTH_16 + 16] == PK_AUTH[:16]
+
+    sig_frames = 0
+    sig_max_wire = 0
+    sig_max_cu = 0
+    for label, joy, maxi in [("boot", 0, 25000), ("a_press", BTN_A, 25000), ("a_rel", 0, 5000)]:
+        cu, wlen, sig_st = check_frame(f"signer_compact_{label}", sig_rom, sig_ref, sig_st, joy, maxi, auth=True)
+        sig_frames += 1
+        sig_max_wire = max(sig_max_wire, wlen)
+        sig_max_cu = max(sig_max_cu, cu)
+    for pidx, btn in enumerate((BTN_UP, BTN_DOWN, BTN_LEFT, BTN_RIGHT)):
+        cu, wlen, sig_st = check_frame(f"signer_compact_pass{pidx}", sig_rom, sig_ref, sig_st, btn, 25000, auth=True)
+        sig_frames += 1
+        sig_max_wire = max(sig_max_wire, wlen)
+        sig_max_cu = max(sig_max_cu, cu)
+        if sig_ref.state[OFF_WRAM] != 0x51:
+            cu, wlen, sig_st = check_frame(f"signer_compact_pass{pidx}_rel", sig_rom, sig_ref, sig_st, 0, 5000, auth=True)
+            sig_frames += 1
+            sig_max_wire = max(sig_max_wire, wlen)
+            sig_max_cu = max(sig_max_cu, cu)
+    assert sig_ref.state[OFF_WRAM] == 0x51, f"expected signing status 0x51, got {sig_ref.state[OFF_WRAM]:#x}"
+
+    sign_cus = []
+    prev_sig_raw = bytes(sig_ref.state)
+    for sidx in range(2):
+        cu, wlen, sig_st = check_frame(f"signer_compact_sign{sidx}", sig_rom, sig_ref, sig_st, 0, 65000, auth=True)
+        sig_frames += 1
+        sign_cus.append(cu)
+        sig_max_wire = max(sig_max_wire, wlen)
+        sig_max_cu = max(sig_max_cu, cu)
+        assert bytes(sig_ref.state) != prev_sig_raw, f"signing chunk {sidx} did not advance state"
+        prev_sig_raw = bytes(sig_ref.state)
+    assert sig_ref.state[OFF_WRAM] in (0x51, 0xA1), f"unexpected signing status {sig_ref.state[OFF_WRAM]:#x}"
+    assert sig_max_wire <= COMPACT_STATE_SIZE
+
+    # Malformed compact RLE must be rejected with ERR_BAD_ACCT (2) on-chain (and ValueError in Python).
+    ix_sf = struct.pack("<BBHB", IX_STEP_FRAME, 0, 100, 1)
+
+    def run_bad_rle(name: str, bad_state: bytes | bytearray) -> int:
+        inp = build_input_custom([
+            (PK_ROM, 1_000_000, sig_rom, False, False, False),
+            (PK_STATE, 1_000_000, bytes(bad_state), True, False, False),
+            (PK_AUTH, 1_000_000, b"", False, False, True),
+        ], ix_sf)
+        res = vm.run(inp)
+        assert res["ret"] == ERR_BAD_ACCT, f"{name}: expected ERR_BAD_ACCT({ERR_BAD_ACCT}), got {res['ret']}"
+        return res["ret"]
+
+    # Truncated zero-run: 8,063 literals then a lone trailing 0x00 at the final byte.
+    bad_trunc = bytearray(sig_st)
+    bad_trunc[HDR_SIZE : COMPACT_STATE_SIZE - 1] = b"\xFF" * (COMPACT_STATE_SIZE - 1 - HDR_SIZE)
+    bad_trunc[COMPACT_STATE_SIZE - 1] = 0x00
+    try:
+        unpack_compact_state(bad_trunc)
+        raise AssertionError("unpack_compact_state accepted truncated zero-run")
+    except ValueError:
+        pass
+    trunc_ret = run_bad_rle("compact_truncated_zero_run", bad_trunc)
+
+    # Overflow: 65 x [0x00, 0xFF] zero-runs reach dst=16,703; final [0x00, 0xFF] overflows 16,800.
+    bad_ovf = bytearray(sig_st)
+    bad_ovf[HDR_SIZE:COMPACT_STATE_SIZE] = bytes(COMPACT_STATE_SIZE - HDR_SIZE)
+    payload = b"\x00\xFF" * 66
+    bad_ovf[HDR_SIZE : HDR_SIZE + len(payload)] = payload
+    try:
+        unpack_compact_state(bad_ovf)
+        raise AssertionError("unpack_compact_state accepted overflowing zero-run")
+    except ValueError:
+        pass
+    ovf_ret = run_bad_rle("compact_overflow_zero_run", bad_ovf)
+
+    # 3. Undersized StateAcct (< 8,192 B) rejected on Init and StepFrame with ERR_BAD_ACCT.
+    undersized = {}
+    for sz in (4096, 8191):
+        inp_u = vm.build_input([
+            (PK_ROM, 1_000_000, sig_rom),
+            (PK_STATE, 1_000_000, bytes(sz)),
+        ], bytes([IX_INIT]))
+        res_u = vm.run(inp_u)
+        assert res_u["ret"] == ERR_BAD_ACCT, f"undersized Init {sz}: expected ERR_BAD_ACCT, got {res_u['ret']}"
+        undersized[f"init_{sz}"] = res_u["ret"]
+    inp_u_sf = build_input_custom([
+        (PK_ROM, 1_000_000, sig_rom, False, False, False),
+        (PK_STATE, 1_000_000, bytes(sig_st[:8191]), True, False, False),
+        (PK_AUTH, 1_000_000, b"", False, False, True),
+    ], ix_sf)
+    res_u_sf = vm.run(inp_u_sf)
+    assert res_u_sf["ret"] == ERR_BAD_ACCT, f"undersized StepFrame 8191: expected ERR_BAD_ACCT, got {res_u_sf['ret']}"
+    undersized["step_8191"] = res_u_sf["ret"]
+
+    return {
+        "tetris_frames": tet_frames,
+        "tetris_init_cu": tet_init_cu,
+        "tetris_max_cu": tet_max_cu,
+        "tetris_total_cu": tet_total_cu,
+        "tetris_max_wire": tet_max_wire,
+        "signer_frames": sig_frames,
+        "signer_init_cu": sig_init_cu,
+        "signer_max_cu": sig_max_cu,
+        "signer_max_wire": sig_max_wire,
+        "signer_sign_cus": sign_cus,
+        "signer_status": sig_ref.state[OFF_WRAM],
+        "malformed_trunc_ret": trunc_ret,
+        "malformed_ovf_ret": ovf_ret,
+        "undersized": undersized,
+    }
+
+
 def run_tetris_test(vm: SbpfVM) -> dict:
     """Real 32 KB Tetris (World) (Rev A): LY==148 LCD init wait + busy-wait VBlank IRQ boot frames."""
     rom_path = ROOT.parent / "docs" / "roms" / "gb_tetris.gb"
@@ -1149,7 +1373,16 @@ def main():
 
     tet = run_tetris_test(vm)
     print(f"[PASS] gb_tetris.gb (World Rev A, 32 KB): 4 boot frames + 2 steady frames bit-exact, copyright screen 1,959 B FB")
-    print(f"       Init CU           : {tet['init_cu']:,} CU | Boot frame CU: {tet['step_cu']:,} CU | Steady frame CU: {tet['steady_cu']:,} CU (idle-loop fast-forward)\n")
+    print(f"       Init CU           : {tet['init_cu']:,} CU | Boot frame CU: {tet['step_cu']:,} CU | Steady frame CU: {tet['steady_cu']:,} CU (idle-loop fast-forward)")
+
+    cr = run_compact_rle_test(vm)
+    print(f"[PASS] Compact Zero-RLE StateAcct ({COMPACT_STATE_SIZE:,} B = 0.0216 SOL, 63.7% smaller than {STATE_SIZE:,} B):")
+    print(f"       Tetris: {cr['tetris_frames']} frames (boot + Start pulses + active Type-A gameplay), 0/{OFF_FB:,} byte diffs vs RefGameBoy")
+    print(f"       Max compressed wire size: {cr['tetris_max_wire']:,} B (< 7,500 B <= {COMPACT_STATE_SIZE:,} B)")
+    print(f"       Init CU {cr['tetris_init_cu']:,} | max StepFrame CU {cr['tetris_max_cu']:,} | total StepFrame CU {cr['tetris_total_cu']:,}")
+    print(f"       signer_multi4.gb 3-acct auth: {cr['signer_frames']} frames, 0/{OFF_FB:,} byte diffs; max wire {cr['signer_max_wire']:,} B")
+    print(f"       signer Init CU {cr['signer_init_cu']:,} | max StepFrame CU {cr['signer_max_cu']:,} | signing chunks CU {cr['signer_sign_cus']}")
+    print(f"       Malformed RLE rejected: truncated={cr['malformed_trunc_ret']}, overflow={cr['malformed_ovf_ret']} (ERR_BAD_ACCT={ERR_BAD_ACCT}); undersized={cr['undersized']}\n")
 
     # Save reference vectors for bench_agave_gameboy.mjs live verification!
     vectors = {
