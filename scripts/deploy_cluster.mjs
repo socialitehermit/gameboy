@@ -17,8 +17,6 @@
  *   DEPLOYMENT_OUT       output JSON path (default docs/deployment.json)
  *   SIGNER_ROM_KEYPAIR   keypair JSON for the 4-in-1 Signer RomAcct (required on mainnet-beta;
  *                        auto-generated and saved with mode 600 on devnet if missing)
- *   INVADERS_ROM_KEYPAIR keypair JSON for the 2 KB Space Invaders RomAcct (required on mainnet-beta;
- *                        auto-generated and saved with mode 600 on devnet if missing)
  *   TETRIS_ROM_KEYPAIR   keypair JSON for the 32 KB Tetris RomAcct (required on mainnet-beta;
  *                        auto-generated and saved with mode 600 on devnet if missing)
  *   VANITY_PROGRAM_JSON  optional CreateAccountWithSeed vanity JSON (e.g. contract_GameBoy_hermit.json)
@@ -111,7 +109,7 @@ async function loadOrGenerateSigner(keypairPathEnv, envVarName) {
     return signer;
   }
   if (CLUSTER === 'mainnet-beta') {
-    throw new Error(`Refusing to create an unrecoverable rent-bearing keypair on mainnet-beta: set SIGNER_ROM_KEYPAIR and INVADERS_ROM_KEYPAIR to persistent keypair JSON paths (${envVarName || 'keypair'})`);
+    throw new Error(`Refusing to create an unrecoverable rent-bearing keypair on mainnet-beta: set SIGNER_ROM_KEYPAIR and TETRIS_ROM_KEYPAIR to persistent keypair JSON paths (${envVarName || 'keypair'})`);
   }
   return generateKeyPairSigner();
 }
@@ -328,7 +326,7 @@ async function deployVanityProgram(vanityJsonPath, baseKeypairPath, soBytes) {
 
 async function main() {
   if (CLUSTER === 'mainnet-beta') {
-    const missing = ['SIGNER_ROM_KEYPAIR', 'INVADERS_ROM_KEYPAIR', 'TETRIS_ROM_KEYPAIR'].filter((k) => !process.env[k]);
+    const missing = ['SIGNER_ROM_KEYPAIR', 'TETRIS_ROM_KEYPAIR'].filter((k) => !process.env[k]);
     if (missing.length) {
       throw new Error(`Refusing mainnet-beta deploy before spending anything: set ${missing.join(' and ')} to persistent keypair JSON paths so ROM rent stays reclaimable`);
     }
@@ -427,33 +425,7 @@ async function main() {
     };
   }
 
-  // 2. Upload 1x 2 KB compact Space Invaders RomAcct (only 3 chunk txs, 0.0056 SOL!)
-  const invBytes = new Uint8Array(fs.readFileSync(path.join(ROMS_DIR, 'gb_invaders_2kb.gb')));
-  const invSha = crypto.createHash('sha256').update(invBytes).digest('hex');
-  const invRomKp = await loadOrGenerateSigner(process.env.INVADERS_ROM_KEYPAIR, 'INVADERS_ROM_KEYPAIR');
-  const invRent = await rpc.getMinimumBalanceForRentExemption(BigInt(invBytes.length)).send();
-  console.log(`Uploading 2 KB Space Invaders ROM (${invBytes.length} B, ${(Number(invRent) / 1e9).toFixed(4)} SOL -> ${invRomKp.address})...`);
-  await sendTx([createAccountIx(payer, invRomKp, invRent, invBytes.length, progAddr)], { cuLimit: 100_000 });
-  await uploadRomPipelined(progAddr, invRomKp, invBytes);
-
-  const onChainInv = Buffer.from((await rpc.getAccountInfo(invRomKp.address, { encoding: 'base64', commitment: 'confirmed' }).send()).value.data[0], 'base64');
-  if (crypto.createHash('sha256').update(onChainInv).digest('hex') !== invSha) {
-    throw new Error('Space Invaders 2 KB ROM sha256 mismatch on-chain!');
-  }
-
-  const { bootCu: invBootCu } = await simulateBoot(invRomKp.address, 0, 'invaders 2KB');
-  console.log(`  [LIVE OK] invaders (2 KB)        | ${invRomKp.address} | sim CU=${invBootCu.toLocaleString()} | sha256 OK`);
-  romsOut.invaders = {
-    pubkey: String(invRomKp.address),
-    file: 'gb_invaders_2kb.gb',
-    downloadFile: 'gb_invaders.gb',
-    bootJoy: 0,
-    size: invBytes.length,
-    sha256: invSha,
-    bootCu: invBootCu,
-  };
-
-  // 3. Upload 1x 32 KB Tetris (World) (Rev A) RomAcct — busy-wait VBlank IRQ game
+  // 2. Upload 1x 32 KB Tetris (World) (Rev A) RomAcct — busy-wait VBlank IRQ game
   const tetBytes = new Uint8Array(fs.readFileSync(path.join(ROMS_DIR, 'gb_tetris.gb')));
   const tetSha = crypto.createHash('sha256').update(tetBytes).digest('hex');
   const tetRomKp = await loadOrGenerateSigner(process.env.TETRIS_ROM_KEYPAIR, 'TETRIS_ROM_KEYPAIR');
