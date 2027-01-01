@@ -1,0 +1,33 @@
+# Cloudflare Pages configuration for the Chromatic sponsored Mainnet arcade.
+# `docs/` is served as the static site; `functions/` is compiled automatically by Pages.
+name = "chromatic-solana-signer"
+pages_build_output_dir = "docs"
+compatibility_date = "2026-12-01"
+
+# D1 database used by functions/_lib/arcade.js (env.DB).
+# One-time setup:
+#   wrangler d1 create gameboy-arcade
+# then paste the returned database_id below (the placeholder is not a real database).
+[[d1_databases]]
+binding = "DB"
+database_name = "gameboy-arcade"
+database_id = "00000000-0000-0000-0000-000000000000"
+
+# Apply the schema:
+#   wrangler d1 execute gameboy-arcade --remote --file=migrations/0001_arcade.sql
+# Seed pool_slots after running scripts/setup_pool.mjs:
+#   wrangler d1 execute gameboy-arcade --remote --file=pool_seed.sql
+#
+# Required secrets (never commit real values):
+#   wrangler pages secret put SPONSOR_SECRET_KEY
+#     -> 64-byte Solana keypair JSON array ([...]) or hex for the sponsor wallet
+#        Competes2zprAMzXTGK5m8UG7pC9Cx5pGUJTfHgUNhcA (also the fee payer for boot/step).
+#   wrangler pages secret put SOLANA_RPC_URL
+#     -> Solana JSON-RPC endpoint (e.g. https://solana-rpc.publicnode.com).
+#
+# Optional plain vars (defaults live in functions/_lib/solana.js):
+# [vars]
+# PROGRAM_ID = "GameBoyCabB2d46jYHJtLF9njCQjzHFNd2KDZzEXBTwv"
+# SIGNER_ROM_PUBKEY = "7Z2z8t2yrFxNrEB9kvrf1EJJRFT2LxpvDiMghsw7mmro"
+# TETRIS_ROM_PUBKEY = "5kXQHvdejMopY7P84RjdgZo8VdDCNPxZmCN8EWRqa1bu"
+# IP_HASH_SALT = "change-me-per-deployment"
