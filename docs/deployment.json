@@ -2,9 +2,9 @@
   "cluster": "devnet",
   "rpcUrl": "https://api.devnet.solana.com",
   "explorerCluster": "?cluster=devnet",
-  "deployedAt": "2026-12-31T21:45:20.635Z",
+  "deployedAt": "2026-12-31T23:46:33.057Z",
   "programId": "7EJJdtnQdTLM4fGrTi2ufWDe6Vi9SqBVP5AC55heACLU",
-  "elfBytes": 21400,
+  "elfBytes": 22544,
   "roms": {
     "v2_pq": {
       "pubkey": "CvPbroYD6xT8Vg8wPvfJv8RksbYg55wQZuQTLSo7Z1fJ",
@@ -46,14 +46,14 @@
       "sha256": "7d30126ca92d11366fe1334115bc74482c701bc7f8337111a07a990d9f285b1d",
       "bootCu": 653994
     },
-    "invaders": {
-      "pubkey": "F9ZkkubfEHETD9Un2kQbJ2ZQKEHDRUsjUvmoJxUYxxgb",
-      "file": "gb_invaders_2kb.gb",
-      "downloadFile": "gb_invaders.gb",
+    "tetris": {
+      "pubkey": "5kXQHvdejMopY7P84RjdgZo8VdDCNPxZmCN8EWRqa1bu",
+      "file": "gb_tetris.gb",
+      "downloadFile": "gb_tetris.gb",
       "bootJoy": 0,
-      "size": 2048,
-      "sha256": "fef5e81e27f5d55f1a45f894bdb2d104526b6890b94541eda0c675f459d01373",
-      "bootCu": 719773
+      "size": 32768,
+      "sha256": "0d6535aef23969c7e5af2b077acaddb4a445b3d0df7bf34c8acef07b51b015c3",
+      "bootCu": 1051983
     }
   }
 }

@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { preloadCartridgeModel, createCartridgeObject } from './cartridge_art.js?v=2';
 
 // Single official ModRetro Chromatic "Cloud" colorway (satin white magnesium + lavender-violet A/B + charcoal controls)
 const SHELL_WHITE = '#F5F6F9';
@@ -46,10 +47,43 @@ const CURSOR_DAMPING = 0.08;
 
 const AXIS_X = new THREE.Vector3(1, 0, 0);
 const AXIS_Y = new THREE.Vector3(0, 1, 0);
+const AXIS_Z = new THREE.Vector3(0, 0, 1);
 const AXIS_NEG_Z = new THREE.Vector3(0, 0, -1);
 
 const PRESS_TINT = 0.78;
 const DPAD_PRESS_TINT = 0.84;
+
+// Cartridge-insertion timeline (seconds). The 3D cartridge is normalized to height 1 by
+// cartridge_art.js; these values place it at the Chromatic's top-back slot.
+const CART_HEIGHT = 0.94;
+const SLOT_Z = -0.12;
+const DESCENT_START_Y = 2.85;
+const MOUTH_Y = 1.56;
+const FINAL_Y = 0.42;
+const CARD_ART_FILL = 0.725;
+const INSERT_FLY_END = 0.70;
+const INSERT_WHIP_END = 0.72;
+const INSERT_SEAT_START = 1.50;
+const INSERT_SEAT_END = 1.80;
+const INSERT_TOTAL = 2.10;
+const FLY_START_DIST = 3.4;
+const FLY_END_DIST = 0.9;
+const CARD_VIEW_OFFSET = new THREE.Quaternion().setFromEuler(new THREE.Euler(0.10, 0.30, 0));
+
+function clamp01(v) {
+  return v < 0 ? 0 : (v > 1 ? 1 : v);
+}
+
+function easeOutCubic(t) {
+  const u = 1 - t;
+  return 1 - u * u * u;
+}
+
+function easeOutBack(t, s = 1.70158) {
+  const c3 = s + 1;
+  const u = t - 1;
+  return 1 + c3 * u * u * u + s * u * u;
+}
 
 function modelUrl() {
   return new URL('./assets/modretro.glb?v=4', import.meta.url).href;
@@ -422,6 +456,12 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
   let onGlobalPointerLeave = null;
   let onControlsStart = null;
   let onControlsEnd = null;
+  let insert = null;
+  let insertToken = 0;
+  let cartHolder = null;
+  let cartPivot = null;
+  const cartCache = new Map();
+  const cartPending = new Map();
 
   const domEl = renderer.domElement;
   domEl.style.display = 'block';
@@ -436,6 +476,8 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
     if (cleanedUp) return;
     cleanedUp = true;
     activePointer = null;
+    insertToken++;
+    insert = null;
     if (renderer) renderer.setAnimationLoop(null);
     if (resizeObserver) resizeObserver.disconnect();
     if (onPointerDown) domEl.removeEventListener('pointerdown', onPointerDown, true);
@@ -454,6 +496,16 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
     if (controls && onControlsStart) controls.removeEventListener('start', onControlsStart);
     if (controls && onControlsEnd) controls.removeEventListener('end', onControlsEnd);
     if (controls) controls.dispose();
+    if (cartHolder) {
+      if (scene) scene.remove(cartHolder);
+      cartHolder = null;
+      cartPivot = null;
+    }
+    for (const entry of cartCache.values()) {
+      try { entry.dispose(); } catch { /* ignore */ }
+    }
+    cartCache.clear();
+    cartPending.clear();
     if (tiltGroup) {
       if (scene) scene.remove(tiltGroup);
       disposeObjectTree(tiltGroup);
@@ -718,6 +770,7 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
     }
 
     onPointerDown = (e) => {
+      if (insert) return;
       if (e.pointerType === 'mouse' && e.button !== 0) return;
       if (activePointer) return;
       const name = hitButtonName(e.clientX, e.clientY);
@@ -737,7 +790,7 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
       if (e && e.pointerId !== undefined && e.pointerId !== activePointer.pointerId) return;
       const { pointerId, name } = activePointer;
       activePointer = null;
-      controls.enabled = true;
+      controls.enabled = !insert;
       try { if (domEl.hasPointerCapture(pointerId)) domEl.releasePointerCapture(pointerId); } catch { /* ignore */ }
       pressVisual(name, false);
       if (typeof cb.onButtonUp === 'function') cb.onButtonUp(name);
@@ -794,7 +847,7 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
     controls.addEventListener('end', onControlsEnd);
 
     onGlobalPointerMove = (e) => {
-      if (!canHover || e.pointerType === 'touch' || orbitDragging) return;
+      if (insert || !canHover || e.pointerType === 'touch' || orbitDragging) return;
       if (isHoveringHandheld(e.clientX, e.clientY)) {
         targetYaw = 0;
         targetPitch = 0;
@@ -817,7 +870,7 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
     window.addEventListener('blur', onGlobalPointerLeave);
 
     function resize() {
-      if (cleanedUp) return;
+      if (cleanedUp || insert) return;
       const width = containerEl.clientWidth;
       const height = containerEl.clientHeight;
       if (!width || !height) return;
@@ -836,13 +889,342 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
       canvasTexture.needsUpdate = true;
     }
 
-    function resetCamera() {
-      if (cleanedUp) return;
+    // -----------------------------------------------------------------------
+    // Cartridge insertion timeline (card launch -> console whip -> drop into slot)
+    // -----------------------------------------------------------------------
+    const tmpVecA = new THREE.Vector3();
+    const tmpTarget = new THREE.Vector3();
+    const tmpQuat = new THREE.Quaternion();
+    const tmpEuler = new THREE.Euler();
+
+    function snapControlsToHero() {
+      if (!controls || !camera) return;
+      const damping = controls.enableDamping;
+      controls.enableDamping = false;
+      // First update flushes any residual OrbitControls damping delta.
+      controls.target.copy(HERO_TARGET);
+      camera.position.copy(HERO_CAMERA);
+      controls.update();
+      controls.target.copy(HERO_TARGET);
+      camera.position.copy(HERO_CAMERA);
+      controls.update();
+      controls.enableDamping = damping;
+      controls.update();
+    }
+
+    function getCartObject(cartId) {
+      const cached = cartCache.get(cartId);
+      if (cached) return Promise.resolve(cached);
+      let pending = cartPending.get(cartId);
+      if (!pending) {
+        pending = createCartridgeObject(cartId)
+          .then((obj) => {
+            cartPending.delete(cartId);
+            if (cleanedUp) {
+              try { obj.dispose(); } catch { /* ignore */ }
+            } else {
+              cartCache.set(cartId, obj);
+            }
+            return obj;
+          })
+          .catch((err) => {
+            cartPending.delete(cartId);
+            throw err;
+          });
+        cartPending.set(cartId, pending);
+      }
+      return pending;
+    }
+
+    async function preloadCartridges(ids) {
+      if (!Array.isArray(ids) || !ids.length) return;
+      try { await preloadCartridgeModel(); } catch { return; }
+      for (const id of ids) {
+        if (cleanedUp) return;
+        if (cartCache.has(id) || cartPending.has(id)) continue;
+        try { await getCartObject(id); } catch { /* ignore */ }
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }
+    }
+
+    function restoreAfterInsert(a) {
+      if (!a) return;
+      const s = a.savedStyle;
+      domEl.style.position = s.position;
+      domEl.style.left = s.left;
+      domEl.style.top = s.top;
+      domEl.style.width = s.width;
+      domEl.style.height = s.height;
+      domEl.style.zIndex = s.zIndex;
+      domEl.style.pointerEvents = s.pointerEvents;
+      domEl.style.filter = s.filter;
+      domEl.style.cursor = 'grab';
+      if (camera) {
+        camera.clearViewOffset();
+        camera.fov = CAMERA_FOV;
+        camera.zoom = 1;
+      }
+      if (tiltGroup) {
+        tiltGroup.rotation.set(0, 0, 0);
+        tiltGroup.position.y = 0;
+      }
+      curYaw = 0;
+      curPitch = 0;
       targetYaw = 0;
       targetPitch = 0;
-      camera.position.copy(HERO_CAMERA);
-      controls.target.copy(HERO_TARGET);
-      controls.update();
+      orbitDragging = false;
+      resize();
+      snapControlsToHero();
+      if (controls) controls.enabled = !activePointer;
+    }
+
+    function finishInsert(a) {
+      if (insert === a) insert = null;
+      if (cartHolder) {
+        cartHolder.visible = false;
+        cartHolder.position.set(0, 0, 0);
+        cartHolder.quaternion.identity();
+        cartHolder.scale.setScalar(1);
+      }
+      restoreAfterInsert(a);
+    }
+
+    function cancelInsert() {
+      insertToken++;
+      if (!insert) return;
+      const a = insert;
+      insert = null;
+      if (cartHolder) cartHolder.visible = false;
+      restoreAfterInsert(a);
+    }
+
+    function beginInsert(token, cartId, cartObj, options) {
+      if (cleanedUp || !scene || !camera || !controls) return;
+      if (insert) {
+        const prev = insert;
+        insert = null;
+        if (cartHolder) cartHolder.visible = false;
+        restoreAfterInsert(prev);
+      }
+      const W = Math.max(window.innerWidth || 0, 1);
+      const H = Math.max(window.innerHeight || 0, 1);
+      const stageRect = containerEl.getBoundingClientRect();
+      if (!stageRect.width || !stageRect.height) return;
+
+      if (!cartHolder) {
+        cartHolder = new THREE.Group();
+        cartHolder.name = 'CartridgeFly';
+        scene.add(cartHolder);
+      }
+      if (cartPivot && cartPivot !== cartObj.group) cartHolder.remove(cartPivot);
+      cartPivot = cartObj.group;
+      if (cartObj.group.parent !== cartHolder) cartHolder.add(cartObj.group);
+      cartHolder.visible = false;
+      cartHolder.position.set(0, 0, 0);
+      cartHolder.quaternion.identity();
+      cartHolder.scale.setScalar(1);
+
+      if (activePointer) releaseActive();
+      orbitDragging = false;
+      controls.enabled = false;
+
+      const savedStyle = {
+        position: domEl.style.position,
+        left: domEl.style.left,
+        top: domEl.style.top,
+        width: domEl.style.width,
+        height: domEl.style.height,
+        zIndex: domEl.style.zIndex,
+        pointerEvents: domEl.style.pointerEvents,
+        filter: domEl.style.filter,
+      };
+      domEl.style.position = 'fixed';
+      domEl.style.left = '0px';
+      domEl.style.top = '0px';
+      domEl.style.width = `${W}px`;
+      domEl.style.height = `${H}px`;
+      domEl.style.zIndex = '60';
+      domEl.style.pointerEvents = 'none';
+      domEl.style.filter = 'none';
+
+      // Render the full viewport while keeping the Chromatic exactly where the
+      // stage-sized canvas normally draws it (same pixel scale, same screen rect).
+      const stageCx = stageRect.left + stageRect.width / 2;
+      const stageCy = stageRect.top + stageRect.height / 2;
+      const fovFullRad = 2 * Math.atan(Math.tan(THREE.MathUtils.degToRad(CAMERA_FOV) / 2) * (H / stageRect.height));
+      camera.fov = THREE.MathUtils.radToDeg(fovFullRad);
+      camera.aspect = W / H;
+      camera.setViewOffset(W, H, W / 2 - stageCx, H / 2 - stageCy, W, H);
+      camera.updateProjectionMatrix();
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+      renderer.setSize(W, H, false);
+
+      let rect = options && options.fromRect;
+      if (!rect || !(rect.width > 0) || !(rect.height > 0)) {
+        rect = { left: stageRect.left - 60, top: stageCy - 80, width: 140, height: 170 };
+      }
+
+      insert = {
+        token,
+        cartId,
+        start: performance.now(),
+        W,
+        H,
+        stageCx,
+        stageCy,
+        tanHalf: Math.tan(fovFullRad / 2),
+        savedStyle,
+        startCamPos: camera.position.clone(),
+        startTarget: controls.target.clone(),
+        startYaw: curYaw,
+        startPitch: curPitch,
+        rect: { left: rect.left, top: rect.top, width: rect.width, height: rect.height },
+      };
+    }
+
+    async function playCartridgeInsert(cartId, options = {}) {
+      if (cleanedUp || !scene || !camera || !controls) return;
+      const token = ++insertToken;
+      if (insert) {
+        const prev = insert;
+        insert = null;
+        if (cartHolder) cartHolder.visible = false;
+        restoreAfterInsert(prev);
+      }
+      let cartObj = cartCache.get(cartId);
+      if (!cartObj) {
+        try {
+          cartObj = await getCartObject(cartId);
+        } catch (err) {
+          console.warn('[modretro] cartridge art unavailable:', err && err.message ? err.message : err);
+          return;
+        }
+        if (token !== insertToken || cleanedUp) return;
+      }
+      if (token !== insertToken || cleanedUp) return;
+      try {
+        beginInsert(token, cartId, cartObj, options);
+      } catch (err) {
+        console.warn('[modretro] cartridge animation skipped:', err && err.message ? err.message : err);
+        cancelInsert();
+      }
+    }
+
+    function updateInsert(now) {
+      const a = insert;
+      if (!a) return;
+      const t = (now - a.start) / 1000;
+
+      // Console whip: camera + cursor tilt return to the hero front view.
+      const tW = clamp01(t / INSERT_WHIP_END);
+      const eW = easeOutCubic(tW);
+      tmpTarget.lerpVectors(a.startTarget, HERO_TARGET, eW);
+      camera.position.lerpVectors(a.startCamPos, HERO_CAMERA, eW);
+      if (tW < 1) {
+        const punch = Math.sin(Math.PI * tW) * (1 - tW) * 0.12;
+        tmpVecA.copy(camera.position).sub(tmpTarget);
+        const len = tmpVecA.length();
+        if (len > 1e-4) camera.position.addScaledVector(tmpVecA.multiplyScalar(1 / len), -punch);
+      }
+      camera.lookAt(tmpTarget);
+      camera.updateMatrixWorld(true);
+
+      if (tiltGroup) {
+        if (tW < 1) {
+          const residual = 1 - easeOutBack(tW, 1.5);
+          const pulse = Math.sin(Math.PI * Math.min(1, tW * 1.12)) * (1 - tW);
+          const yaw = a.startYaw * residual + 0.16 * pulse;
+          const pitch = a.startPitch * residual + 0.05 * pulse;
+          curYaw = yaw;
+          curPitch = pitch;
+          tiltGroup.rotation.set(pitch, yaw, 0);
+        } else {
+          curYaw = 0;
+          curPitch = 0;
+          tiltGroup.rotation.set(0, 0, 0);
+        }
+        const tSeat = clamp01((t - INSERT_SEAT_START) / 0.5);
+        const thunk = tSeat > 0 && tSeat < 1 ? Math.sin(Math.PI * tSeat) * (1 - 0.55 * tSeat) : 0;
+        tiltGroup.position.y = -0.022 * thunk;
+      }
+
+      if (cartHolder) {
+        if (t < INSERT_FLY_END) {
+          // Phase 1: launch from the clicked card's screen rect, scale up and fly past the camera.
+          cartHolder.visible = true;
+          const tA = clamp01(t / INSERT_FLY_END);
+          const cardCx = a.rect.left + a.rect.width / 2;
+          const cardCy = a.rect.top + a.rect.height / 2;
+          const ctrlX = a.stageCx - 40;
+          const ctrlY = a.stageCy - 140;
+          const exitX = -0.60 * a.W;
+          const exitY = -0.65 * a.H;
+          const inv = 1 - tA;
+          const anchorX = inv * inv * cardCx + 2 * inv * tA * ctrlX + tA * tA * exitX;
+          const anchorY = inv * inv * cardCy + 2 * inv * tA * ctrlY + tA * tA * exitY;
+          const ndcX = (anchorX / a.W) * 2 - 1;
+          const ndcY = -(anchorY / a.H) * 2 + 1;
+          tmpVecA.set(ndcX, ndcY, 0.5).unproject(camera);
+          tmpVecA.sub(camera.position).normalize();
+          const eFly = easeOutCubic(tA);
+          const d = FLY_START_DIST + (FLY_END_DIST - FLY_START_DIST) * eFly;
+          cartHolder.position.copy(camera.position).addScaledVector(tmpVecA, d);
+          const growth = 1 + 7 * tA * tA;
+          const worldH = (a.rect.height * CARD_ART_FILL / a.H) * growth * 2 * d * a.tanHalf;
+          cartHolder.scale.setScalar(worldH);
+          const roll = -0.35 * tA * tA + 0.10 * Math.sin(tA * Math.PI * 2);
+          cartHolder.quaternion.copy(camera.quaternion).multiply(CARD_VIEW_OFFSET).multiply(tmpQuat.setFromAxisAngle(AXIS_Z, roll));
+        } else if (t < INSERT_SEAT_END) {
+          // Phase 2/3: drop in from off-screen above and slide into the top-back slot.
+          cartHolder.visible = true;
+          let x;
+          let y;
+          let rotX;
+          let rotY;
+          let rotZ;
+          if (t < INSERT_SEAT_START) {
+            const tB = clamp01((t - INSERT_FLY_END) / (INSERT_SEAT_START - INSERT_FLY_END));
+            const eB = 1 - Math.pow(1 - tB, 3);
+            y = DESCENT_START_Y + (MOUTH_Y - DESCENT_START_Y) * eB;
+            const bounce = clamp01((tB - 0.84) / 0.16);
+            y -= 0.055 * Math.sin(bounce * Math.PI);
+            x = -0.26 * (1 - eB) + 0.04 * Math.sin(tB * Math.PI * 2) * (1 - tB);
+            rotX = -0.10 * (1 - eB);
+            rotY = 0.16 * (1 - eB) * Math.sin(tB * Math.PI);
+            rotZ = 0.05 * (1 - eB);
+          } else {
+            const tC = clamp01((t - INSERT_SEAT_START) / (INSERT_SEAT_END - INSERT_SEAT_START));
+            const eC = Math.pow(tC, 1.8);
+            y = MOUTH_Y + (FINAL_Y - MOUTH_Y) * eC;
+            x = 0;
+            rotX = -0.10 * (1 - eC);
+            rotY = 0;
+            rotZ = 0;
+          }
+          cartHolder.position.set(x, y, SLOT_Z);
+          cartHolder.quaternion.setFromEuler(tmpEuler.set(rotX, rotY, rotZ));
+          cartHolder.scale.setScalar(CART_HEIGHT);
+        } else {
+          cartHolder.visible = false;
+        }
+      }
+
+      if (t >= INSERT_TOTAL) finishInsert(a);
+    }
+
+    function resetCamera() {
+      if (cleanedUp) return;
+      if (insert) cancelInsert();
+      targetYaw = 0;
+      targetPitch = 0;
+      curYaw = 0;
+      curPitch = 0;
+      if (tiltGroup) {
+        tiltGroup.rotation.set(0, 0, 0);
+        tiltGroup.position.y = 0;
+      }
+      snapControlsToHero();
+      if (controls) controls.enabled = !activePointer;
     }
 
     function setSigning(isSigning) {
@@ -852,8 +1234,12 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
 
     renderer.setAnimationLoop(() => {
       if (cleanedUp) return;
-      controls.update();
-      if (tiltGroup) {
+      if (insert) {
+        updateInsert(performance.now());
+      } else {
+        controls.update();
+      }
+      if (tiltGroup && !insert) {
         curYaw += (targetYaw - curYaw) * CURSOR_DAMPING;
         curPitch += (targetPitch - curPitch) * CURSOR_DAMPING;
         tiltGroup.rotation.y = curYaw;
@@ -866,11 +1252,17 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
       renderer.render(scene, camera);
     });
 
+    // Warm the cartridge GLB in the background so the first click animates instantly.
+    preloadCartridgeModel().catch(() => {});
+
     return {
       updateScreen,
       resetCamera,
       setSigning,
       pressVisual,
+      playCartridgeInsert,
+      preloadCartridges,
+      isInsertAnimating: () => Boolean(insert),
       destroy: cleanup,
     };
   } catch (err) {

@@ -19,7 +19,7 @@ const CARTRIDGES = [
   { id: 'legacy_multi_danger', title: 'Legacy 3-ix', fullTitle: 'Legacy, 3 instructions', tag: 'DANGER', tagCls: 'tag-danger', mode: 'signer' },
   { id: 'v0_alt', title: 'V0 + ALT', fullTitle: 'V0 + Lookup Table', tag: null, tagCls: '', mode: 'signer' },
   { id: 'v1', title: 'V1 TX', fullTitle: 'V1 (0x81) Transfer', tag: null, tagCls: '', mode: 'signer' },
-  { id: 'invaders', title: 'Space Invaders', fullTitle: 'Space Invaders', tag: 'GAME', tagCls: 'tag-game', mode: 'game' },
+  { id: 'tetris', title: 'Tetris', fullTitle: 'Tetris', tag: 'GAME', tagCls: 'tag-game', mode: 'game', onchain: { framesPerTx: 6, maxInsns: 20000, cuLimit: 1400000 } },
 ];
 
 const PROOFS = [
@@ -130,7 +130,7 @@ let gameLoopEpoch = 0;
 let gameLoopPromise = null;
 let gameRowEl = null;
 
-const GAME_HOLD_KEYS = new Set(['left', 'right', 'up', 'down', 'a']);
+const GAME_HOLD_KEYS = new Set(['left', 'right', 'up', 'down', 'a', 'start']);
 const LOCAL_GAME_FRAME_MS = 1000 / 60;
 const ONCHAIN_GAME_FRAMES_PER_TX = 6;
 
@@ -336,7 +336,11 @@ function buildStandaloneCartridge(romBytes, entry) {
 
 function applyCartridgeModeUI(cart) {
   mPageLabel.textContent = cart.mode === 'game' ? 'Frame' : 'Page';
+  const gameControlsLabel = document.getElementById('gameControlsLabel');
+  if (gameControlsLabel && cart.mode === 'game') gameControlsLabel.textContent = `${cart.title} · continuous`;
   gameControls.hidden = cart.mode !== 'game';
+  const gameHelp = document.getElementById('gameHelp');
+  if (gameHelp) gameHelp.hidden = cart.mode !== 'game';
   if (cart.mode === 'game') updateGameControlUI();
 }
 
@@ -939,10 +943,12 @@ function handleGameHold(name, down) {
   const bit = BTN_MAP[name];
   if (!bit) return;
   if (down) {
-    heldGameMask |= bit;
+    // Start/Select are pulse-only so holding the key (OS key-repeat) keeps re-tapping them —
+    // lets players get past Tetris title/input gates without having to time a single press.
+    if (name !== 'start' && name !== 'select') heldGameMask |= bit;
     tapGameMask |= bit;
     if (!gamePaused) startGameLoop();
-  } else {
+  } else if (name !== 'start' && name !== 'select') {
     heldGameMask &= ~bit;
   }
 }
@@ -1028,14 +1034,18 @@ async function runOnChainGameLoop(epoch) {
   while (epoch === gameLoopEpoch && gameLoopActive && !gamePaused) {
     const mask = heldGameMask | tapGameMask;
     tapGameMask = 0;
+    const gameCfg = activeCart.onchain || {};
+    const framesPerTx = gameCfg.framesPerTx ?? ONCHAIN_GAME_FRAMES_PER_TX;
+    const frameInsns = gameCfg.maxInsns ?? 15000;
+    const txCuLimit = gameCfg.cuLimit ?? 800_000;
     const ixs = [];
     const nonce = tickNonce++ & 0xff;
-    for (let i = 0; i < ONCHAIN_GAME_FRAMES_PER_TX; i++) {
-      const isLast = i === ONCHAIN_GAME_FRAMES_PER_TX - 1;
-      ixs.push(stepFrameIx(prog, rom, stateKp.pubkey, mask, 15000 + (i === 0 ? nonce : 0), isLast ? 1 : 0));
+    for (let i = 0; i < framesPerTx; i++) {
+      const isLast = i === framesPerTx - 1;
+      ixs.push(stepFrameIx(prog, rom, stateKp.pubkey, mask, frameInsns + (i === 0 ? nonce : 0), isLast ? 1 : 0));
     }
     const sig = await rpc.sendAndConfirm(sessionKp, [], ixs, {
-      cuLimit: 800_000,
+      cuLimit: txCuLimit,
       skipPreflight: true,
       commitment: 'processed',
       reuseBlockhash: true,
@@ -1052,7 +1062,7 @@ async function runOnChainGameLoop(epoch) {
       title: `${title} · Frame ${st.frameCount}`,
       tag: 'LIVE',
       tagCls: 'tag-game',
-      meta: `${st.lastInsns.toLocaleString()} insns · ${ONCHAIN_GAME_FRAMES_PER_TX} frames/tx`,
+      meta: `${st.lastInsns.toLocaleString()} insns · ${framesPerTx} frames/tx`,
       txSig: sig,
     });
   }
@@ -1091,7 +1101,18 @@ function startGameLoop() {
 // ---------------------------------------------------------------------------
 // Cartridge Selection & Input Handling
 // ---------------------------------------------------------------------------
-async function selectCartridge(cart) {
+function playCartridgeInsertFor(cart, sourceBtn = null) {
+  if (!viewer || typeof viewer.playCartridgeInsert !== 'function') return;
+  const btn = sourceBtn || document.querySelector(`.cart-btn[data-id="${cart.id}"]`);
+  const art = btn && (btn.querySelector('.cart-art') || btn);
+  const rect = art && typeof art.getBoundingClientRect === 'function' ? art.getBoundingClientRect() : null;
+  const fromRect = rect && rect.width > 0 && rect.height > 0
+    ? { left: rect.left, top: rect.top, width: rect.width, height: rect.height }
+    : undefined;
+  viewer.playCartridgeInsert(cart.id, fromRect ? { fromRect } : {});
+}
+
+async function selectCartridge(cart, sourceBtn = null) {
   if (busy) return;
   busy = true;
   let bootOk = false;
@@ -1108,6 +1129,7 @@ async function selectCartridge(cart) {
     localGb = null;
     applyCartridgeModeUI(cart);
     syncCartSelection();
+    playCartridgeInsertFor(cart, sourceBtn);
 
     if (liveSessionActive) {
       await bootCurrentCartridgeOnChain();
@@ -1174,7 +1196,7 @@ async function tapDemoKey() {
 // UI Wiring: Cartridges, Proofs, Mode Switch, Session Drawer
 // ---------------------------------------------------------------------------
 const cartGrid = document.getElementById('cartGrid');
-const invadersSlot = document.getElementById('invadersSlot');
+const tetrisSlot = document.getElementById('tetrisSlot');
 
 function makeCartButton(cart, variant) {
   const btn = document.createElement('button');
@@ -1187,14 +1209,14 @@ function makeCartButton(cart, variant) {
   btn.innerHTML =
     `<span class="cart-art-wrap"><img class="cart-art" src="assets/carts/${cart.id}.webp" alt="" width="440" height="520" decoding="async" /></span>` +
     `<span class="cart-meta"><span class="cart-title">${cart.title}${tagHtml}</span></span>`;
-  btn.addEventListener('click', () => selectCartridge(cart));
+  btn.addEventListener('click', () => selectCartridge(cart, btn));
   return btn;
 }
 
 for (const c of CARTRIDGES.slice(0, 4)) {
   cartGrid.appendChild(makeCartButton(c));
 }
-invadersSlot.appendChild(makeCartButton(CARTRIDGES[4], 'invaders'));
+tetrisSlot.appendChild(makeCartButton(CARTRIDGES[4], 'invaders'));
 
 const proofsModal = document.getElementById('proofsModal');
 const openProofsBtn = document.getElementById('openProofsBtn');
@@ -1310,8 +1332,9 @@ const KEY_MAP = {
   ArrowLeft: 'left', KeyA: 'left',
   ArrowUp: 'up', KeyW: 'up',
   ArrowDown: 'down', KeyS: 'down',
-  Enter: 'a', KeyZ: 'a', Space: 'a',
+  Enter: 'start', KeyZ: 'a', Space: 'a',
   Escape: 'b', KeyX: 'b',
+  KeyQ: 'select', Backspace: 'select',
 };
 
 window.addEventListener('keydown', (e) => {
@@ -1322,8 +1345,13 @@ window.addEventListener('keydown', (e) => {
     }
     return;
   }
+  if (e.code === 'KeyP' && activeCart?.mode === 'game') {
+    e.preventDefault();
+    gamePauseBtn.click();
+    return;
+  }
   const name = KEY_MAP[e.code];
-  if (!name || e.repeat) return;
+  if (!name || (e.repeat && name !== 'start' && name !== 'select')) return;
   e.preventDefault();
   if (viewer) viewer.pressVisual(name, true);
   if (activeCart?.mode === 'game') handleGameHold(name, true);
@@ -1511,7 +1539,7 @@ async function initViewer3D() {
   if (viewer || viewerLoading) return;
   viewerLoading = true;
   try {
-    const mod = await import('./viewer3d.js?v=8');
+    const mod = await import('./viewer3d.js?v=9');
     const instance = await mod.createModRetroViewer(viewer3dMount, canvas, {
       onButtonDown: (name) => {
         if (activeCart?.mode === 'game') handleGameHold(name, true);
@@ -1527,6 +1555,9 @@ async function initViewer3D() {
     stage3d.classList.add('ready');
     stage3d.hidden = false;
     lcdFallback.hidden = true;
+    if (typeof viewer.preloadCartridges === 'function') {
+      viewer.preloadCartridges(CARTRIDGES.map((c) => c.id));
+    }
   } catch (err) {
     viewer = null;
     viewerLoading = false;

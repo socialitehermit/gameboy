@@ -60,6 +60,8 @@ OFF_TOTAL_CYCLES = 64   # u64
 OFF_LAST_INSNS   = 72   # u32
 OFF_LAST_HALT_FF = 76   # u8
 OFF_INITIALIZED  = 77   # u8
+OFF_LOOP_READ    = 78   # u8 (idle-loop detector: IO/HRAM read since last armed branch)
+OFF_LOOP_WRITE   = 79   # u8 (idle-loop detector: memory write since last armed branch)
 
 # Contiguous guest memory regions in StateAcct
 VRAM_SIZE  = 8192   # 0x8000..0x9FFF

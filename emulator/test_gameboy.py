@@ -662,6 +662,68 @@ def run_mbc1_key1_test(vm: SbpfVM) -> dict:
     return {"init_cu": init_cu, "step_cu": cu, "px_diffs": px_diffs, "wram": list(wram[:7])}
 
 
+def run_vblank_irq_test(vm: SbpfVM) -> dict:
+    """Busy-wait VBlank IRQ (no HALT): main polls HRAM FF85 set by the ISR; RETI ends the frame."""
+    g = GbAsm("VB IRQ")
+    g.org(0x0040)
+    g.push("AF")
+    g.ld_a_a16(0xC000); g.inc_r("A"); g.ld_a16_a(0xC000)
+    g.ld_r_d8("A", 1); g.ldh_a8_a(0x85)
+    g.pop("AF"); g.reti()
+    g.org(0x0150); g.label("start")
+    g.di(); g.ld_r_d8("A", 0x01); g.ldh_a8_a(0xFF)
+    g.ld_r_d8("A", 0x91); g.ldh_a8_a(0x40)
+    g.ei()
+    g.label("wait")
+    g.ldh_a_a8(0x85); g.and_a_r("A"); g.jr_cc("Z", "wait")
+    g.xor_a_r("A"); g.ldh_a8_a(0x85)
+    g.ld_a_a16(0xC001); g.inc_r("A"); g.ld_a16_a(0xC001)
+    g.jr("wait")
+    rom = g.build_rom("start")
+    ref = RefGameBoy(rom)
+    assert ref.init() == 0
+    ret, _, vm_st = vm_init(vm, rom, bytes(STATE_SIZE))
+    assert ret == 0
+    cu = 0
+    for f in range(3):
+        assert ref.step_frame(0, 25000, render_ppu=1) == 0
+        ret, cu, vm_st = vm_step_frame(vm, rom, vm_st, 0, 25000, render_ppu=1, cu_limit=2_000_000)
+        assert ret == 0
+        assert diff_states(f"vblank_irq_f{f}", vm_st, bytes(ref.state)) == 0
+    assert ref.state[OFF_WRAM] == 3, f"Expected 3 VBlank ISRs, got {ref.state[OFF_WRAM]}"
+    assert ref.state[OFF_WRAM + 1] == 2, f"Expected 2 main wait-loop passes, got {ref.state[OFF_WRAM + 1]}"
+    return {"cu": cu, "isr_count": ref.state[OFF_WRAM]}
+
+
+def run_tetris_test(vm: SbpfVM) -> dict:
+    """Real 32 KB Tetris (World) (Rev A): LY==148 LCD init wait + busy-wait VBlank IRQ boot frames."""
+    rom_path = ROOT.parent / "docs" / "roms" / "gb_tetris.gb"
+    rom = rom_path.read_bytes()
+    assert len(rom) == ROM_SIZE
+    ref = RefGameBoy(rom)
+    assert ref.init() == 0
+    ret, init_cu, vm_st = vm_init(vm, rom, bytes(STATE_SIZE))
+    assert ret == 0
+    assert diff_states("tetris_init", vm_st, bytes(ref.state)) == 0
+    last_cu = 0
+    for f in range(4):
+        assert ref.step_frame(0, 25000, render_ppu=1) == 0
+        ret, last_cu, vm_st = vm_step_frame(vm, rom, vm_st, 0, 25000, render_ppu=1)
+        assert ret == 0
+        assert diff_states(f"tetris_boot_f{f}", vm_st, bytes(ref.state)) == 0
+    fb = bytes(ref.state[OFF_FB : OFF_FB + FB_SIZE])
+    assert sum(1 for b in fb if b) == 1959, "Tetris copyright screen did not render by frame 4"
+    # Steady VBlank-spin frames: idle-loop fast-forward must keep them under 150k CU
+    steady_cu = 0
+    for f in range(2):
+        assert ref.step_frame(0, 25000, render_ppu=1) == 0
+        ret, steady_cu, vm_st = vm_step_frame(vm, rom, vm_st, 0, 25000, render_ppu=1)
+        assert ret == 0
+        assert diff_states(f"tetris_steady_f{f}", vm_st, bytes(ref.state)) == 0
+    assert steady_cu < 150_000, f"Tetris steady frame regressed to {steady_cu:,} CU (expected < 150,000)"
+    return {"init_cu": init_cu, "step_cu": last_cu, "fb_nonzero": 1959, "steady_cu": steady_cu}
+
+
 def main():
     elf = (BUILD / "gameboy.so").read_bytes()
     vm = SbpfVM(elf)
@@ -702,6 +764,13 @@ def main():
     print(f"[PASS] gb_mbc1_test.gb   : 64 KB MBC1 4-bank + GBC KEY1/STOP (wram={[hex(x) for x in mbc['wram']]})")
     print(f"       StepFrame CU      : {mbc['step_cu']:,} CU, pixel diffs: {mbc['px_diffs']}/{FB_PIXELS} (0/{STATE_SIZE} state byte diffs)")
     print(f"       ROM saved         : {BUILD / 'gb_mbc1_test.gb'}\n")
+
+    vb = run_vblank_irq_test(vm)
+    print(f"[PASS] VBlank IRQ busy-wait : 3 frames bit-exact, {vb['isr_count']} ISRs (no HALT)")
+
+    tet = run_tetris_test(vm)
+    print(f"[PASS] gb_tetris.gb (World Rev A, 32 KB): 4 boot frames + 2 steady frames bit-exact, copyright screen 1,959 B FB")
+    print(f"       Init CU           : {tet['init_cu']:,} CU | Boot frame CU: {tet['step_cu']:,} CU | Steady frame CU: {tet['steady_cu']:,} CU (idle-loop fast-forward)\n")
 
     # Save reference vectors for bench_agave_gameboy.mjs live verification!
     vectors = {

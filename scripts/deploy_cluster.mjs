@@ -19,6 +19,8 @@
  *                        auto-generated and saved with mode 600 on devnet if missing)
  *   INVADERS_ROM_KEYPAIR keypair JSON for the 2 KB Space Invaders RomAcct (required on mainnet-beta;
  *                        auto-generated and saved with mode 600 on devnet if missing)
+ *   TETRIS_ROM_KEYPAIR   keypair JSON for the 32 KB Tetris RomAcct (required on mainnet-beta;
+ *                        auto-generated and saved with mode 600 on devnet if missing)
  *   VANITY_PROGRAM_JSON  optional CreateAccountWithSeed vanity JSON (e.g. contract_GameBoy_hermit.json)
  *   VANITY_BASE_KEYPAIR  required with VANITY_PROGRAM_JSON (the base_pubkey signer keypair JSON)
  */
@@ -326,7 +328,7 @@ async function deployVanityProgram(vanityJsonPath, baseKeypairPath, soBytes) {
 
 async function main() {
   if (CLUSTER === 'mainnet-beta') {
-    const missing = ['SIGNER_ROM_KEYPAIR', 'INVADERS_ROM_KEYPAIR'].filter((k) => !process.env[k]);
+    const missing = ['SIGNER_ROM_KEYPAIR', 'INVADERS_ROM_KEYPAIR', 'TETRIS_ROM_KEYPAIR'].filter((k) => !process.env[k]);
     if (missing.length) {
       throw new Error(`Refusing mainnet-beta deploy before spending anything: set ${missing.join(' and ')} to persistent keypair JSON paths so ROM rent stays reclaimable`);
     }
@@ -449,6 +451,32 @@ async function main() {
     size: invBytes.length,
     sha256: invSha,
     bootCu: invBootCu,
+  };
+
+  // 3. Upload 1x 32 KB Tetris (World) (Rev A) RomAcct — busy-wait VBlank IRQ game
+  const tetBytes = new Uint8Array(fs.readFileSync(path.join(ROMS_DIR, 'gb_tetris.gb')));
+  const tetSha = crypto.createHash('sha256').update(tetBytes).digest('hex');
+  const tetRomKp = await loadOrGenerateSigner(process.env.TETRIS_ROM_KEYPAIR, 'TETRIS_ROM_KEYPAIR');
+  const tetRent = await rpc.getMinimumBalanceForRentExemption(BigInt(tetBytes.length)).send();
+  console.log(`Uploading 32 KB Tetris ROM (${tetBytes.length} B, ${(Number(tetRent) / 1e9).toFixed(4)} SOL -> ${tetRomKp.address})...`);
+  await sendTx([createAccountIx(payer, tetRomKp, tetRent, tetBytes.length, progAddr)], { cuLimit: 100_000 });
+  await uploadRomPipelined(progAddr, tetRomKp, tetBytes);
+
+  const onChainTet = Buffer.from((await rpc.getAccountInfo(tetRomKp.address, { encoding: 'base64', commitment: 'confirmed' }).send()).value.data[0], 'base64');
+  if (crypto.createHash('sha256').update(onChainTet).digest('hex') !== tetSha) {
+    throw new Error('Tetris 32 KB ROM sha256 mismatch on-chain!');
+  }
+
+  const { bootCu: tetBootCu } = await simulateBoot(tetRomKp.address, 0, 'tetris 32KB');
+  console.log(`  [LIVE OK] tetris (32 KB)         | ${tetRomKp.address} | sim CU=${tetBootCu.toLocaleString()} | sha256 OK`);
+  romsOut.tetris = {
+    pubkey: String(tetRomKp.address),
+    file: 'gb_tetris.gb',
+    downloadFile: 'gb_tetris.gb',
+    bootJoy: 0,
+    size: tetBytes.length,
+    sha256: tetSha,
+    bootCu: tetBootCu,
   };
 
   // Security check: unsigned WriteRomChunk rejected

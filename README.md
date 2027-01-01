@@ -2,7 +2,9 @@
 
 Hardware wallets routinely ask users to blind-sign multi-instruction Solana transactions because parsing variable-length Legacy, V0 Address Lookup Table (ALT), V1, and Post-Quantum V2 messages on constrained devices is error-prone. `lean-gb-signer` is a pure Lean 4 (`v4.37.1`, standard library only, zero external packages) compiler that emits standalone **32 KB MBC0** Nintendo Game Boy / ModRetro Chromatic (`.gb`) hardware-wallet cartridges with full multi-instruction clear-signing, **19 pure-kernel Lean 4 proofs**, and **clean-room 8-bit Sharp LR35902 RFC 8032 Ed25519 + SHA-512 signing** right inside the Game Boy CPU.
 
-The exact same unmodified 32 KB `.gb` cartridge boots on original 1989 Game Boy (DMG-01), runs at 8.38 MHz double-speed on Game Boy Color (CGB-001) and ModRetro Chromatic hardware, and executes live on-chain inside the included 20,512 B sBPFv3 Game Boy emulator ([emulator/build/gameboy.so](emulator/build/gameboy.so), supporting 32 KB MBC0 and 64 KB to 512 KB MBC1 cartridges) on unmodified Agave 4.5.0.
+The exact same unmodified 32 KB `.gb` cartridge boots on original 1989 Game Boy (DMG-01), runs at 8.38 MHz double-speed on Game Boy Color (CGB-001) and ModRetro Chromatic hardware, and executes live on-chain inside the included 22,544 B sBPFv3 Game Boy emulator ([emulator/build/gameboy.so](emulator/build/gameboy.so), supporting 32 KB MBC0 and 64 KB to 512 KB MBC1 cartridges) on unmodified Agave 4.5.0.
+
+The emulator also models scanline `LY` progression (456 T-cycles/line, 0..153), hardware VBlank interrupt delivery at `LY=144`, and an idle-loop fast-forward detector (repeated branch target with no memory write while interrupts are armed) that skips busy-wait spins straight to VBlank just like `HALT`. A real 32 KB **Tetris (World) (Rev A)** cartridge (`docs/roms/gb_tetris.gb`, CRC `46DF91AD`) runs in the showcase: steady frames cost ~84k CU with PPU render (~11× cheaper than executing the spin loop); on-chain it runs 6 frames per transaction.
 
 ![Live Agave 4.5.0 on-chain Game Boy clear-signer and Ed25519 signing frames](build/lean_gb_signer_showcase.png)
 
@@ -73,9 +75,9 @@ Every cryptographic primitive and all 7 cartridges were verified end to end:
 - `tests/test_sha512.py`: `12/12 PASSED` bit-exact against `hashlib.sha512` across empty, single-block, 111/112/127/128/129 B boundaries, and multi-chunk streaming.
 - `tests/test_field25519.py`: `ALL PASSED` (`310` add/sub/neg, `50` mul, `33` sq, `11` canon, `9` inv, constant-time `fe_cmov` `400` insns and `fe_cswap` `496` insns).
 - `tests/test_ed25519_sign.py`: `3/3 PASSED` bit-for-bit on RFC 8032 Test Vectors 1, 2, and 3 (`~39.3M` LR35902 instructions).
-- `emulator/test_gameboy.py`: `ALL PASSED` on the upgraded `20,512 B` sBPFv3 ELF (`gb_isa_test.gb`, 30-frame `gb_invaders.gb` `0/691,200` pixel diffs, `6/6` edge cases, `13/13` adversarial checks, plus new 64 KB 4-bank MBC1 + GBC `KEY1`/`STOP` test `gb_mbc1_test.gb` with `0/22,560` state diffs).
+- `emulator/test_gameboy.py`: `ALL PASSED` on the upgraded `22,544 B` sBPFv3 ELF (`gb_isa_test.gb`, 30-frame `gb_invaders.gb` `0/691,200` pixel diffs, `6/6` edge cases, `17/17` adversarial checks, 64 KB 4-bank MBC1 + GBC `KEY1`/`STOP` test `gb_mbc1_test.gb` with `0/22,560` state diffs, synthetic busy-wait VBlank IRQ test, and 4 real Tetris boot frames + 2 steady frames bit-exact with the 1,959 B copyright screen rendered and steady-frame CU asserted < 150,000).
 - `test_and_demo.py --emit`: `7/7 PASSED` on `ref_gameboy.py`, with all 3 signed Solana transactions verified by Node.js OpenSSL `crypto.verify('ed25519')`.
-- `run_live_agave.mjs`: `7/7 PASSED` live on ephemeral `solana-test-validator 4.5.0` (program `C46H4QtDBjyba6Mr8jbJCVKxCZ3pMV8vMRfvacN4efzD`, `20,512 B` ELF, `0/23,040` pixel diffs and exact WRAM + 64-byte Ed25519 signature match verified by OpenSSL on every approved cartridge).
+- `run_live_agave.mjs`: `7/7 PASSED` live on ephemeral `solana-test-validator 4.5.0` (`22,544 B` ELF, `0/23,040` pixel diffs and exact WRAM + 64-byte Ed25519 signature match verified by OpenSSL on every approved cartridge; signing batches use 34,000-insn steps to stay under the 1.4M CU tx cap).
 
 | ROM | Tx Fixture | Init CU | Frame 0 (Parse + Draw) | Interactive & On-Chain Ed25519 Result (Agave 4.5.0) | Pixel Diffs |
 | --- | --- | --- | --- | --- | --- |
@@ -103,7 +105,8 @@ Generated visual artifacts:
 - `LeanGB/Proofs.lean`, `LeanGB/ProofsByte.lean`, `LeanGB/ProofsCompactU16.lean`, `LeanGB/ProofsTrailing.lean`: All 19 pure-kernel Lean 4 proofs.
 - `Main.lean`: CLI (`lake exe lean-gb-signer --self-test | (--emit-hex | --emit-bin) [--seed-hex <64-hex>] [--wallet-hex <64-hex>] <in> <out.gb>`).
 - `tests/`: Standalone bit-exact unit suites for `Ed25519Tables`, `Sha512Rom`, `Field25519Rom`, and RFC 8032 `Ed25519SignRom`.
-- `emulator/` and `common/`: Standalone `20,512 B` sBPFv3 Game Boy emulator (`gameboy.so`) supporting 32 KB MBC0 and 64 KB to 512 KB MBC1 cartridges + GBC `KEY1`/`STOP`, Python reference oracle (`ref_gameboy.py`), and sBPFv3 assembler/simulator.
+- `emulator/` and `common/`: Standalone `22,544 B` sBPFv3 Game Boy emulator (`gameboy.so`) supporting 32 KB MBC0 and 64 KB to 512 KB MBC1 cartridges + GBC `KEY1`/`STOP` + scanline `LY`/VBlank IRQ + idle-loop fast-forward, Python reference oracle (`ref_gameboy.py`), and sBPFv3 assembler/simulator.
+- `docs/roms/gb_tetris.gb`: 32 KB Tetris (World) (Rev A) cartridge (CRC `46DF91AD`) for the showcase; deployed as a 32 KB devnet RomAcct (`docs/deployment.json`). Space Invaders was removed from the showcase.
 
 ## Honest Scope & Caveats
 

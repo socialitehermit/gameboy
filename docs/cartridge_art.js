@@ -18,31 +18,6 @@ const STICKER_INNER_H = 301;
 const FONT_SANS = '"Space Grotesk", "Helvetica Neue", Arial, sans-serif';
 const FONT_MONO = '"IBM Plex Mono", ui-monospace, Menlo, monospace';
 
-const ALIEN = [
-  '00100000100',
-  '00010001000',
-  '00111111100',
-  '01101110110',
-  '11111111111',
-  '10111111101',
-  '10100000101',
-  '00011011000',
-];
-
-const SHIP = [
-  '00000100000',
-  '00001110000',
-  '00011111000',
-  '01111111110',
-  '11111111111',
-];
-
-const STARS = [
-  [26, 28, 1.3], [58, 84, 1.0], [332, 34, 1.4], [306, 104, 0.9],
-  [36, 152, 1.1], [326, 178, 1.0], [86, 256, 0.9], [272, 248, 1.2],
-  [18, 206, 0.8], [340, 128, 0.9], [148, 12, 0.8], [230, 14, 1.0],
-];
-
 function rr(g, x, y, w, h, r) {
   g.beginPath();
   g.moveTo(x + r, y);
@@ -254,33 +229,36 @@ const SPECS = {
     },
   },
 
-  invaders: {
-    shell: '#1e202b',
-    bg: '#070712',
+  tetris: {
+    shell: '#1b1d27',
+    bg: '#07120c',
     paint(g) {
-      for (const [sx, sy, sr] of STARS) {
-        g.fillStyle = 'rgba(255,255,255,0.55)';
-        g.beginPath();
-        g.arc(sx, sy, sr, 0, Math.PI * 2);
-        g.fill();
-      }
-
-      // Neon violet pixel alien
-      const alienScale = 11;
-      const alienW = 11 * alienScale;
-      drawPixels(g, ALIEN, (STICKER_INNER_W - alienW) / 2, 16, alienScale, '#b48cff');
-
-      // Lime laser dashes
-      g.fillStyle = '#c0ff01';
-      for (let i = 0; i < 4; i++) g.fillRect(178, 112 + i * 16, 6, 10);
-
-      // Lime pixel ship
-      const shipScale = 9;
-      const shipW = 11 * shipScale;
-      drawPixels(g, SHIP, (STICKER_INNER_W - shipW) / 2, 178, shipScale, '#c0ff01');
-
-      txt(g, 'SPACE INVADERS', STICKER_INNER_W / 2, 256, `700 34px ${FONT_SANS}`, '#c0ff01', 'center');
-      txt(g, 'A R C A D E', STICKER_INNER_W / 2, 282, `600 18px ${FONT_MONO}`, '#b48cff', 'center');
+      const light = '#c8e83c';
+      const mid = '#8bac0f';
+      const dark = '#306230';
+      const deep = '#0f380f';
+      const blk = (x, y, col) => {
+        g.fillStyle = deep; g.fillRect(x, y, 16, 16);
+        g.fillStyle = col; g.fillRect(x + 2, y + 2, 12, 12);
+        g.fillStyle = deep; g.fillRect(x + 2, y + 10, 12, 4);
+        g.fillStyle = light; g.fillRect(x + 4, y + 4, 4, 3);
+      };
+      txt(g, 'TETRIS', STICKER_INNER_W / 2, 56, `700 54px ${FONT_SANS}`, light, 'center');
+      // Playfield well with faint grid
+      g.fillStyle = deep; g.fillRect(118, 70, 128, 172);
+      g.strokeStyle = mid; g.lineWidth = 4; g.strokeRect(118, 70, 128, 172);
+      g.strokeStyle = 'rgba(143,172,15,0.25)'; g.lineWidth = 1;
+      for (let x = 134; x < 246; x += 16) { g.beginPath(); g.moveTo(x, 72); g.lineTo(x, 240); g.stroke(); }
+      for (let y = 86; y < 240; y += 16) { g.beginPath(); g.moveTo(120, y); g.lineTo(244, y); g.stroke(); }
+      // Falling T piece and stacked floor blocks
+      blk(166, 86, mid); blk(182, 86, mid); blk(198, 86, mid); blk(182, 102, mid);
+      for (let c = 0; c < 8; c++) blk(120 + c * 16, 224, c % 2 ? dark : mid);
+      blk(136, 208, mid); blk(152, 208, mid); blk(168, 208, mid); blk(200, 208, dark); blk(216, 208, dark);
+      blk(168, 192, light); blk(184, 192, light);
+      // Decorative side pieces
+      blk(30, 96, light); blk(46, 96, light); blk(62, 96, light); blk(30, 112, light);
+      blk(282, 88, mid); blk(298, 88, mid); blk(298, 104, mid); blk(314, 104, mid);
+      txt(g, 'GAME BOY · 1989', STICKER_INNER_W / 2, 274, `600 16px ${FONT_MONO}`, mid, 'center');
     },
   },
 };
@@ -333,6 +311,99 @@ function paintTexture(originalImage, spec) {
 
   drawSticker(g, spec);
   return canvas;
+}
+
+// ---------------------------------------------------------------------------
+// Live viewer helper: normalized upright cartridge (height = 1, label facing +Z)
+// ---------------------------------------------------------------------------
+let cartridgeBasePromise = null;
+let cartridgeBase = null;
+
+async function loadCartridgeBase() {
+  if (cartridgeBase) return cartridgeBase;
+  if (!cartridgeBasePromise) {
+    cartridgeBasePromise = (async () => {
+      const loader = new GLTFLoader();
+      const gltf = await loader.loadAsync(new URL('./assets/cartridge.glb?v=6', import.meta.url).href);
+      const root = gltf.scene;
+      root.updateMatrixWorld(true);
+      const box = new THREE.Box3().setFromObject(root);
+      const center = box.getCenter(new THREE.Vector3());
+      const size = box.getSize(new THREE.Vector3());
+      let mesh = null;
+      root.traverse((obj) => { if (obj.isMesh && !mesh) mesh = obj; });
+      const material = mesh && !Array.isArray(mesh.material) ? mesh.material : null;
+      const image = material && material.map ? material.map.image : null;
+      if (!mesh || !material || !image) throw new Error('cartridge.glb missing baseColor texture');
+      cartridgeBase = { root, center, size, material, image };
+      return cartridgeBase;
+    })().catch((err) => {
+      cartridgeBasePromise = null;
+      throw err;
+    });
+  }
+  return cartridgeBasePromise;
+}
+
+/** Warm the cartridge GLB cache so the first insertion animation starts immediately. */
+export function preloadCartridgeModel() {
+  return loadCartridgeBase();
+}
+
+/**
+ * Build a standalone 3D cartridge for the live viewer using the same GLB orientation and
+ * painted sticker texture as the static cards. The returned group is centered at the origin,
+ * normalized to height 1, and faces +Z (label toward a viewer at +Z).
+ */
+export async function createCartridgeObject(cartId) {
+  const spec = SPECS[cartId];
+  if (!spec) throw new Error(`Unknown cartridge: ${cartId}`);
+  if (typeof document !== 'undefined' && document.fonts?.ready) {
+    try { await document.fonts.ready; } catch { /* fall back to system fonts */ }
+  }
+  const base = await loadCartridgeBase();
+
+  const texCanvas = paintTexture(base.image, spec);
+  const texture = new THREE.CanvasTexture(texCanvas);
+  texture.flipY = false;
+  texture.colorSpace = THREE.SRGBColorSpace;
+  texture.anisotropy = 4;
+  texture.needsUpdate = true;
+
+  const root = base.root.clone(true);
+  let mesh = null;
+  root.traverse((obj) => { if (obj.isMesh && !mesh) mesh = obj; });
+  if (!mesh) throw new Error('cartridge.glb clone missing mesh');
+  const material = base.material.clone();
+  material.map = texture;
+  material.envMapIntensity = 1.0;
+  material.needsUpdate = true;
+  mesh.material = material;
+
+  root.position.sub(base.center);
+
+  const group = new THREE.Group();
+  group.add(root);
+  // Raw GLB lies sideways: map old +X -> -Y (Nintendo oval up), old +Y -> +Z (label front),
+  // old +Z -> -X, then normalize the height (old X extent) to 1.
+  const basis = new THREE.Matrix4().makeBasis(
+    new THREE.Vector3(0, -1, 0),
+    new THREE.Vector3(0, 0, 1),
+    new THREE.Vector3(-1, 0, 0),
+  );
+  group.quaternion.setFromRotationMatrix(basis);
+  group.scale.setScalar(1 / base.size.x);
+  group.name = `cartridge:${cartId}`;
+
+  return {
+    group,
+    texture,
+    material,
+    dispose() {
+      texture.dispose();
+      material.dispose();
+    },
+  };
 }
 
 // ---------------------------------------------------------------------------

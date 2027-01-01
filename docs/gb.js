@@ -63,6 +63,8 @@ export const OFF_TOTAL_CYCLES = 64;
 export const OFF_LAST_INSNS = 72;
 export const OFF_LAST_HALT_FF = 76;
 export const OFF_INITIALIZED = 77;
+export const OFF_LOOP_READ = 78;
+export const OFF_LOOP_WRITE = 79;
 
 export const OFF_VRAM = 128;
 export const OFF_WRAM = OFF_VRAM + VRAM_SIZE; // 8320
@@ -218,6 +220,7 @@ export class GameBoy {
 
   write8(addr, val) {
     addr &= 0xffff;
+    this.state[OFF_LOOP_WRITE] = 1;
     val &= 0xff;
     const s = this.state;
     if (addr < 0x8000) {
@@ -237,6 +240,16 @@ export class GameBoy {
     if (addr < 0xff80) { this._writeIO(addr, val); return; }
     if (addr < 0xffff) { s[OFF_HRAM + (addr - 0xff80)] = val; return; }
     s[OFF_IE] = val;
+  }
+
+  _lyNow(executed) {
+    const s = this.state;
+    if ((s[OFF_LCDC] & 0x80) === 0) { s[OFF_LY] = 0; return 0; }
+    if (this._haltFf) return s[OFF_LY];
+    let ly = Math.floor((executed * 4) / 456);
+    if (ly > 153) ly = 153;
+    s[OFF_LY] = ly;
+    return ly;
   }
 
   _readIO(addr, executed) {
@@ -260,14 +273,14 @@ export class GameBoy {
       case 0xff0f: return s[OFF_IF] | 0xe0;
       case 0xff40: return s[OFF_LCDC];
       case 0xff41: {
-        const ly = s[OFF_LY];
+        const ly = this._lyNow(executed);
         const mode = ly >= 144 ? 1 : 0;
         const coinc = ly === s[OFF_LYC] ? 0x04 : 0;
         return (s[OFF_STAT] & 0x78) | 0x80 | coinc | mode;
       }
       case 0xff42: return s[OFF_SCY];
       case 0xff43: return s[OFF_SCX];
-      case 0xff44: return s[OFF_LY];
+      case 0xff44: return this._lyNow(executed);
       case 0xff45: return s[OFF_LYC];
       case 0xff47: return s[OFF_BGP];
       case 0xff48: return s[OFF_OBP0];
@@ -336,13 +349,19 @@ export class GameBoy {
     if (s[OFF_INITIALIZED] !== 1) return 4;
 
     s[OFF_JOYP_STATE] = joypadMask & 0xff;
+    this._haltFf = 0;
     if (s[OFF_LY] >= 144) s[OFF_LY] = 0;
 
     let pc = v.getUint16(OFF_PC, true);
     let stepsLeft = maxInsns >>> 0;
     let inVblankIsr = 0;
+    let vbFired = 0;
     let haltFf = 0;
     let executed = 0;
+    let loopTgt = -1;
+    let loopCnt = 0;
+    s[OFF_LOOP_READ] = 0;
+    s[OFF_LOOP_WRITE] = 0;
 
     if (s[OFF_HALTED] !== 0) {
       if ((s[OFF_IE] & 0x01) === 0) stepsLeft = 0;
@@ -362,10 +381,41 @@ export class GameBoy {
       return lo | (hi << 8);
     };
     const push16 = (val) => {
+      const lwSave = s[OFF_LOOP_WRITE];
       const sp = (v.getUint16(OFF_SP, true) - 2) & 0xffff;
       v.setUint16(OFF_SP, sp, true);
       write8(sp, val & 0xff);
       write8((sp + 1) & 0xffff, (val >> 8) & 0xff);
+      s[OFF_LOOP_WRITE] = lwSave;
+    };
+    const maybeVblank = (newPc) => {
+      if (s[OFF_EI_DELAY] !== 3) return newPc;
+      const lw = s[OFF_LOOP_WRITE];
+      s[OFF_LOOP_WRITE] = 0;
+      if (newPc === loopTgt && lw === 0) loopCnt++;
+      else loopCnt = 0;
+      loopTgt = newPc;
+      if (loopCnt >= 2 && lw === 0 && vbFired === 0
+          && executed < 16416 && (s[OFF_LCDC] & 0x80) !== 0) {
+        const skip = 16416 - executed;
+        if (stepsLeft >= skip) {
+          stepsLeft -= skip;
+          executed = 16416;
+        }
+      }
+      if (vbFired === 0 && executed >= 16416 && (s[OFF_LCDC] & 0x80) !== 0) {
+        vbFired = 1;
+        s[OFF_IF] = (s[OFF_IF] | 0x01) & 0x1f;
+        if ((s[OFF_IE] & 0x01) !== 0) {
+          s[OFF_IME] = 0;
+          s[OFF_EI_DELAY] = 0;
+          s[OFF_IF] &= ~0x01;
+          inVblankIsr = 1;
+          push16(newPc);
+          return 0x0040;
+        }
+      }
+      return newPc;
     };
     const pop16 = () => {
       const sp = v.getUint16(OFF_SP, true);
@@ -434,11 +484,16 @@ export class GameBoy {
     };
 
     while (stepsLeft > 0) {
+      // EI delay state machine: EI_DELAY 0=IME off, 1/2=EI pending, 3=IME on (IRQ armed)
       let ed = s[OFF_EI_DELAY];
-      if (ed !== 0) {
+      if (ed !== 0 && ed !== 3) {
         ed -= 1;
-        s[OFF_EI_DELAY] = ed;
-        if (ed === 0) s[OFF_IME] = 1;
+        if (ed === 0) {
+          s[OFF_IME] = 1;
+          s[OFF_EI_DELAY] = 3;
+        } else {
+          s[OFF_EI_DELAY] = ed;
+        }
       }
 
       stepsLeft--;
@@ -449,13 +504,17 @@ export class GameBoy {
 
       if (op >= 0x40 && op <= 0x7f) {
         if (op === 0x76) {
-          if (s[OFF_EI_DELAY] !== 0) { s[OFF_IME] = 1; s[OFF_EI_DELAY] = 0; }
+          const edh = s[OFF_EI_DELAY];
+          if (edh !== 0 && edh !== 3) { s[OFF_IME] = 1; s[OFF_EI_DELAY] = 3; }
           if ((s[OFF_IE] & 0x01) !== 0 && inVblankIsr === 0) {
             s[OFF_LY] = 144;
             s[OFF_IF] = (s[OFF_IF] | 0x01) & 0x1f;
             haltFf = 1;
+            vbFired = 1;
+            this._haltFf = 1;
             if (s[OFF_IME] !== 0) {
               s[OFF_IME] = 0;
+              s[OFF_EI_DELAY] = 0;
               s[OFF_IF] &= ~0x01;
               s[OFF_HALTED] = 0;
               push16(pc);
@@ -526,10 +585,10 @@ export class GameBoy {
             fetch8();
           } else if (op === 0x18) {
             const u = fetch8();
-            pc = (pc + (u >= 128 ? u - 256 : u)) & 0xffff;
+            pc = maybeVblank((pc + (u >= 128 ? u - 256 : u)) & 0xffff);
           } else {
             const u = fetch8();
-            if (checkCC((op >> 3) & 3)) pc = (pc + (u >= 128 ? u - 256 : u)) & 0xffff;
+            if (checkCC((op >> 3) & 3)) pc = maybeVblank((pc + (u >= 128 ? u - 256 : u)) & 0xffff);
           }
         } else {
           if (op === 0x07) {
@@ -583,6 +642,7 @@ export class GameBoy {
           } else if (op === 0xd9) {
             pc = pop16();
             s[OFF_IME] = 1;
+            s[OFF_EI_DELAY] = 3;
             if (inVblankIsr !== 0) break;
           } else if (op === 0xe9) {
             pc = v.getUint16(OFF_HL, true);
@@ -608,13 +668,13 @@ export class GameBoy {
         } else if (lo3 === 2) {
           if (op < 0xe0) {
             const a16 = fetch16();
-            if (checkCC((op >> 3) & 3)) pc = a16;
+            if (checkCC((op >> 3) & 3)) pc = maybeVblank(a16);
           } else if (op === 0xe2) write8(0xff00 | s[OFF_C], s[OFF_A]);
           else if (op === 0xf2) s[OFF_A] = read8(0xff00 | s[OFF_C]);
           else if (op === 0xea) write8(fetch16(), s[OFF_A]);
           else if (op === 0xfa) s[OFF_A] = read8(fetch16());
         } else if (lo3 === 3) {
-          if (op === 0xc3) pc = fetch16();
+          if (op === 0xc3) pc = maybeVblank(fetch16());
           else if (op === 0xf3) { s[OFF_IME] = 0; s[OFF_EI_DELAY] = 0; }
           else if (op === 0xfb) { s[OFF_EI_DELAY] = 2; }
           else if (op === 0xcb) {
@@ -681,6 +741,8 @@ export class GameBoy {
         }
       }
     }
+
+    if (haltFf === 0) this._lyNow(executed);
 
     if (renderPpu !== 0) this.renderPpu();
     return 0;

@@ -142,8 +142,8 @@ async function sendSigningBatch(progAddr, romAddr, stateAddr, batchSize, startNo
   const { value: bh } = await rpc.getLatestBlockhash().send();
   const sigs = [];
   for (let i = 0; i < batchSize; i++) {
-    // Unique maxInsns (35000 + 0..255) prevents duplicate-tx dedup in the same blockhash
-    const maxInsns = 35000 + ((startNonce + i) & 0xff);
+    // Unique maxInsns (34000 + 0..255) prevents duplicate-tx dedup in the same blockhash
+    const maxInsns = 34000 + ((startNonce + i) & 0xff);
     const ix = stepFrameIx(progAddr, romAddr, stateAddr, 0, maxInsns, 0);
     const msg = pipe(
       createTransactionMessage({ version: 1 }),
@@ -283,7 +283,7 @@ for (const c of meta.cases) {
         if (cur.wram[0] === 0xA1) break;
         if (signTxs > 1600) throw new Error(`${c.name}: on-chain Ed25519 did not finish in 1600 txs (status=0x${cur.wram[0].toString(16)})`);
         // Use smaller batch near the end (~1120 txs total for 39.3M insns at 35k/tx)
-        const remainingEst = Math.max(1, Math.ceil((39_800_000 - (cur.totalInsns - stBefore.totalInsns)) / 35000));
+        const remainingEst = Math.max(1, Math.ceil((39_800_000 - (cur.totalInsns - stBefore.totalInsns)) / 34000));
         const batch = remainingEst > 40 ? 32 : Math.max(1, Math.min(16, remainingEst));
         signTxs += await sendSigningBatch(progAddr, romAcct.address, stateAcct.address, batch, nonce);
         nonce += batch;

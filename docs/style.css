@@ -124,7 +124,7 @@ a:hover { color: var(--aqua-lo); }
 .workbench {
   max-width: 1360px;
   margin: 0 auto;
-  padding: 20px 24px 36px;
+  padding: 96px 24px 48px;
   display: grid;
   grid-template-columns: minmax(280px, 360px) minmax(400px, 470px) minmax(280px, 360px);
   justify-content: space-between;
@@ -245,6 +245,30 @@ a:hover { color: var(--aqua-lo); }
 }
 
 .cart-invaders { width: auto; }
+
+.game-help {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin: 6px 0 2px;
+  font-size: 0.72rem;
+  line-height: 1.5;
+  color: var(--ink-soft, #475569);
+}
+
+.game-help kbd {
+  display: inline-block;
+  min-width: 1.35em;
+  padding: 0 4px;
+  border: 1px solid rgba(15, 23, 42, 0.22);
+  border-bottom-width: 2px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.75);
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 0.7rem;
+  text-align: center;
+  color: #1e293b;
+}
 
 .tag {
   font-family: var(--font-sans);
@@ -1070,6 +1094,7 @@ a:hover { color: var(--aqua-lo); }
   .workbench {
     grid-template-columns: 1fr;
     gap: 20px;
+    padding: 20px 24px 36px;
   }
   .col-left,
   .col-right {

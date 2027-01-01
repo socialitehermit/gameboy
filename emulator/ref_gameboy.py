@@ -17,6 +17,7 @@ from constants import (
     OFF_WY, OFF_WX, OFF_JOYP_STATE, OFF_DIV_COUNTER, OFF_TIMA_COUNTER,
     OFF_FRAME_COUNT, OFF_TOTAL_INSNS, OFF_TOTAL_CYCLES,
     OFF_LAST_INSNS, OFF_LAST_HALT_FF, OFF_INITIALIZED,
+    OFF_LOOP_READ, OFF_LOOP_WRITE,
     OFF_VRAM, OFF_WRAM, OFF_OAM, OFF_HRAM, OFF_FB,
     FB_WIDTH, FB_HEIGHT, FB_STRIDE, FB_SIZE,
     NINTENDO_LOGO, DMG_PALETTE,
@@ -129,6 +130,7 @@ class RefGameBoy:
 
     def write8(self, addr: int, val: int):
         addr &= 0xFFFF
+        self.state[OFF_LOOP_WRITE] = 1
         val &= 0xFF
         if addr < 0x8000:
             if 0x2000 <= addr < 0x4000 and self.rom[0x0147] in (1, 2, 3):
@@ -158,6 +160,20 @@ class RefGameBoy:
         else:
             self.state[OFF_IE] = val
 
+    def _ly_now(self, executed: int) -> int:
+        """Current LY: 0..153 scanning at 456 T-cycles/line (all insns modeled at 4 T).
+        Once a HALT fast-forwards to VBlank, LY stays at 144 for the rest of the step."""
+        if (self.state[OFF_LCDC] & 0x80) == 0:
+            self.state[OFF_LY] = 0
+            return 0
+        if getattr(self, "_halt_ff", 0):
+            return self.state[OFF_LY]
+        ly = (executed * 4) // 456
+        if ly > 153:
+            ly = 153
+        self.state[OFF_LY] = ly
+        return ly
+
     def _read_io(self, addr: int, executed: int) -> int:
         if addr == 0xFF00:  # JOYP
             sel = self.state[OFF_JOYP_SEL] & 0x30
@@ -177,14 +193,14 @@ class RefGameBoy:
         if addr == 0xFF0F: return self.state[OFF_IF] | 0xE0
         if addr == 0xFF40: return self.state[OFF_LCDC]
         if addr == 0xFF41:
-            ly = self.state[OFF_LY]
+            ly = self._ly_now(executed)
             lyc = self.state[OFF_LYC]
             mode = 1 if ly >= 144 else 0
             coinc = 0x04 if ly == lyc else 0
             return (self.state[OFF_STAT] & 0x78) | 0x80 | coinc | mode
         if addr == 0xFF42: return self.state[OFF_SCY]
         if addr == 0xFF43: return self.state[OFF_SCX]
-        if addr == 0xFF44: return self.state[OFF_LY]
+        if addr == 0xFF44: return self._ly_now(executed)
         if addr == 0xFF45: return self.state[OFF_LYC]
         if addr == 0xFF47: return self.state[OFF_BGP]
         if addr == 0xFF48: return self.state[OFF_OBP0]
@@ -248,14 +264,20 @@ class RefGameBoy:
             return ERR_UNINIT
 
         self.state[OFF_JOYP_STATE] = joypad_mask & 0xFF
+        self._halt_ff = 0
         if self.state[OFF_LY] >= 144:
             self.state[OFF_LY] = 0
 
         pc = self._u16(OFF_PC)
         steps_left = max_insns & 0xFFFF
         in_vblank_isr = 0
+        vb_fired = 0
         halt_ff = 0
         executed = 0
+        loop_tgt = -1
+        loop_cnt = 0
+        self.state[OFF_LOOP_READ] = 0
+        self.state[OFF_LOOP_WRITE] = 0
 
         # If previously permanently halted with VBlank disabled, skip CPU execution
         if self.state[OFF_HALTED] != 0:
@@ -263,6 +285,38 @@ class RefGameBoy:
                 steps_left = 0
             else:
                 self.state[OFF_HALTED] = 0
+
+        def maybe_vblank(p: int) -> int:
+            nonlocal vb_fired, in_vblank_isr, steps_left, executed, loop_tgt, loop_cnt
+            if self.state[OFF_EI_DELAY] != 3:
+                return p
+            # Idle-loop fast-forward: repeated branch to the same target with an IO/HRAM read
+            # and no memory write (e.g. LDH A,(n); AND A; JR Z) skips the spin to VBlank.
+            lw = self.state[OFF_LOOP_WRITE]
+            self.state[OFF_LOOP_WRITE] = 0
+            if p == loop_tgt and lw == 0:
+                loop_cnt += 1
+            else:
+                loop_cnt = 0
+            loop_tgt = p
+            if (loop_cnt >= 2 and lw == 0
+                    and vb_fired == 0 and executed < 16416 and (self.state[OFF_LCDC] & 0x80) != 0):
+                skip = 16416 - executed
+                if steps_left >= skip:
+                    steps_left -= skip
+                    executed = 16416
+            if (vb_fired == 0 and executed >= 16416
+                    and (self.state[OFF_LCDC] & 0x80) != 0):
+                vb_fired = 1
+                self.state[OFF_IF] = (self.state[OFF_IF] | 0x01) & 0x1F
+                if (self.state[OFF_IE] & 0x01) != 0:
+                    self.state[OFF_IME] = 0
+                    self.state[OFF_EI_DELAY] = 0
+                    self.state[OFF_IF] &= ~0x01
+                    in_vblank_isr = 1
+                    push16(p)
+                    return 0x0040
+            return p
 
         def fetch8() -> int:
             nonlocal pc
@@ -276,10 +330,12 @@ class RefGameBoy:
             return lo | (hi << 8)
 
         def push16(v: int):
+            lw_save = self.state[OFF_LOOP_WRITE]
             sp = (self._u16(OFF_SP) - 2) & 0xFFFF
             self._s16(OFF_SP, sp)
             self.write8(sp, v & 0xFF)
             self.write8((sp + 1) & 0xFFFF, (v >> 8) & 0xFF)
+            self.state[OFF_LOOP_WRITE] = lw_save
 
         def pop16() -> int:
             sp = self._u16(OFF_SP)
@@ -355,13 +411,15 @@ class RefGameBoy:
                 self.state[OFF_F] = nf
 
         while steps_left > 0:
-            # Handle EI 1-instruction delay
+            # EI delay state machine: EI_DELAY 0=IME off, 1/2=EI pending, 3=IME on (IRQ armed)
             ed = self.state[OFF_EI_DELAY]
-            if ed != 0:
+            if ed != 0 and ed != 3:
                 ed -= 1
-                self.state[OFF_EI_DELAY] = ed
                 if ed == 0:
                     self.state[OFF_IME] = 1
+                    self.state[OFF_EI_DELAY] = 3
+                else:
+                    self.state[OFF_EI_DELAY] = ed
 
             steps_left -= 1
             executed += 1
@@ -372,15 +430,19 @@ class RefGameBoy:
 
             if 0x40 <= op <= 0x7F:
                 if op == 0x76:  # HALT
-                    if self.state[OFF_EI_DELAY] != 0:
+                    edh = self.state[OFF_EI_DELAY]
+                    if edh != 0 and edh != 3:
                         self.state[OFF_IME] = 1
-                        self.state[OFF_EI_DELAY] = 0
+                        self.state[OFF_EI_DELAY] = 3
                     if (self.state[OFF_IE] & 0x01) != 0 and in_vblank_isr == 0:
                         self.state[OFF_LY] = 144
                         self.state[OFF_IF] = (self.state[OFF_IF] | 0x01) & 0x1F
                         halt_ff = 1
+                        vb_fired = 1
+                        self._halt_ff = 1
                         if self.state[OFF_IME] != 0:
                             self.state[OFF_IME] = 0
+                            self.state[OFF_EI_DELAY] = 0
                             self.state[OFF_IF] &= ~0x01
                             self.state[OFF_HALTED] = 0
                             push16(pc)
@@ -471,12 +533,12 @@ class RefGameBoy:
                     elif op == 0x18:  # JR r8
                         u = fetch8()
                         s8 = u - 256 if u >= 128 else u
-                        pc = (pc + s8) & 0xFFFF
+                        pc = maybe_vblank((pc + s8) & 0xFFFF)
                     else:  # JR cc, r8 (0x20, 0x28, 0x30, 0x38)
                         u = fetch8()
                         if check_cc((op >> 3) & 3):
                             s8 = u - 256 if u >= 128 else u
-                            pc = (pc + s8) & 0xFFFF
+                            pc = maybe_vblank((pc + s8) & 0xFFFF)
                 else:  # lo3 == 7
                     if op == 0x07:  # RLCA
                         a = self.state[OFF_A]
@@ -549,6 +611,7 @@ class RefGameBoy:
                     elif op == 0xD9:  # RETI
                         pc = pop16()
                         self.state[OFF_IME] = 1
+                        self.state[OFF_EI_DELAY] = 3
                         if in_vblank_isr != 0:
                             break
                     elif op == 0xE9:  # JP (HL)
@@ -578,7 +641,7 @@ class RefGameBoy:
                     if op < 0xE0:  # JP cc, a16
                         a16 = fetch16()
                         if check_cc((op >> 3) & 3):
-                            pc = a16
+                            pc = maybe_vblank(a16)
                     elif op == 0xE2:
                         self.write8(0xFF00 | self.state[OFF_C], self.state[OFF_A])
                     elif op == 0xF2:
@@ -589,7 +652,7 @@ class RefGameBoy:
                         self.state[OFF_A] = self.read8(fetch16(), executed)
                 elif lo3 == 3:
                     if op == 0xC3:
-                        pc = fetch16()
+                        pc = maybe_vblank(fetch16())
                     elif op == 0xF3:
                         self.state[OFF_IME] = 0
                         self.state[OFF_EI_DELAY] = 0
@@ -654,6 +717,9 @@ class RefGameBoy:
         div_cnt = (self._u16(OFF_DIV_COUNTER) + executed * T_CYCLES_PER_INSN + (DIV_DELTA_VBLANK if halt_ff else 0)) & 0xFFFF
         self._s16(OFF_DIV_COUNTER, div_cnt)
         self.state[OFF_DIV] = (div_cnt >> 8) & 0xFF
+
+        if halt_ff == 0:
+            self._ly_now(executed)
 
         # Update TIMA if timer enabled (TAC bit 2)
         tac = self.state[OFF_TAC]

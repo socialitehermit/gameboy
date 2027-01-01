@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Chromatic Solana Signer</title>
-  <meta name="description" content="A Game Boy emulator running inside a Solana program. Pick a transaction, page through it, sign it on-chain, or play Space Invaders on the same emulator." />
+  <meta name="description" content="A Game Boy emulator running inside a Solana program. Pick a transaction, page through it, sign it on-chain, or play Tetris on the same emulator." />
   <script type="importmap">
   {
     "imports": {
@@ -16,13 +16,13 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="style.css?v=17" />
+  <link rel="stylesheet" href="style.css?v=19" />
   <link rel="preload" href="assets/modretro.glb?v=4" as="fetch" crossorigin />
   <link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js" />
   <link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/loaders/GLTFLoader.js" />
   <link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/controls/OrbitControls.js" />
   <link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/environments/RoomEnvironment.js" />
-  <link rel="modulepreload" href="viewer3d.js?v=8" />
+  <link rel="modulepreload" href="viewer3d.js?v=9" />
 </head>
 <body>
   <header class="topbar">
@@ -57,7 +57,7 @@
   <main class="workbench">
     <aside class="col-left" aria-label="Cartridges">
       <div id="cartGrid" class="cart-grid" role="group" aria-label="Select signature cartridge"></div>
-      <div id="invadersSlot" class="invaders-slot"></div>
+      <div id="tetrisSlot" class="invaders-slot"></div>
     </aside>
 
     <section id="handheldCol" class="handheld-col" aria-label="Interactive ModRetro Chromatic">
@@ -157,8 +157,17 @@
         <div class="divider"></div>
 
         <div id="gameControls" class="game-controls" hidden>
-          <span class="game-controls-label">Space Invaders · continuous</span>
+          <span id="gameControlsLabel" class="game-controls-label">Game · continuous</span>
           <button type="button" id="gamePauseBtn" class="btn">Pause</button>
+        </div>
+        <div id="gameHelp" class="game-help" hidden>
+          <span><kbd>←</kbd><kbd>↑</kbd><kbd>↓</kbd><kbd>→</kbd> or <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> &middot; D-pad</span>
+          <span><kbd>Z</kbd> / <kbd>Space</kbd> &middot; A</span>
+          <span><kbd>X</kbd> &middot; B</span>
+          <span><kbd>Enter</kbd> &middot; Start</span>
+          <span><kbd>Q</kbd> / <kbd>Backspace</kbd> &middot; Select</span>
+          <span><kbd>P</kbd> &middot; Pause</span>
+          <span>or click the buttons on the handheld</span>
         </div>
 
         <div id="sigBlock" class="sig-block" hidden>
@@ -216,6 +225,6 @@
     </div>
   </div>
 
-  <script type="module" src="app.js?v=20"></script>
+  <script type="module" src="app.js?v=21"></script>
 </body>
 </html>
