@@ -124,5 +124,85 @@ try {
   assert(parsed.initialized === 1, `crafted initialized=${parsed.initialized}, expected 1`);
 }
 
+// (c) Sponsored Mainnet arcade pure helpers: player token, API headers, labels,
+// frame batches, sign bursts, recovery message, and top-up constants.
+{
+  const appSource = readFileSync(resolve(here, '../docs/app.js'), 'utf8');
+  const start = appSource.indexOf('// ARCADE_PURE_HELPERS_START');
+  const end = appSource.indexOf('// ARCADE_PURE_HELPERS_END');
+  assert(start !== -1 && end > start, 'arcade pure helper markers present in docs/app.js');
+  const block = appSource.slice(appSource.indexOf('\n', start) + 1, end);
+  const helpers = new Function(
+    `${block}\nreturn { ARCADE_STORAGE_TOKEN_KEY, ARCADE_SPONSOR_PUBKEY, arcadeTokenFromStorage, arcadeApiHeaders, arcadeDockLabelFor, arcadeCreditsLabel, arcadeRecoverMessage, arcadeTopupLamports, arcadeNeedsTopup, buildArcadeFrameBatch, buildArcadeSignBurst };`,
+  )();
+  assert(helpers.ARCADE_STORAGE_TOKEN_KEY === 'leangb_arcade_token_v1', 'arcade token storage key');
+  assert(helpers.ARCADE_SPONSOR_PUBKEY === 'Competes2zprAMzXTGK5m8UG7pC9Cx5pGUJTfHgUNhcA', 'sponsor pubkey');
+
+  // playerToken: 64-char hex from crypto.getRandomValues, persisted and reused.
+  const store = new Map();
+  const storage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => { store.set(k, v); },
+  };
+  let draws = 0;
+  const fakeCrypto = {
+    getRandomValues(arr) {
+      draws++;
+      for (let i = 0; i < arr.length; i++) arr[i] = i;
+      return arr;
+    },
+  };
+  const token = helpers.arcadeTokenFromStorage(storage, fakeCrypto);
+  assert(/^[0-9a-f]{64}$/.test(token), `token must be 64 hex chars: ${token}`);
+  assert(token === '000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f', `token hex mismatch: ${token}`);
+  assert(store.get('leangb_arcade_token_v1') === token, 'token persisted under leangb_arcade_token_v1');
+  assert(helpers.arcadeTokenFromStorage(storage, fakeCrypto) === token && draws === 1, 'stored token reused without regenerating');
+  storage.setItem('leangb_arcade_token_v1', 'not-hex');
+  assert(helpers.arcadeTokenFromStorage(storage, fakeCrypto) === token && draws === 2, 'invalid stored token is replaced');
+
+  const headers = helpers.arcadeApiHeaders(token);
+  assert(headers.Authorization === `Bearer ${token}`, 'Authorization Bearer header');
+  assert(headers['Content-Type'] === 'application/json', 'Content-Type json header');
+
+  // Dock + credits labels from freeState and txCredits.
+  assert(helpers.arcadeDockLabelFor({ freeState: 0, txCredits: 0 }) === '1 Free Run', 'dock label free unused');
+  assert(helpers.arcadeDockLabelFor({ freeState: 1, txCredits: 0 }) === 'Free Run', 'dock label free active');
+  assert(helpers.arcadeDockLabelFor({ freeState: 2, txCredits: 2000 }) === '2,000 txs', 'dock label paid credits');
+  assert(helpers.arcadeDockLabelFor({ freeState: 2, txCredits: 0 }) === 'Top Up', 'dock label top up');
+  assert(helpers.arcadeCreditsLabel({ freeState: 0, txCredits: 0 }) === '1 Free Attempt', 'credits pill free attempt');
+  assert(helpers.arcadeCreditsLabel({ freeState: 2, txCredits: 2000 }) === '2,000 tx credits', 'credits pill paid credits');
+
+  // Recovery message, top-up amount (0.01 SOL = 2,000 txs), NEED_TOPUP detection.
+  assert(helpers.arcadeRecoverMessage('WalletA', 1700000000) === 'gameboy.hrmt.cc recover WalletA 1700000000', 'recovery message format');
+  assert(helpers.arcadeTopupLamports(5000) === 10_000_000, '0.01 SOL = 5000 lamports/credit * 2000');
+  assert(helpers.arcadeTopupLamports(undefined) === 10_000_000, 'default top-up lamports');
+  assert(helpers.arcadeNeedsTopup(402, { ok: false, code: 'NEED_TOPUP' }) === true, '402 NEED_TOPUP detected');
+  assert(helpers.arcadeNeedsTopup(200, { ok: true }) === false, '200 not top-up');
+
+  // Frame batching: 1..14 frames, renderPpu only on the final frame.
+  const batch = helpers.buildArcadeFrameBatch({ joypadMask: 0x15, framesPerTx: 14, maxInsns: 17000 });
+  assert(batch.length === 14, `frame batch length ${batch.length}`);
+  assert(batch.every((f) => f.joypadMask === 0x15 && f.maxInsns === 17000), 'frame batch preserves mask/maxInsns');
+  assert(batch.slice(0, -1).every((f) => f.renderPpu === 0) && batch[13].renderPpu === 1, 'renderPpu only on final frame');
+  assert(helpers.buildArcadeFrameBatch({ framesPerTx: 0 }).length === 1, 'minimum 1 frame per request');
+
+  // Sign burst: up to 8 2-ix txs per burst, nonce-staggered, 43k/56k per-ix ramp.
+  const burst = helpers.buildArcadeSignBurst({ landedInsns: 0, queuedInsns: 0, nonce: 1, targetInsns: 17_550_000 });
+  assert(burst.items.length === 8, `burst length ${burst.items.length}`);
+  assert(burst.nextNonce === 9, `nextNonce ${burst.nextNonce}`);
+  for (let i = 0; i < burst.items.length; i++) {
+    assert(burst.items[i].ix1Insns === 43_000, `ix1Insns ${burst.items[i].ix1Insns}`);
+    assert(burst.items[i].ix0Insns === 43_000 + ((1 + i) & 0xff), `ix0Insns nonce stagger ${burst.items[i].ix0Insns}`);
+  }
+  const fastBurst = helpers.buildArcadeSignBurst({ landedInsns: 1_500_000, queuedInsns: 0, nonce: 1, targetInsns: 17_550_000, maxBurst: 1 });
+  assert(fastBurst.items[0].ix1Insns === 56_000 && fastBurst.items[0].ix0Insns === 56_001, 'fast per-ix ramp');
+  const capped = helpers.buildArcadeSignBurst({ landedInsns: 17_540_000, queuedInsns: 0, nonce: 1, targetInsns: 17_550_000 });
+  assert(capped.items.length === 1 && capped.items[0].ix1Insns === 43_000, `target cap burst length ${capped.items.length}`);
+  const done = helpers.buildArcadeSignBurst({ landedInsns: 17_550_000, queuedInsns: 0, nonce: 1, targetInsns: 17_550_000 });
+  assert(done.items.length === 0 && done.burstInsns === 0, 'no burst once target reached');
+  const queued = helpers.buildArcadeSignBurst({ landedInsns: 0, queuedInsns: 700_000, nonce: 1, targetInsns: 17_550_000, maxBurst: 8 });
+  assert(queued.items.length === 8, 'queued insns accounted in burst window');
+}
+
 console.log(`checks passed: ${passed}`);
 console.log('PASS');
