@@ -540,7 +540,7 @@ export class SolanaRpc {
     feePayerKp,
     extraSigners,
     instructions,
-    { cuLimit = 400_000, skipPreflight = false, commitment = 'confirmed', reuseBlockhash = false } = {},
+    { cuLimit = 400_000, skipPreflight = false, commitment = 'confirmed', reuseBlockhash = false, timeoutMs = 60000 } = {},
   ) {
     const bh = await this.getLatestBlockhash(reuseBlockhash);
     const ixs = cuLimit ? [setComputeUnitLimitIx(cuLimit), ...instructions] : instructions;
@@ -549,8 +549,28 @@ export class SolanaRpc {
       b64,
       { encoding: 'base64', skipPreflight, preflightCommitment: commitment },
     ]);
-    await this.confirmSignatures([sig], 45000, commitment);
-    return sig || signature;
+    // Mainnet leaders drop transactions under load: rebroadcast the identical signed bytes every 2 s
+    // until it confirms or the blockhash expires (same signature, so it can only ever land once).
+    const ok = commitment === 'processed'
+      ? new Set(['processed', 'confirmed', 'finalized'])
+      : new Set(['confirmed', 'finalized']);
+    const pollMs = commitment === 'processed' ? 180 : 400;
+    const start = Date.now();
+    let lastSend = start;
+    while (Date.now() - start < timeoutMs) {
+      const v = (await this.call('getSignatureStatuses', [[sig]])).value[0];
+      if (v && ok.has(v.confirmationStatus)) {
+        if (v.err) throw new Error(`Tx ${sig} failed: ${JSON.stringify(v.err)}`);
+        return sig || signature;
+      }
+      if (Date.now() - lastSend >= 2000) {
+        lastSend = Date.now();
+        this.call('sendTransaction', [b64, { encoding: 'base64', skipPreflight: true }]).catch(() => {});
+      }
+      await new Promise((res) => setTimeout(res, pollMs));
+    }
+    this._cachedBh = null;
+    throw new ConfirmTimeoutError();
   }
 
   async confirmSignatures(sigs, timeoutMs = 45000, commitment = 'confirmed') {
@@ -573,6 +593,13 @@ export class SolanaRpc {
       if (allDone) return;
       await new Promise((res) => setTimeout(res, pollMs));
     }
-    throw new Error('Timed out waiting for Solana confirmation');
+    throw new ConfirmTimeoutError();
+  }
+}
+
+export class ConfirmTimeoutError extends Error {
+  constructor() {
+    super('Timed out waiting for Solana confirmation');
+    this.name = 'ConfirmTimeoutError';
   }
 }

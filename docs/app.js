@@ -5,8 +5,8 @@ import {
   initIx, stepFrameIx, createAccountIx, closeAcctIx, transferSolIx,
   parseStateAccount, renderFbToRgba,
   generateKeypair, importKeypairFromJwk, keypairFromSeed, signLegacyTx, detectBrowserWallet,
-  setComputeUnitLimitIx, concat, b58decode,
-} from './solana_gb.js?v=14';
+  setComputeUnitLimitIx, concat, b58decode, ConfirmTimeoutError,
+} from './solana_gb.js?v=15';
 import { loadWeb3 } from './web3_loader.js?v=3';
 import { GameBoy } from './gb.js?v=1';
 
@@ -1033,7 +1033,12 @@ async function runOnChainEd25519Signing(insnsStart, startSig) {
         lastSig = s;
         if (paceMs > 0) await new Promise((r) => setTimeout(r, paceMs));
       }
-      await rpc.confirmSignatures(sigs);
+      try {
+        await rpc.confirmSignatures(sigs, 20000);
+      } catch (err) {
+        // A dropped tx just means fewer frames ran; progress is read back from the StateAcct, so keep going.
+        if (!(err instanceof ConfirmTimeoutError)) throw err;
+      }
       sentTxs += sigs.length;
       nonce += sigs.length;
       mStatus.textContent = `SIGNING ${pct}%`;
@@ -1186,12 +1191,20 @@ async function runOnChainGameLoop(epoch) {
       const isLast = i === framesPerTx - 1;
       ixs.push(stepFrameIx(prog, rom, stateKp.pubkey, mask, frameInsns + (i === 0 ? nonce : 0), isLast ? 1 : 0));
     }
-    const sig = await rpc.sendAndConfirm(sessionKp, [], ixs, {
-      cuLimit: txCuLimit,
-      skipPreflight: true,
-      commitment: 'processed',
-      reuseBlockhash: true,
-    });
+    let sig;
+    try {
+      sig = await rpc.sendAndConfirm(sessionKp, [], ixs, {
+        cuLimit: txCuLimit,
+        skipPreflight: true,
+        commitment: 'processed',
+        reuseBlockhash: true,
+        timeoutMs: 15000,
+      });
+    } catch (err) {
+      // One dropped frame batch must not end the game: refresh the blockhash and send the next batch.
+      if (err instanceof ConfirmTimeoutError) continue;
+      throw err;
+    }
     if (epoch !== gameLoopEpoch) {
       return;
     }
