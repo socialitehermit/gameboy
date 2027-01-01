@@ -15,8 +15,6 @@ export const DEFAULT_RPC_URL = 'https://solana-rpc.publicnode.com';
 export const LAMPORTS_PER_TX_CREDIT = 5000;
 /** Generous ceiling for 1 free run or 1 full ~172-tx on-chain signature. */
 export const FREE_ATTEMPT_MAX_TXS = 180;
-/** Idle pool_slots lease TTL in seconds (3 minutes). */
-export const LEASE_TTL_SEC = 180;
 
 export const COMPUTE_BUDGET_ID = 'ComputeBudget111111111111111111111111111111';
 export const SYSTEM_PROGRAM_ID = '11111111111111111111111111111111';
@@ -511,9 +509,29 @@ export class TxTimeoutError extends Error {
   }
 }
 
+/**
+ * True when a JSON-RPC request failure is transient enough to try the next RPC URL:
+ * network/fetch errors, aborts/timeouts, HTTP 429/5xx, or rate-limit/unavailable RPC errors.
+ * Deterministic errors (e.g. -32002 simulation failure, -32602 invalid params) return false.
+ */
+function isFailoverError(err) {
+  if (err instanceof SolanaRpcError) {
+    return err.rpcCode === 429
+      || err.rpcCode === -32005
+      || /rate limit|too many requests/i.test(err.message || '');
+  }
+  if (err && typeof err.httpStatus === 'number') return err.httpStatus === 429 || err.httpStatus >= 500;
+  return true;
+}
+
 export class SolanaRpc {
-  constructor(url, { timeoutMs = 12000, maxRetries = 2 } = {}) {
-    this.url = url;
+  constructor(rpcUrl, { timeoutMs = 12000, maxRetries = 2 } = {}) {
+    this.rpcUrls = String(rpcUrl || DEFAULT_RPC_URL)
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (this.rpcUrls.length === 0) this.rpcUrls = [DEFAULT_RPC_URL];
+    this.rpcUrl = this.rpcUrls[0];
     this._id = 1;
     this.timeoutMs = timeoutMs;
     this.maxRetries = maxRetries;
@@ -521,39 +539,39 @@ export class SolanaRpc {
 
   async call(method, params = [], { retries = this.maxRetries } = {}) {
     let lastErr;
-    for (let attempt = 0; attempt <= retries; attempt++) {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), this.timeoutMs);
-      try {
-        const res = await fetch(this.url, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ jsonrpc: '2.0', id: this._id++, method, params }),
-          signal: controller.signal,
-        });
-        if (!res.ok) {
-          const err = new Error(`Solana RPC HTTP ${res.status}`);
-          err.httpStatus = res.status;
-          err.transient = res.status === 429 || res.status >= 500;
-          throw err;
+    for (let cycle = 0; cycle <= retries; cycle++) {
+      for (const url of this.rpcUrls) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+        try {
+          const res = await fetch(url, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ jsonrpc: '2.0', id: this._id++, method, params }),
+            signal: controller.signal,
+          });
+          if (!res.ok) {
+            const err = new Error(`Solana RPC HTTP ${res.status}`);
+            err.httpStatus = res.status;
+            throw err;
+          }
+          const json = await res.json();
+          if (json.error) {
+            const base = json.error.message || JSON.stringify(json.error);
+            const detail = json.error.data?.err ? ` (${JSON.stringify(json.error.data.err)})` : '';
+            throw new SolanaRpcError(`Solana RPC ${method}: ${base}${detail}`, json.error.code ?? null, json.error.data ?? null);
+          }
+          return json.result;
+        } catch (err) {
+          lastErr = err;
+          // Deterministic RPC errors (e.g. -32002 simulation failure) must surface immediately
+          // so callers like the CU_OVERFLOW preflight fail fast instead of hammering every endpoint.
+          if (!isFailoverError(err)) throw err;
+        } finally {
+          clearTimeout(timer);
         }
-        const json = await res.json();
-        if (json.error) {
-          const base = json.error.message || JSON.stringify(json.error);
-          const detail = json.error.data?.err ? ` (${JSON.stringify(json.error.data.err)})` : '';
-          throw new SolanaRpcError(`Solana RPC ${method}: ${base}${detail}`, json.error.code ?? null, json.error.data ?? null);
-        }
-        return json.result;
-      } catch (err) {
-        lastErr = err;
-        const transient = err instanceof SolanaRpcError
-          ? err.rpcCode === -32005 || err.rpcCode === 429
-          : err.transient !== false;
-        if (!transient || attempt >= retries) break;
-        await sleep(200 * (attempt + 1));
-      } finally {
-        clearTimeout(timer);
       }
+      if (cycle < retries) await sleep(200 * (cycle + 1));
     }
     throw lastErr;
   }
@@ -574,12 +592,21 @@ export class SolanaRpc {
   }
 
   async getTransaction(signature, opts = {}) {
-    return this.call('getTransaction', [signature, {
+    const options = {
       commitment: 'confirmed',
       encoding: 'json',
-      maxSupportedTransactionVersion: 0,
+      maxSupportedTransactionVersion: 1,
       ...opts,
-    }]);
+    };
+    try {
+      return await this.call('getTransaction', [signature, options]);
+    } catch (err) {
+      // Agave 4.5 `solana transfer` emits v1 txs; older RPCs reject v1 with -32602 invalid params.
+      if (err instanceof SolanaRpcError && err.rpcCode === -32602 && options.maxSupportedTransactionVersion === 1) {
+        return this.call('getTransaction', [signature, { ...options, maxSupportedTransactionVersion: 0 }]);
+      }
+      throw err;
+    }
   }
 
   async sendTransaction(b64, opts = {}) {

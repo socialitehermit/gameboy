@@ -33,10 +33,11 @@ import {
   DEFAULT_TETRIS_ROM_PUBKEY as TETRIS_ROM_PUBKEY,
   DEFAULT_PROGRAM_ID,
   DEFAULT_SIGNER_ROM_PUBKEY,
+  DEFAULT_RPC_URL,
   LAMPORTS_PER_TX_CREDIT,
   FREE_ATTEMPT_MAX_TXS,
-  LEASE_TTL_SEC,
   STATE_SIZE,
+  SolanaRpc,
   COMPACT_STATE_SIZE,
   OFF_FB,
   OFF_ROM_PUBKEY,
@@ -54,6 +55,7 @@ import { onRequestPost as registerWalletPost } from '../functions/api/register-w
 import { onRequestPost as checkTopupPost } from '../functions/api/check-topup.js';
 import { onRequestPost as bootPost } from '../functions/api/boot.js';
 import { onRequestPost as stepPost } from '../functions/api/step.js';
+import { onRequestPost as releasePost } from '../functions/api/release.js';
 import { onRequestGet as leaderboardGet } from '../functions/api/leaderboard.js';
 
 import {
@@ -61,6 +63,8 @@ import {
   FREE_CLAIMED_IP_ERROR,
   FREE_ATTEMPT_OVER_ERROR,
   POOL_BUSY_ERROR,
+  NAME_REQUIRED_ERROR,
+  TETRIS_ONLY_ERROR,
 } from '../functions/_lib/arcade.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -328,6 +332,8 @@ class MockSolanaRpc {
     this.failNextSend = null;
     this.txFetchCount = 0;
     this.sigFetchCount = 0;
+    this.txVersionSeen = [];
+    this.rejectTxVersion1 = false;
   }
 
   addRomAccount(pubkey) {
@@ -599,6 +605,11 @@ class MockSolanaRpc {
       }
       case 'getTransaction': {
         this.txFetchCount++;
+        const txOpts = params[1] || {};
+        this.txVersionSeen.push(txOpts.maxSupportedTransactionVersion);
+        if (this.rejectTxVersion1 && txOpts.maxSupportedTransactionVersion === 1) {
+          throw new MockRpcError(-32602, 'Invalid params: unsupported transaction version');
+        }
         return this.txs.get(params[0]) || null;
       }
       case 'sendTransaction':
@@ -643,6 +654,7 @@ globalThis.fetch = async (_url, init) => {
     throw err;
   }
 };
+const mockFetch = globalThis.fetch;
 
 // ---------------------------------------------------------------------------
 // Environment + request helpers
@@ -673,7 +685,7 @@ function slotPubkeyFor(i) {
   return b58encode(new Uint8Array(crypto.createHash('sha256').update(`pool-slot:${i}`).digest()));
 }
 
-function freshEnv({ poolSize = 6, ipSalt = 'test-salt', withSecret = true, stateSize = COMPACT_STATE_SIZE } = {}) {
+function freshEnv({ poolSize = 5, ipSalt = 'test-salt', withSecret = true, stateSize = COMPACT_STATE_SIZE } = {}) {
   const sqlite = new DatabaseSync(':memory:');
   sqlite.exec(readFileSync(MIGRATION_PATH, 'utf8'));
   const db = new D1Database(sqlite);
@@ -732,6 +744,23 @@ async function call(handler, ctx) {
     json = null;
   }
   return { status: res.status, json, res };
+}
+
+async function withFetch(fn, run) {
+  const prev = globalThis.fetch;
+  globalThis.fetch = fn;
+  try {
+    return await run();
+  } finally {
+    globalThis.fetch = prev;
+  }
+}
+
+function jsonRpcResponse(body, payload, status = 200) {
+  return new Response(JSON.stringify({ jsonrpc: '2.0', id: body.id, ...payload }), {
+    status,
+    headers: { 'content-type': 'application/json' },
+  });
 }
 
 function writeTetrisState(state, { score, lines, level, hramC0, ffe1 }) {
@@ -813,8 +842,8 @@ await section('1. status + auth', async () => {
   eq(r.json?.sponsorPubkey, sponsorKp.pubkey, 'sponsorPubkey derived from SPONSOR_SECRET_KEY');
   eq(r.json?.lamportsPerCredit, 5000, 'lamportsPerCredit=5000');
   eq(r.json?.freeMaxTxs, 180, 'freeMaxTxs=180');
-  eq(r.json?.poolTotal, 6, 'poolTotal=6');
-  eq(r.json?.poolAvailable, 6, 'poolAvailable=6');
+  eq(r.json?.poolTotal, 5, 'poolTotal=5');
+  eq(r.json?.poolAvailable, 5, 'poolAvailable=5');
   eq(r.json?.player?.freeState, 0, 'new visitor freeState=0');
   eq(r.json?.player?.freeTxsLeft, 180, 'new visitor freeTxsLeft=180');
   eq(r.json?.player?.txCredits, 0, 'new visitor txCredits=0');
@@ -835,20 +864,52 @@ await section('1. status + auth', async () => {
   deepEq(lb.json?.entries, [], 'leaderboard empty initially');
 });
 
-await section('2. free boot claims slot 0', async () => {
+await section('2. free boot claims slot 0 (name required, Tetris-only)', async () => {
   setMainScript([
     (s) => writeTetrisState(s, { score: [0x99, 0x99, 0x99], lines: [0x9a, 0x00], level: 0x09, hramC0: 0x77, ffe1: 0x01 }),
   ]);
 
-  const badCart = await call(bootPost, makeCtx(mainEnv, { method: 'POST', path: '/api/boot', token: TOKEN_A, body: { cartId: 'not_a_cart' } }));
-  eq(badCart.status, 400, 'boot invalid cartId -> 400');
-
   const badJson = await call(bootPost, makeCtx(mainEnv, { method: 'POST', path: '/api/boot', token: TOKEN_A, rawBody: '{not json' }));
   eq(badJson.status, 400, 'boot malformed JSON -> 400');
 
-  const r = await call(bootPost, makeCtx(mainEnv, { method: 'POST', path: '/api/boot', token: TOKEN_A, ip: IP_A, body: { cartId: 'tetris' } }));
-  eq(r.status, 200, 'boot tetris -> 200');
+  const beforeFailTxs = mainMock.sentTxs.length;
+
+  const badCart = await call(bootPost, makeCtx(mainEnv, { method: 'POST', path: '/api/boot', token: TOKEN_A, body: { cartId: 'not_a_cart', displayName: 'alice' } }));
+  eq(badCart.status, 400, 'boot invalid cartId -> 400');
+  eq(badCart.json?.error, TETRIS_ONLY_ERROR, 'boot invalid cartId exact Tetris-only message');
+
+  for (const legacyCart of ['v2_pq', 'legacy_multi_danger', 'v0_alt', 'v1']) {
+    const lc = await call(bootPost, makeCtx(mainEnv, { method: 'POST', path: '/api/boot', token: TOKEN_A, body: { cartId: legacyCart, displayName: 'alice' } }));
+    eq(lc.status, 400, `boot ${legacyCart} rejected -> 400`);
+    eq(lc.json?.error, TETRIS_ONLY_ERROR, `boot ${legacyCart} exact Tetris-only message`);
+  }
+
+  const noName = await call(bootPost, makeCtx(mainEnv, { method: 'POST', path: '/api/boot', token: TOKEN_A, ip: IP_A, body: { cartId: 'tetris' } }));
+  eq(noName.status, 400, 'boot without leaderboard name -> 400');
+  eq(noName.json?.ok, false, 'NAME_REQUIRED ok=false');
+  eq(noName.json?.code, 'NAME_REQUIRED', 'NAME_REQUIRED code');
+  eq(noName.json?.error, NAME_REQUIRED_ERROR, 'NAME_REQUIRED exact message');
+
+  const blankName = await call(bootPost, makeCtx(mainEnv, { method: 'POST', path: '/api/boot', token: TOKEN_A, ip: IP_A, body: { cartId: 'tetris', displayName: '  \u0000\u0007  ' } }));
+  eq(blankName.status, 400, 'boot with control-only displayName -> 400');
+  eq(blankName.json?.code, 'NAME_REQUIRED', 'control-only displayName -> NAME_REQUIRED');
+
+  const numName = await call(bootPost, makeCtx(mainEnv, { method: 'POST', path: '/api/boot', token: TOKEN_A, ip: IP_A, body: { cartId: 'tetris', displayName: 42 } }));
+  eq(numName.status, 400, 'boot with non-string displayName -> 400');
+  eq(numName.json?.code, 'NAME_REQUIRED', 'non-string displayName -> NAME_REQUIRED');
+
+  eq(dbPlayer(mainSqlite, TOKEN_A)?.free_state, 0, 'failed boot attempts leave free_state=0');
+  eq(dbPlayer(mainSqlite, TOKEN_A)?.free_txs_used, 0, 'failed boot attempts consume no free txs');
+  eq(dbSlot(mainSqlite, 0).leased_by, null, 'failed boot attempts do not lease slot0');
+  eq(mainMock.sentTxs.length, beforeFailTxs, 'failed boot attempts send no tx');
+
+  // cartId omitted -> defaults to tetris; displayName is sanitized and persisted.
+  const r = await call(bootPost, makeCtx(mainEnv, { method: 'POST', path: '/api/boot', token: TOKEN_A, ip: IP_A, body: { displayName: '  alice  ' } }));
+  eq(r.status, 200, 'boot with default cartId -> 200');
   eq(r.json?.ok, true, 'boot ok=true');
+  eq(r.json?.poolAvailable, 4, 'boot returns live poolAvailable=4');
+  eq(r.json?.player?.displayName, 'alice', 'boot sanitizes+pins displayName=alice');
+  eq(dbPlayer(mainSqlite, TOKEN_A)?.display_name, 'alice', 'db display_name=alice after boot');
   bootSig = r.json?.signature;
   bootSlot = r.json?.slotPubkey;
   eq(bootSlot, SLOT0, 'boot claims pool slot 0');
@@ -875,9 +936,9 @@ await section('2. free boot claims slot 0', async () => {
   eq(row.free_txs_used, 1, 'db free_txs_used=1');
   const slot = dbSlot(mainSqlite, 0);
   eq(slot.leased_by, sha256Hex(TOKEN_A), 'slot0 leased_by=sha256(A)');
-  eq(slot.cart_id, 'tetris', 'slot0 cart_id=tetris');
+  eq(slot.cart_id, 'tetris', 'slot0 cart_id=tetris (default when cartId omitted)');
   eq(slot.in_game_seen, 0, 'slot0 in_game_seen=0');
-  check(slot.lease_expires_at >= Math.floor(Date.now() / 1000) + LEASE_TTL_SEC - 5, 'slot0 lease TTL refreshed');
+  eq(slot.lease_expires_at, 0, 'slot0 lease_expires_at=0 (no idle auto-expiry)');
 
   // IPs are hashed with the salt, never stored raw.
   const claim = mainSqlite.prepare('SELECT * FROM ip_free_claims').get();
@@ -904,13 +965,13 @@ await section('2. free boot claims slot 0', async () => {
   deepEq(tx.instructions[2].keys.map((k) => k.pubkey), [TETRIS_ROM_PUBKEY, SLOT0, sponsorKp.pubkey], 'stepFrameIx 3 accounts [rom, state, sponsor]');
 
   const st = await call(statusGet, makeCtx(mainEnv, { path: '/api/status', token: TOKEN_A, ip: IP_A }));
-  eq(st.json?.poolAvailable, 5, 'status poolAvailable=5 after boot');
+  eq(st.json?.poolAvailable, 4, 'status poolAvailable=4 after boot');
   eq(st.json?.player?.activeSlotPubkey, SLOT0, 'status activeSlotPubkey=slot0');
 });
 
 await section('3. same-IP incognito free claim blocked', async () => {
   const beforeTxs = mainMock.sentTxs.length;
-  const r1 = await call(bootPost, makeCtx(mainEnv, { method: 'POST', path: '/api/boot', token: TOKEN_B, ip: IP_A, body: { cartId: 'tetris' } }));
+  const r1 = await call(bootPost, makeCtx(mainEnv, { method: 'POST', path: '/api/boot', token: TOKEN_B, ip: IP_A, body: { cartId: 'tetris', displayName: 'incognito' } }));
   eq(r1.status, 402, 'same-IP incognito boot -> 402');
   eq(r1.json?.ok, false, '402 ok=false');
   eq(r1.json?.code, 'NEED_TOPUP', '402 code=NEED_TOPUP');
@@ -920,7 +981,7 @@ await section('3. same-IP incognito free claim blocked', async () => {
   eq(mainMock.sentTxs.length, beforeTxs, 'no tx sent for blocked incognito');
   eq(dbSlot(mainSqlite, 0).leased_by, sha256Hex(TOKEN_A), 'slot0 still leased by A');
 
-  const r2 = await call(bootPost, makeCtx(mainEnv, { method: 'POST', path: '/api/boot', token: TOKEN_B, ip: IP_A, body: { cartId: 'tetris' } }));
+  const r2 = await call(bootPost, makeCtx(mainEnv, { method: 'POST', path: '/api/boot', token: TOKEN_B, ip: IP_A, body: { cartId: 'tetris', displayName: 'incognito' } }));
   eq(r2.status, 402, 'incognito second boot -> 402');
   eq(r2.json?.code, 'NEED_TOPUP', 'second boot code=NEED_TOPUP');
   eq(r2.json?.error, FREE_ATTEMPT_OVER_ERROR, 'second boot exact free-attempt-over message');
@@ -943,7 +1004,8 @@ await section('4. tetris steps, BCD score, leaderboard, free-run game over', asy
   eq(r1.status, 200, 'step decoy -> 200');
   eq(r1.json?.ok, true, 'step decoy ok=true');
   sigStepDecoy = r1.json?.signature;
-  deepEq(r1.json?.tetris, { score: 123456, lines: 0, level: 9, gameOver: false, freeRunJustEnded: false }, 'decoy tetris metrics (invalid BCD lines -> 0)');
+  deepEq(r1.json?.tetris, { score: 123456, lines: 0, level: 9, gameOver: false, freeRunJustEnded: false, runBestScore: 0 }, 'decoy tetris metrics (invalid BCD lines -> 0)');
+  eq(r1.json?.poolAvailable, 4, 'step response carries live poolAvailable=4');
   eq(r1.json?.player?.bestScore, 0, 'decoy score not recorded before in_game_seen');
   eq(r1.json?.player?.bestTxSig, null, 'decoy bestTxSig stays null');
   eq(r1.json?.player?.freeState, 1, 'decoy freeState stays 1');
@@ -969,7 +1031,8 @@ await section('4. tetris steps, BCD score, leaderboard, free-run game over', asy
   }));
   eq(r2.status, 200, 'step gameplay -> 200');
   sigStepGameplay = r2.json?.signature;
-  deepEq(r2.json?.tetris, { score: 12450, lines: 18, level: 2, gameOver: false, freeRunJustEnded: false }, 'gameplay tetris metrics 12450/18/2');
+  deepEq(r2.json?.tetris, { score: 12450, lines: 18, level: 2, gameOver: false, freeRunJustEnded: false, runBestScore: 12450 }, 'gameplay tetris metrics 12450/18/2');
+  eq(r2.json?.poolAvailable, 4, 'gameplay step poolAvailable still 4 (slot0 leased)');
   eq(r2.json?.player?.bestScore, 12450, 'player bestScore=12450');
   eq(r2.json?.player?.bestLines, 18, 'player bestLines=18');
   eq(r2.json?.player?.bestLevel, 2, 'player bestLevel=2');
@@ -987,7 +1050,7 @@ await section('4. tetris steps, BCD score, leaderboard, free-run game over', asy
   eq(e1.level, 2, 'leaderboard level 2');
   eq(e1.txSig, sigStepGameplay, 'leaderboard txSig = verified on-chain step signature');
   eq(e1.statePubkey, SLOT0, 'leaderboard statePubkey=slot0');
-  eq(e1.displayName, 'Anonymous', 'leaderboard anonymous displayName fallback');
+  eq(e1.displayName, 'alice', 'leaderboard displayName = boot displayName');
   eq(e1.senderWallet, null, 'leaderboard senderWallet null before registration');
 
   // Step 4c: Game Over (ffe1=0x04) -> free run ends, best score/sig unchanged.
@@ -1000,12 +1063,23 @@ await section('4. tetris steps, BCD score, leaderboard, free-run game over', asy
   }));
   eq(r3.status, 200, 'step game over -> 200');
   sigStepGameOver = r3.json?.signature;
-  deepEq(r3.json?.tetris, { score: 12450, lines: 18, level: 2, gameOver: true, freeRunJustEnded: true }, 'game over tetris metrics + freeRunJustEnded');
+  deepEq(r3.json?.tetris, { score: 12450, lines: 18, level: 2, gameOver: true, freeRunJustEnded: true, runBestScore: 12450 }, 'game over tetris metrics + freeRunJustEnded + runBestScore');
   eq(r3.json?.player?.freeState, 2, 'player freeState=2 after game over');
   eq(r3.json?.player?.freeTxsLeft, 0, 'player freeTxsLeft=0 after game over');
   eq(r3.json?.player?.bestTxSig, sigStepGameplay, 'game over does not overwrite bestTxSig');
   eq(r3.json?.player?.canPlay, false, 'canPlay=false after free run ends');
+  eq(r3.json?.player?.activeSlotPubkey, null, 'game over releases cabinet from player view');
+  eq(r3.json?.poolAvailable, 5, 'free game over returns slot to pool immediately (poolAvailable=5)');
   eq(dbPlayer(mainSqlite, TOKEN_A).free_txs_used, 4, 'free_txs_used = boot + 3 steps = 4');
+  const releasedSlot = dbSlot(mainSqlite, 0);
+  eq(releasedSlot.leased_by, null, 'free game over releases slot0 (leased_by=null)');
+  eq(releasedSlot.cart_id, null, 'free game over clears slot0 cart_id');
+  eq(releasedSlot.lease_expires_at, 0, 'free game over sets lease_expires_at=0');
+  eq(releasedSlot.in_game_seen, 0, 'free game over resets in_game_seen');
+  eq(releasedSlot.run_best_score, 0, 'free game over resets run_best_score');
+  eq(releasedSlot.run_best_lines, 0, 'free game over resets run_best_lines');
+  eq(releasedSlot.run_best_level, 0, 'free game over resets run_best_level');
+  eq(releasedSlot.last_tx_sig, sigStepGameOver, 'released slot keeps final game-over tx sig');
 
   const lb2 = await call(leaderboardGet, makeCtx(mainEnv, { path: '/api/leaderboard' }));
   eq(lb2.json?.entries?.[0]?.score, 12450, 'leaderboard score remains 12450');
@@ -1176,11 +1250,11 @@ await section('5. register-wallet, top-up credits, recovery, paid play', async (
   eq(recovered.json?.player?.bestScore, 12450, 'recovered player.bestScore preserved');
   eq(recovered.json?.player?.freeState, 2, 'recovered player.freeState=2');
   eq(recovered.json?.player?.canPlay, true, 'recovered player.canPlay=true');
-  eq(recovered.json?.player?.activeSlotPubkey, SLOT0, 'recovered player inherits active lease');
+  eq(recovered.json?.player?.activeSlotPubkey, null, 'recovered player has no active lease after Game Over');
 
   eq(dbPlayer(mainSqlite, TOKEN_A), undefined, 'old token row removed after rotation');
   eq(dbPlayer(mainSqlite, TOKEN_C)?.sender_wallet, walletA, 'new token row owns wallet');
-  eq(dbSlot(mainSqlite, 0).leased_by, sha256Hex(TOKEN_C), 'pool_slots.leased_by rotated to new token');
+  eq(dbSlot(mainSqlite, 0).leased_by, null, 'slot0 stays free after rotation (released on Game Over)');
 
   // Old browser session is now a brand-new player (same IP still claimed -> cannot free-play).
   const oldStatus = await call(statusGet, makeCtx(mainEnv, { path: '/api/status', token: TOKEN_A, ip: IP_A }));
@@ -1188,15 +1262,20 @@ await section('5. register-wallet, top-up credits, recovery, paid play', async (
   eq(oldStatus.json?.player?.txCredits, 0, 'old session has no credits after rotation');
   eq(oldStatus.json?.player?.canPlay, false, 'old session cannot free-play (IP already claimed)');
 
-  // Recovered session plays with paid credits: boot + step(frames) + step(signBurst).
-  setMainScript([
+  // Recovered session plays with paid credits: boot + step(frames) + multi-frame step.
+  const paidFramesScript = [
     (s) => writeTetrisState(s, { score: [0x00, 0x00, 0x00], lines: [0x00, 0x00], level: 0x00, hramC0: 0x00, ffe1: 0x01 }),
-  ]);
+    (s) => writeTetrisState(s, { score: [0x00, 0x00, 0x00], lines: [0x00, 0x00], level: 0x00, hramC0: 0x00, ffe1: 0x01 }),
+    (s) => writeTetrisState(s, { score: [0x00, 0x00, 0x00], lines: [0x00, 0x00], level: 0x00, hramC0: 0x00, ffe1: 0x01 }),
+  ];
+  setMainScript(paidFramesScript);
   const paidBoot = await call(bootPost, makeCtx(mainEnv, {
     method: 'POST', path: '/api/boot', token: TOKEN_C, ip: IP_C, body: { cartId: 'tetris' },
   }));
   eq(paidBoot.status, 200, 'paid boot -> 200');
-  eq(paidBoot.json?.slotPubkey, SLOT0, 'paid boot reuses own slot0');
+  eq(paidBoot.json?.slotPubkey, SLOT0, 'paid boot claims free slot0');
+  eq(paidBoot.json?.poolAvailable, 4, 'paid boot poolAvailable=4');
+  eq(paidBoot.json?.player?.displayName, 'hermit', 'paid boot keeps registered displayName');
   eq(paidBoot.json?.player?.txCredits, 3868, 'paid boot consumes 1 credit -> 3,868');
   eq(paidBoot.json?.player?.freeState, 2, 'paid boot leaves freeState=2');
   eq(paidBoot.json?.player?.freeTxsLeft, 0, 'paid boot leaves freeTxsLeft=0');
@@ -1207,39 +1286,32 @@ await section('5. register-wallet, top-up credits, recovery, paid play', async (
   }));
   eq(paidStep.status, 200, 'paid step -> 200');
   eq(paidStep.json?.player?.txCredits, 3867, 'paid step consumes 1 credit -> 3,867');
+  deepEq(paidStep.json?.tetris, { score: 0, lines: 0, level: 0, gameOver: false, freeRunJustEnded: false, runBestScore: 0 }, 'paid non-gameplay step tetris metrics');
+  eq(dbSlot(mainSqlite, 0).leased_by, sha256Hex(TOKEN_C), 'paid step keeps slot0 leased (no idle release)');
 
-  const frameBeforeBurst = parseStateAccount(fromBase64(paidStep.json?.stateBase64 || '')).frameCount;
-  const burst = await call(stepPost, makeCtx(mainEnv, {
+  const frameBeforeMulti = parseStateAccount(fromBase64(paidStep.json?.stateBase64 || '')).frameCount;
+  setMainScript(paidFramesScript);
+  const multi = await call(stepPost, makeCtx(mainEnv, {
     method: 'POST', path: '/api/step', token: TOKEN_C, ip: IP_C,
-    body: { slotPubkey: SLOT0, signBurst: [{ ix0Insns: 17000, ix1Insns: 17000 }, { ix0Insns: 16500, ix1Insns: 16000 }] },
+    body: { slotPubkey: SLOT0, frames: [
+      { joypadMask: 0, maxInsns: 17000, renderPpu: 0 },
+      { joypadMask: 0, maxInsns: 16500, renderPpu: 0 },
+      { joypadMask: 0, maxInsns: 16000, renderPpu: 0 },
+    ] },
   }));
-  eq(burst.status, 200, 'signBurst -> 200');
-  eq(burst.json?.ok, true, 'signBurst ok=true');
-  eq(burst.json?.signatures?.length, 2, 'signBurst returns 2 signatures');
-  for (const sig of burst.json?.signatures || []) {
-    check(typeof sig === 'string' && b58decode(sig).length === 64, 'burst signature is 64-byte base58');
-  }
-  eq(burst.json?.player?.txCredits, 3865, 'signBurst consumes 2 credits -> 3,865');
-  const burstState = parseStateAccount(fromBase64(burst.json?.stateBase64 || ''));
-  eq(burstState.frameCount, frameBeforeBurst + 4, 'burst advanced 4 frames (2 txs x 2 StepFrame)');
-  eq(burstState.romPubkey, TETRIS_ROM_PUBKEY, 'burst state pins TETRIS_ROM_PUBKEY');
-
-  const burstTxs = mainMock.sentTxs.slice(-2);
-  eq(burstTxs.length, 2, '2 burst txs recorded');
-  for (const [idx, tx] of burstTxs.entries()) {
-    const sp = idx === 0 ? { ix0: 17000, ix1: 17000 } : { ix0: 16500, ix1: 16000 };
-    eq(tx.instructions.length, 3, `burst tx ${idx} has 3 instructions`);
-    eq(readU32LE(tx.instructions[0].data, 1), 1_400_000, `burst tx ${idx} cuLimit=1,400,000`);
-    deepEq([...tx.instructions[1].data], [2, 0, sp.ix0 & 0xff, (sp.ix0 >> 8) & 0xff, 0], `burst tx ${idx} ix0 StepFrame data`);
-    deepEq([...tx.instructions[2].data], [2, 0, sp.ix1 & 0xff, (sp.ix1 >> 8) & 0xff, 0], `burst tx ${idx} ix1 StepFrame data`);
-    deepEq(tx.instructions[1].keys.map((k) => k.pubkey), [TETRIS_ROM_PUBKEY, SLOT0, sponsorKp.pubkey], `burst tx ${idx} ix0 3 accounts`);
-    deepEq(tx.instructions[2].keys.map((k) => k.pubkey), [TETRIS_ROM_PUBKEY, SLOT0, sponsorKp.pubkey], `burst tx ${idx} ix1 3 accounts`);
-    eq(tx.header.numRequiredSignatures, 1, `burst tx ${idx} has 1 signer`);
-  }
-  const burstSendCalls = mainMock.sendCalls.slice(-2);
-  eq(burstSendCalls[0].opts.skipPreflight, true, 'burst tx 0 sent with skipPreflight=true');
-  eq(burstSendCalls[1].opts.skipPreflight, true, 'burst tx 1 sent with skipPreflight=true');
-  eq(burstTxs[0].recentBlockhash, burstTxs[1].recentBlockhash, 'burst txs share one recent blockhash');
+  eq(multi.status, 200, 'multi-frame step -> 200');
+  eq(multi.json?.ok, true, 'multi-frame ok=true');
+  eq(multi.json?.player?.txCredits, 3866, 'multi-frame step costs 1 credit -> 3,866');
+  const multiState = parseStateAccount(fromBase64(multi.json?.stateBase64 || ''));
+  eq(multiState.frameCount, frameBeforeMulti + 3, 'multi-frame step advanced 3 frames in 1 tx');
+  eq(multiState.romPubkey, TETRIS_ROM_PUBKEY, 'multi-frame state pins TETRIS_ROM_PUBKEY');
+  const multiTx = mainMock.sentTxs[mainMock.sentTxs.length - 1];
+  eq(multiTx.instructions.length, 4, 'multi-frame tx has 4 instructions (CU + 3 StepFrame)');
+  eq(readU32LE(multiTx.instructions[0].data, 1), 1_400_000, 'multi-frame tx cuLimit=1,400,000');
+  deepEq([...multiTx.instructions[1].data], [2, 0, 17000 & 0xff, (17000 >> 8) & 0xff, 0], 'multi-frame ix0 StepFrame data');
+  deepEq([...multiTx.instructions[2].data], [2, 0, 16500 & 0xff, (16500 >> 8) & 0xff, 0], 'multi-frame ix1 StepFrame data');
+  deepEq([...multiTx.instructions[3].data], [2, 0, 16000 & 0xff, (16000 >> 8) & 0xff, 0], 'multi-frame ix2 StepFrame data');
+  eq(multiTx.header.numRequiredSignatures, 1, 'multi-frame tx has 1 signer');
 
   // Remainder carry across deposits + v0 loadedAddresses + object accountKeys normalization.
   const dep3 = await mainMock.addDeposit(senderA, 1_234_567, { blockTime: now, variant: 'objects', label: 'deposit-3' });
@@ -1247,7 +1319,7 @@ await section('5. register-wallet, top-up credits, recovery, paid play', async (
   eq(top3.json?.newlyCreditedTxs, 247, 'remainder carry: (2000 + 1,234,567) / 5000 = 247 credits');
   eq(top3.json?.newlyCreditedLamports, 1_234_567, 'deposit-3 lamports credited');
   deepEq(top3.json?.matchedSigs, [dep3.signature], 'object-format accountKeys deposit matched');
-  eq(top3.json?.player?.txCredits, 3865 + 247, 'txCredits=4,112 after deposit-3');
+  eq(top3.json?.player?.txCredits, 3866 + 247, 'txCredits=4,113 after deposit-3');
   eq(dbPlayer(mainSqlite, TOKEN_C).lamports_remainder, 1567, 'remainder=1,567 after deposit-3');
 
   const dep4 = await mainMock.addDeposit(senderA, 3000, { blockTime: now, variant: 'loaded', label: 'deposit-4' });
@@ -1256,13 +1328,13 @@ await section('5. register-wallet, top-up credits, recovery, paid play', async (
   eq(top4.json?.newlyCreditedLamports, 3000, 'deposit-4 lamports counted');
   deepEq(top4.json?.matchedSigs, [dep4.signature], 'v0 loadedAddresses deposit matched');
   eq(dbPlayer(mainSqlite, TOKEN_C).lamports_remainder, 4567, 'remainder=4,567 after deposit-4');
-  eq(top4.json?.player?.txCredits, 4112, 'txCredits still 4,112 after deposit-4');
+  eq(top4.json?.player?.txCredits, 4113, 'txCredits still 4,113 after deposit-4');
 
   const dep5 = await mainMock.addDeposit(senderA, 433, { blockTime: now, variant: 'strings', label: 'deposit-5' });
   const top5 = await call(checkTopupPost, makeCtx(mainEnv, { method: 'POST', path: '/api/check-topup', token: TOKEN_C, body: {} }));
   eq(top5.json?.newlyCreditedTxs, 1, 'deposit-5 completes 5,000 lamports -> 1 credit');
   deepEq(top5.json?.matchedSigs, [dep5.signature], 'deposit-5 matched');
-  eq(top5.json?.player?.txCredits, 4113, 'txCredits=4,113 after deposit-5');
+  eq(top5.json?.player?.txCredits, 4114, 'txCredits=4,114 after deposit-5');
   eq(dbPlayer(mainSqlite, TOKEN_C).lamports_remainder, 0, 'remainder=0 after deposit-5');
   eq(top5.json?.player?.lamportsDeposited, 19_347_000 + 1_234_567 + 3000 + 433, 'lamportsDeposited sums all credited deposits');
 
@@ -1271,18 +1343,14 @@ await section('5. register-wallet, top-up credits, recovery, paid play', async (
   const invalidSteps = [
     ['empty frames', { slotPubkey: SLOT0, frames: [] }, 400],
     ['17 frames', { slotPubkey: SLOT0, frames: Array.from({ length: 17 }, () => ({ maxInsns: 1000 })) }, 400],
+    ['frames not array', { slotPubkey: SLOT0, frames: { 0: { maxInsns: 1000 } } }, 400],
+    ['signBurst removed', { slotPubkey: SLOT0, signBurst: [{ ix0Insns: 1000, ix1Insns: 1000 }] }, 400],
     ['maxInsns 0', { slotPubkey: SLOT0, frames: [{ maxInsns: 0 }] }, 400],
     ['maxInsns 65536', { slotPubkey: SLOT0, frames: [{ maxInsns: 65536 }] }, 400],
     ['joypadMask 256', { slotPubkey: SLOT0, frames: [{ joypadMask: 256, maxInsns: 1000 }] }, 400],
     ['renderPpu 2', { slotPubkey: SLOT0, frames: [{ maxInsns: 1000, renderPpu: 2 }] }, 400],
     ['cuLimit 49999', { slotPubkey: SLOT0, frames: [{ maxInsns: 1000 }], cuLimit: 49_999 }, 400],
     ['cuLimit 1400001', { slotPubkey: SLOT0, frames: [{ maxInsns: 1000 }], cuLimit: 1_400_001 }, 400],
-    ['empty signBurst', { slotPubkey: SLOT0, signBurst: [] }, 400],
-    ['9 signBurst', { slotPubkey: SLOT0, signBurst: Array.from({ length: 9 }, () => ({ ix0Insns: 1000, ix1Insns: 1000 })) }, 400],
-    ['ix0Insns 0', { slotPubkey: SLOT0, signBurst: [{ ix0Insns: 0, ix1Insns: 1000 }] }, 400],
-    ['ix1Insns 65536', { slotPubkey: SLOT0, signBurst: [{ ix0Insns: 1000, ix1Insns: 65536 }] }, 400],
-    ['both modes', { slotPubkey: SLOT0, frames: [{ maxInsns: 1000 }], signBurst: [{ ix0Insns: 1000, ix1Insns: 1000 }] }, 400],
-    ['neither mode', { slotPubkey: SLOT0 }, 400],
     ['bad slot pubkey', { slotPubkey: 'nope', frames: [{ maxInsns: 1000 }] }, 400],
     ['unknown slot', { slotPubkey: slotPubkeyFor(5), frames: [{ maxInsns: 1000 }] }, 409],
   ];
@@ -1298,19 +1366,16 @@ await section('5. register-wallet, top-up credits, recovery, paid play', async (
   }));
   eq(otherLease.status, 409, 'step on another session cabinet -> 409');
 
-  // Expired lease is rejected until the owner boots again.
+  // Stale lease_expires_at no longer auto-expires a cabinet: only losing/release frees it.
   mainSqlite.prepare('UPDATE pool_slots SET lease_expires_at = 1 WHERE slot_id = 0').run();
-  const expiredStep = await call(stepPost, makeCtx(mainEnv, {
+  setMainScript([(s) => writeTetrisState(s, { score: [0, 0, 0], lines: [0, 0], level: 0, hramC0: 0, ffe1: 1 })]);
+  const staleLeaseStep = await call(stepPost, makeCtx(mainEnv, {
     method: 'POST', path: '/api/step', token: TOKEN_C, ip: IP_C,
     body: { slotPubkey: SLOT0, frames: [{ maxInsns: 1000 }] },
   }));
-  eq(expiredStep.status, 409, 'step after lease expiry -> 409');
-  setMainScript([(s) => writeTetrisState(s, { score: [0, 0, 0], lines: [0, 0], level: 0, hramC0: 0, ffe1: 1 })]);
-  const reboot = await call(bootPost, makeCtx(mainEnv, {
-    method: 'POST', path: '/api/boot', token: TOKEN_C, ip: IP_C, body: { cartId: 'tetris' },
-  }));
-  eq(reboot.status, 200, 'reboot after lease expiry -> 200');
-  eq(reboot.json?.player?.txCredits, 4112, 'reboot consumes 1 credit -> 4,112');
+  eq(staleLeaseStep.status, 200, 'step works despite stale lease_expires_at (no idle expiry)');
+  eq(staleLeaseStep.json?.player?.txCredits, 4113, 'stale-lease step consumes 1 credit -> 4,113');
+  eq(staleLeaseStep.json?.poolAvailable, 4, 'stale-lease slot still occupied in poolAvailable');
 
   // RPC failure during boot refunds the credit and releases the slot.
   mainMock.failNextSend = { code: -32002, message: 'Transaction simulation failed: Error processing Instruction 1' };
@@ -1319,7 +1384,7 @@ await section('5. register-wallet, top-up credits, recovery, paid play', async (
   }));
   eq(failedBoot.status, 502, 'RPC failure during boot -> 502');
   eq(failedBoot.json?.ok, false, 'failed boot ok=false');
-  eq(dbPlayer(mainSqlite, TOKEN_C).tx_credits, 4112, 'failed boot refunds credit');
+  eq(dbPlayer(mainSqlite, TOKEN_C).tx_credits, 4113, 'failed boot refunds credit');
   eq(dbSlot(mainSqlite, 0).leased_by, null, 'failed boot releases slot');
 });
 
@@ -1354,7 +1419,7 @@ await section('6. leaderboard ordering + tie-break', async () => {
     body: { slotPubkey: slotB, frames: [{ joypadMask: 0, maxInsns: 25000, renderPpu: 1 }, { joypadMask: 0, maxInsns: 25000, renderPpu: 1 }] },
   }));
   eq(stepB.status, 200, 'B multi-frame step -> 200');
-  deepEq(stepB.json?.tetris, { score: 20000, lines: 30, level: 3, gameOver: false, freeRunJustEnded: false }, 'B tetris metrics 20,000/30/3');
+  deepEq(stepB.json?.tetris, { score: 20000, lines: 30, level: 3, gameOver: false, freeRunJustEnded: false, runBestScore: 20000 }, 'B tetris metrics 20,000/30/3');
   eq(stepB.json?.player?.txCredits, 0, 'B multi-frame step costs 1 credit (2 frames in 1 tx) -> 0');
   eq(stepB.json?.player?.bestScore, 20000, 'B bestScore=20,000');
   const txB = mainMock.sentTxs[mainMock.sentTxs.length - 1];
@@ -1387,77 +1452,138 @@ await section('6. leaderboard ordering + tie-break', async () => {
   eq(lbTie.json?.entries?.[0]?.displayName, 'hermit', 'tie-break: earlier updated_at ranks #1');
   eq(lbTie.json?.entries?.[1]?.displayName, 'bob', 'tie-break: later updated_at ranks #2');
   mainSqlite.prepare('UPDATE players SET best_score = 12450, updated_at = ? WHERE token_hash = ?').run(entries[1].updatedAt, tokenCHash);
+
+  // Paid run out of credits mid-run -> 402 NEED_TOPUP immediately releases the cabinet.
+  eq(dbPlayer(mainSqlite, TOKEN_B).tx_credits, 0, 'B has 0 credits before out-of-credits step');
+  const bSlotBefore = mainSqlite.prepare('SELECT * FROM pool_slots WHERE state_pubkey = ?').get(slotB);
+  eq(bSlotBefore.leased_by, sha256Hex(TOKEN_B), 'B slot leased before 402');
+  const txCountBefore402 = mainMock.sentTxs.length;
+  const midRun402 = await call(stepPost, makeCtx(mainEnv, {
+    method: 'POST', path: '/api/step', token: TOKEN_B, ip: IP_B,
+    body: { slotPubkey: slotB, frames: [{ joypadMask: 0, maxInsns: 25000, renderPpu: 1 }] },
+  }));
+  eq(midRun402.status, 402, 'mid-run out of credits -> 402');
+  eq(midRun402.json?.ok, false, '402 ok=false');
+  eq(midRun402.json?.code, 'NEED_TOPUP', 'mid-run 402 code=NEED_TOPUP');
+  eq(mainMock.sentTxs.length, txCountBefore402, '402 sends no tx');
+  eq(midRun402.json?.poolAvailable, 5, '402 response carries live poolAvailable=5 (cabinet released)');
+  eq(midRun402.json?.player?.activeSlotPubkey, null, '402 response player has no active cabinet');
+  eq(midRun402.json?.player?.txCredits, 0, '402 response player txCredits=0');
+  const freedSlot = mainSqlite.prepare('SELECT * FROM pool_slots WHERE state_pubkey = ?').get(slotB);
+  eq(freedSlot.leased_by, null, 'out-of-credits releases slot (leased_by=null)');
+  eq(freedSlot.cart_id, null, 'out-of-credits clears slot cart_id');
+  eq(freedSlot.lease_expires_at, 0, 'out-of-credits sets lease_expires_at=0');
+  eq(freedSlot.in_game_seen, 0, 'out-of-credits resets in_game_seen');
+  eq(freedSlot.run_best_score, 0, 'out-of-credits resets run_best_score');
+  eq(freedSlot.run_best_lines, 0, 'out-of-credits resets run_best_lines');
+  eq(freedSlot.run_best_level, 0, 'out-of-credits resets run_best_level');
+  eq(freedSlot.last_tx_sig, null, 'out-of-credits clears slot last_tx_sig');
 });
 
 // ===========================================================================
-// 7. Pool exhaustion, lease recycling, free-tx ceiling (fresh env)
+// 7. 5-cabinet pool exhaustion, no idle auto-expiry, explicit release, free ceiling
 // ===========================================================================
-await section('7. pool exhaustion + lease recycling + free ceiling', async () => {
-  const E = freshEnv({ poolSize: 6 });
+await section('7. 5-cabinet pool, no idle unlock, release, free ceiling', async () => {
+  const E = freshEnv({ poolSize: 5 });
   E.mock.onStep = () => {};
-  const tokens = Array.from({ length: 7 }, (_, i) => `${String(i + 1).padStart(2, '0')}${'f'.repeat(62)}`);
+  const tokens = Array.from({ length: 6 }, (_, i) => `${String(i + 1).padStart(2, '0')}${'f'.repeat(62)}`);
 
-  const booted = [];
-  for (let i = 0; i < 6; i++) {
+  for (let i = 0; i < 5; i++) {
     const r = await call(bootPost, makeCtx(E.env, {
-      method: 'POST', path: '/api/boot', token: tokens[i], ip: `198.51.100.${i + 1}`, body: { cartId: 'tetris' },
+      method: 'POST', path: '/api/boot', token: tokens[i], ip: `198.51.100.${i + 1}`, body: { displayName: `p${i}` },
     }));
     eq(r.status, 200, `pool fill boot ${i} -> 200`);
     eq(r.json?.slotPubkey, slotPubkeyFor(i), `pool fill boot ${i} claims slot ${i}`);
     eq(r.json?.player?.freeState, 1, `pool fill boot ${i} freeState=1`);
-    booted.push(r);
+    eq(r.json?.poolAvailable, 4 - i, `pool fill boot ${i} poolAvailable=${4 - i}`);
   }
 
   const st0 = await call(statusGet, makeCtx(E.env, { path: '/api/status', token: tokens[0], ip: '198.51.100.1' }));
-  eq(st0.json?.poolTotal, 6, 'poolTotal=6');
-  eq(st0.json?.poolAvailable, 0, 'poolAvailable=0 when all 6 leased');
+  eq(st0.json?.poolTotal, 5, 'poolTotal=5');
+  eq(st0.json?.poolAvailable, 0, 'poolAvailable=0 when all 5 leased');
   eq(st0.json?.player?.activeSlotPubkey, slotPubkeyFor(0), 'token0 activeSlotPubkey=slot0');
 
   const busy = await call(bootPost, makeCtx(E.env, {
-    method: 'POST', path: '/api/boot', token: tokens[6], ip: '198.51.100.7', body: { cartId: 'tetris' },
+    method: 'POST', path: '/api/boot', token: tokens[5], ip: '198.51.100.6', body: { displayName: 'p5' },
   }));
-  eq(busy.status, 503, 'boot with full pool -> 503');
+  eq(busy.status, 503, 'boot with all 5 cabinets leased -> 503');
   eq(busy.json?.ok, false, 'POOL_BUSY ok=false');
   eq(busy.json?.code, 'POOL_BUSY', 'POOL_BUSY code');
   eq(busy.json?.error, POOL_BUSY_ERROR, 'POOL_BUSY exact message');
-  const busyRow = dbPlayer(E.sqlite, tokens[6]);
+  const busyRow = dbPlayer(E.sqlite, tokens[5]);
   eq(busyRow.free_state, 0, 'POOL_BUSY does not consume freeState');
   eq(busyRow.free_txs_used, 0, 'POOL_BUSY does not consume free txs');
-  eq(E.sqlite.prepare('SELECT COUNT(*) AS n FROM ip_free_claims').get().n, 6, 'POOL_BUSY does not claim IP');
-  eq(E.sqlite.prepare('SELECT COUNT(*) AS n FROM ip_free_claims WHERE ip_hash = ?').get(sha256Hex('198.51.100.7' + 'test-salt')).n, 0, 'IP 7 unclaimed after POOL_BUSY');
+  eq(E.sqlite.prepare('SELECT COUNT(*) AS n FROM ip_free_claims').get().n, 5, 'POOL_BUSY does not claim IP');
+  eq(E.sqlite.prepare('SELECT COUNT(*) AS n FROM ip_free_claims WHERE ip_hash = ?').get(sha256Hex('198.51.100.6' + 'test-salt')).n, 0, 'IP 6 unclaimed after POOL_BUSY');
 
-  // Expire slot 2 -> next boot recycles it.
+  // Stale lease_expires_at must NOT auto-release a cabinet (no idle unlock).
   E.sqlite.prepare('UPDATE pool_slots SET lease_expires_at = 1 WHERE slot_id = 2').run();
-  const recycle = await call(bootPost, makeCtx(E.env, {
-    method: 'POST', path: '/api/boot', token: tokens[6], ip: '198.51.100.7', body: { cartId: 'tetris' },
+  const stStale = await call(statusGet, makeCtx(E.env, { path: '/api/status', token: tokens[0], ip: '198.51.100.1' }));
+  eq(stStale.json?.poolAvailable, 0, 'stale lease_expires_at does not free slot in status');
+  const stillBusy = await call(bootPost, makeCtx(E.env, {
+    method: 'POST', path: '/api/boot', token: tokens[5], ip: '198.51.100.6', body: { displayName: 'p5' },
   }));
-  eq(recycle.status, 200, 'boot after expiry recycles slot -> 200');
-  eq(recycle.json?.slotPubkey, slotPubkeyFor(2), 'recycled expired slot 2');
-  eq(recycle.json?.player?.freeState, 1, 'recycled boot starts free run');
+  eq(stillBusy.status, 503, 'stale lease_expires_at does not let 6th player boot');
+  eq(dbSlot(E.sqlite, 2).leased_by, sha256Hex(tokens[2]), 'slot2 still leased by token2 despite lease_expires_at=1');
+  const ownerStep = await call(stepPost, makeCtx(E.env, {
+    method: 'POST', path: '/api/step', token: tokens[2], ip: '198.51.100.3',
+    body: { slotPubkey: slotPubkeyFor(2), frames: [{ maxInsns: 1000 }] },
+  }));
+  eq(ownerStep.status, 200, 'owner can still step with stale lease_expires_at');
+
+  // Explicit POST /api/release (Bearer) frees the cabinet for the next player.
+  const lastSigBeforeRelease = dbSlot(E.sqlite, 2).last_tx_sig;
+  check(typeof lastSigBeforeRelease === 'string' && lastSigBeforeRelease.length > 0, 'slot2 records last_tx_sig before release');
+  const rel = await call(releasePost, makeCtx(E.env, {
+    method: 'POST', path: '/api/release', token: tokens[2], ip: '198.51.100.3', body: {},
+  }));
+  eq(rel.status, 200, 'Bearer release -> 200');
+  eq(rel.json?.ok, true, 'release ok=true');
+  eq(rel.json?.released, true, 'release released=true');
+  eq(rel.json?.poolAvailable, 1, 'release poolAvailable=1');
+  eq(rel.json?.player?.activeSlotPubkey, null, 'release player.activeSlotPubkey=null');
+  const relSlot = dbSlot(E.sqlite, 2);
+  eq(relSlot.leased_by, null, 'release clears leased_by');
+  eq(relSlot.cart_id, null, 'release clears cart_id');
+  eq(relSlot.lease_expires_at, 0, 'release resets lease_expires_at');
+  eq(relSlot.in_game_seen, 0, 'release resets in_game_seen');
+  eq(relSlot.run_best_score, 0, 'release resets run_best_score');
+  eq(relSlot.last_tx_sig, lastSigBeforeRelease, 'release keeps last_tx_sig audit trail');
+  const relAgain = await call(releasePost, makeCtx(E.env, {
+    method: 'POST', path: '/api/release', token: tokens[2], ip: '198.51.100.3', body: {},
+  }));
+  eq(relAgain.status, 200, 'second release -> 200');
+  eq(relAgain.json?.released, false, 'second release released=false');
+
+  const fill = await call(bootPost, makeCtx(E.env, {
+    method: 'POST', path: '/api/boot', token: tokens[5], ip: '198.51.100.6', body: { displayName: 'p5' },
+  }));
+  eq(fill.status, 200, 'boot after explicit release -> 200');
+  eq(fill.json?.slotPubkey, slotPubkeyFor(2), 'explicit release lets token5 claim slot 2');
+  eq(fill.json?.player?.freeState, 1, 'released-slot boot starts free run');
   const oldOwnerStep = await call(stepPost, makeCtx(E.env, {
     method: 'POST', path: '/api/step', token: tokens[2], ip: '198.51.100.3',
     body: { slotPubkey: slotPubkeyFor(2), frames: [{ maxInsns: 1000 }] },
   }));
-  eq(oldOwnerStep.status, 409, 'previous owner step on recycled slot -> 409');
+  eq(oldOwnerStep.status, 409, 'previous owner step on released slot -> 409');
 
   // Booting again reuses the caller's own slot and burns the next free tx.
   const reuse = await call(bootPost, makeCtx(E.env, {
-    method: 'POST', path: '/api/boot', token: tokens[0], ip: '198.51.100.1', body: { cartId: 'v2_pq' },
+    method: 'POST', path: '/api/boot', token: tokens[0], ip: '198.51.100.1', body: { cartId: 'tetris' },
   }));
   eq(reuse.status, 200, 'repeat boot reuses own slot -> 200');
   eq(reuse.json?.slotPubkey, slotPubkeyFor(0), 'repeat boot reuses slot 0');
   eq(reuse.json?.player?.freeTxsLeft, 178, 'repeat boot burns second free tx -> 178 left');
-  eq(dbSlot(E.sqlite, 0).cart_id, 'v2_pq', 'reused slot updated cart_id');
-  // Signer cart step (non-tetris) returns tetris=null and does not touch leaderboard.
-  const signerStep = await call(stepPost, makeCtx(E.env, {
-    method: 'POST', path: '/api/step', token: tokens[0], ip: '198.51.100.1',
-    body: { slotPubkey: slotPubkeyFor(0), frames: [{ joypadMask: 0, maxInsns: 5000, renderPpu: 1 }] },
+  eq(dbSlot(E.sqlite, 0).cart_id, 'tetris', 'reused slot keeps cart_id=tetris');
+
+  // Tetris-only: clear-signing cartridges rejected before allowance/slot mutations.
+  const signerBoot = await call(bootPost, makeCtx(E.env, {
+    method: 'POST', path: '/api/boot', token: tokens[0], ip: '198.51.100.1', body: { cartId: 'v2_pq' },
   }));
-  eq(signerStep.status, 200, 'signer cart step -> 200');
-  eq(signerStep.json?.tetris, null, 'signer cart step tetris=null');
-  eq(signerStep.json?.player?.freeTxsLeft, 177, 'signer step burns third free tx -> 177 left');
-  const lbSigner = await call(leaderboardGet, makeCtx(E.env, { path: '/api/leaderboard' }));
-  deepEq(lbSigner.json?.entries, [], 'signer cart steps never enter leaderboard');
+  eq(signerBoot.status, 400, 'boot v2_pq rejected -> 400');
+  eq(signerBoot.json?.error, TETRIS_ONLY_ERROR, 'boot v2_pq exact Tetris-only message');
+  eq(dbPlayer(E.sqlite, tokens[0]).free_txs_used, 2, 'rejected v2_pq boot consumes no free tx');
+  eq(dbSlot(E.sqlite, 0).leased_by, sha256Hex(tokens[0]), 'rejected v2_pq boot keeps slot0 lease');
 
   // Free tx ceiling: 179 used -> boot uses #180 -> next boot is 402 and freeState=2.
   const hash0 = sha256Hex(tokens[0]);
@@ -1475,7 +1601,7 @@ await section('7. pool exhaustion + lease recycling + free ceiling', async () =>
   eq(overFree.json?.error, FREE_ATTEMPT_OVER_ERROR, 'free ceiling exact message');
   eq(dbPlayer(E.sqlite, tokens[0]).free_state, 2, 'free ceiling sets free_state=2');
 
-  // Step free-tx accounting and ceiling.
+  // Step free-tx accounting and 402 release.
   const hash1 = sha256Hex(tokens[1]);
   const step1 = await call(stepPost, makeCtx(E.env, {
     method: 'POST', path: '/api/step', token: tokens[1], ip: '198.51.100.2',
@@ -1483,28 +1609,12 @@ await section('7. pool exhaustion + lease recycling + free ceiling', async () =>
   }));
   eq(step1.status, 200, 'free step 1 tx -> 200');
   eq(dbPlayer(E.sqlite, tokens[1]).free_txs_used, 2, 'free_txs_used=2 after 1 boot + 1 step');
-  const burst3 = await call(stepPost, makeCtx(E.env, {
-    method: 'POST', path: '/api/step', token: tokens[1], ip: '198.51.100.2',
-    body: { slotPubkey: slotPubkeyFor(1), signBurst: [{ ix0Insns: 1000, ix1Insns: 1000 }, { ix0Insns: 1000, ix1Insns: 1000 }, { ix0Insns: 1000, ix1Insns: 1000 }] },
-  }));
-  eq(burst3.status, 200, 'free signBurst 3 txs -> 200');
-  eq(burst3.json?.signatures?.length, 3, 'free signBurst returns 3 signatures');
-  eq(dbPlayer(E.sqlite, tokens[1]).free_txs_used, 5, 'free_txs_used=5 after 3-tx burst');
-  eq(burst3.json?.player?.freeTxsLeft, 175, 'freeTxsLeft=175');
-
   E.sqlite.prepare('UPDATE players SET free_txs_used = 179 WHERE token_hash = ?').run(hash1);
-  const burstOver = await call(stepPost, makeCtx(E.env, {
-    method: 'POST', path: '/api/step', token: tokens[1], ip: '198.51.100.2',
-    body: { slotPubkey: slotPubkeyFor(1), signBurst: [{ ix0Insns: 1000, ix1Insns: 1000 }, { ix0Insns: 1000, ix1Insns: 1000 }] },
-  }));
-  eq(burstOver.status, 402, 'signBurst exceeding free ceiling -> 402');
-  eq(burstOver.json?.code, 'NEED_TOPUP', 'free burst ceiling code=NEED_TOPUP');
-  eq(dbPlayer(E.sqlite, tokens[1]).free_txs_used, 179, 'failed free burst does not consume free txs');
   const oneMore = await call(stepPost, makeCtx(E.env, {
     method: 'POST', path: '/api/step', token: tokens[1], ip: '198.51.100.2',
     body: { slotPubkey: slotPubkeyFor(1), frames: [{ maxInsns: 1000 }] },
   }));
-  eq(oneMore.status, 200, '1-tx step fits remaining free tx (#180) -> 200');
+  eq(oneMore.status, 200, 'step fits remaining free tx (#180) -> 200');
   eq(dbPlayer(E.sqlite, tokens[1]).free_txs_used, 180, 'free_txs_used=180');
   const noneLeft = await call(stepPost, makeCtx(E.env, {
     method: 'POST', path: '/api/step', token: tokens[1], ip: '198.51.100.2',
@@ -1512,14 +1622,25 @@ await section('7. pool exhaustion + lease recycling + free ceiling', async () =>
   }));
   eq(noneLeft.status, 402, 'step with 0 free txs left -> 402');
   eq(noneLeft.json?.code, 'NEED_TOPUP', 'step 0 left code=NEED_TOPUP');
+  eq(noneLeft.json?.error, FREE_ATTEMPT_OVER_ERROR, 'step 0 left exact free-attempt-over message');
+  eq(noneLeft.json?.poolAvailable, 1, 'step 402 releases slot1 -> poolAvailable=1 (slots 0/2/3/4 still leased)');
+  eq(noneLeft.json?.player?.activeSlotPubkey, null, 'step 402 player view shows no active cabinet');
+  eq(noneLeft.json?.player?.freeState, 2, 'step 402 player view freeState=2');
+  eq(noneLeft.json?.player?.freeTxsLeft, 0, 'step 402 player view freeTxsLeft=0');
   eq(dbPlayer(E.sqlite, tokens[1]).free_state, 2, 'exhausted free run step sets free_state=2');
+  const freeSlot = dbSlot(E.sqlite, 1);
+  eq(freeSlot.leased_by, null, 'exhausted free run releases slot1');
+  eq(freeSlot.cart_id, null, 'exhausted free run clears cart_id');
+  eq(freeSlot.lease_expires_at, 0, 'exhausted free run resets lease_expires_at');
+  eq(freeSlot.in_game_seen, 0, 'exhausted free run resets in_game_seen');
+  eq(freeSlot.run_best_score, 0, 'exhausted free run resets run_best_score');
 
   // Failed boot during a fresh free run refunds the free tx and releases the slot.
   const E2 = freshEnv({ poolSize: 2 });
   E2.mock.onStep = () => {};
   E2.mock.failNextSend = { code: -32002, message: 'Transaction simulation failed: Error processing Instruction 1' };
   const failFree = await call(bootPost, makeCtx(E2.env, {
-    method: 'POST', path: '/api/boot', token: tokens[0], ip: '198.51.100.1', body: { cartId: 'tetris' },
+    method: 'POST', path: '/api/boot', token: tokens[0], ip: '198.51.100.1', body: { cartId: 'tetris', displayName: 'p0' },
   }));
   eq(failFree.status, 502, 'failed free boot -> 502');
   const freeRow = dbPlayer(E2.sqlite, tokens[0]);
@@ -1643,7 +1764,7 @@ await section('8b. full 22,560 B StateAcct pool account', async () => {
     score: [0x42, 0x24, 0x01], lines: [0x12, 0x00], level: 0x03, hramC0: 0x37, ffe1: 0x00,
   });
   const boot = await call(bootPost, makeCtx(F.env, {
-    method: 'POST', path: '/api/boot', token: tokenF, ip: IP_C, body: { cartId: 'tetris' },
+    method: 'POST', path: '/api/boot', token: tokenF, ip: IP_C, body: { cartId: 'tetris', displayName: 'full' },
   }));
   eq(boot.status, 200, 'full-account boot -> 200');
   const bootBytes = fromBase64(boot.json?.stateBase64 || '');
@@ -1659,7 +1780,8 @@ await section('8b. full 22,560 B StateAcct pool account', async () => {
     body: { slotPubkey: slot0, frames: [{ joypadMask: 0x80, maxInsns: 25000, renderPpu: 1 }] },
   }));
   eq(step.status, 200, 'full-account step -> 200');
-  deepEq(step.json?.tetris, { score: 12442, lines: 12, level: 3, gameOver: false, freeRunJustEnded: false }, 'full-account tetris metrics decoded from 22,560 B state');
+  deepEq(step.json?.tetris, { score: 12442, lines: 12, level: 3, gameOver: false, freeRunJustEnded: false, runBestScore: 12442 }, 'full-account tetris metrics decoded from 22,560 B state');
+  eq(step.json?.poolAvailable, 0, 'full-account step poolAvailable=0 (single slot leased)');
   const stepBytes = fromBase64(step.json?.stateBase64 || '');
   eq(stepBytes.length, STATE_SIZE, 'full step stateBase64 decodes to 22,560 bytes');
   eq(parseStateAccount(stepBytes).frameCount, 2, 'full step StateAcct frameCount=2');
@@ -1679,7 +1801,7 @@ await section('9. config + misc edge cases', async () => {
   const lb = await call(leaderboardGet, makeCtx(envPubOnly, { path: '/api/leaderboard' }));
   eq(lb.status, 200, 'leaderboard with SPONSOR_PUBKEY fallback -> 200');
   const bootNoKey = await call(bootPost, makeCtx(envPubOnly, {
-    method: 'POST', path: '/api/boot', token: TOKEN_A, body: { cartId: 'tetris' },
+    method: 'POST', path: '/api/boot', token: TOKEN_A, body: { cartId: 'tetris', displayName: 'tester' },
   }));
   eq(bootNoKey.status, 503, 'boot without SPONSOR_SECRET_KEY -> 503');
   eq(dbPlayer(E.sqlite, TOKEN_A).free_state, 0, 'failed config boot leaves free_state=0');
@@ -1727,6 +1849,351 @@ await section('9. config + misc edge cases', async () => {
   }));
   eq(reclaim.status, 200, 'old wallet claimable by another session after rebind');
   eq(reclaim.json?.player?.senderWallet, senderA.pubkey, 'old wallet bound to new session');
+});
+
+// ===========================================================================
+// 10. Multi-RPC failover, v1 tx support, release beacon, paid Game Over, boot names
+// ===========================================================================
+await section('10. multi-RPC failover + v1 tx + release + paid Game Over', async () => {
+  check(FREE_CLAIMED_IP_ERROR.includes('Compete…') && !FREE_CLAIMED_IP_ERROR.includes('Competes…'), 'FREE_CLAIMED_IP_ERROR uses Compete… shorthand');
+  check(FREE_ATTEMPT_OVER_ERROR.includes('Compete…') && !FREE_ATTEMPT_OVER_ERROR.includes('Competes…'), 'FREE_ATTEMPT_OVER_ERROR uses Compete… shorthand');
+
+  // 10a. SolanaRpc comma-separated URLs + failover rules.
+  const rpcParsed = new SolanaRpc('https://rpc1.test, https://rpc2.test ,, https://rpc3.test');
+  deepEq(rpcParsed.rpcUrls, ['https://rpc1.test', 'https://rpc2.test', 'https://rpc3.test'], 'SolanaRpc parses comma-separated RPC URLs');
+  eq(rpcParsed.rpcUrl, 'https://rpc1.test', 'SolanaRpc.rpcUrl = first URL');
+  const rpcDefault = new SolanaRpc('');
+  deepEq(rpcDefault.rpcUrls, [DEFAULT_RPC_URL], 'SolanaRpc falls back to DEFAULT_RPC_URL');
+  eq(rpcDefault.rpcUrl, DEFAULT_RPC_URL, 'SolanaRpc.rpcUrl default');
+
+  const rpcFail = new SolanaRpc('https://a.test,https://b.test,https://c.test', { maxRetries: 0 });
+  const calls429 = [];
+  const bal = await withFetch(async (url, init) => {
+    calls429.push(url);
+    const body = JSON.parse(init.body);
+    if (url === 'https://a.test') return new Response('rate limited', { status: 429 });
+    if (url === 'https://b.test') return new Response('upstream down', { status: 503 });
+    return jsonRpcResponse(body, { result: { value: 77 } });
+  }, () => rpcFail.getBalance('pk'));
+  eq(bal, 77, 'failover HTTP 429 + 503 -> third RPC result');
+  deepEq(calls429, ['https://a.test', 'https://b.test', 'https://c.test'], 'failover tries RPC URLs in order');
+
+  const callsNet = [];
+  const slotRes = await withFetch(async (url, init) => {
+    callsNet.push(url);
+    const body = JSON.parse(init.body);
+    if (url === 'https://a.test') throw new TypeError('fetch failed');
+    if (url === 'https://b.test') return jsonRpcResponse(body, { error: { code: -32005, message: 'Node is behind' } });
+    return jsonRpcResponse(body, { result: 1234 });
+  }, () => rpcFail.call('getSlot'));
+  eq(slotRes, 1234, 'failover network error + -32005 -> third RPC result');
+  deepEq(callsNet, ['https://a.test', 'https://b.test', 'https://c.test'], 'network/rate-limit failover order');
+
+  const callsMsg = [];
+  const msgRes = await withFetch(async (url, init) => {
+    callsMsg.push(url);
+    const body = JSON.parse(init.body);
+    if (url === 'https://a.test') return jsonRpcResponse(body, { error: { code: -32000, message: 'Too many requests, slow down' } });
+    return jsonRpcResponse(body, { result: 'ok' });
+  }, () => rpcFail.call('getSlot'));
+  eq(msgRes, 'ok', 'failover on JSON-RPC "too many requests" message');
+  deepEq(callsMsg, ['https://a.test', 'https://b.test'], 'message-rate-limit failover stops at first success');
+
+  const callsTimeout = [];
+  const rpcTimeout = new SolanaRpc('https://a.test,https://b.test', { timeoutMs: 25, maxRetries: 0 });
+  const timeoutRes = await withFetch((url, init) => {
+    callsTimeout.push(url);
+    if (url === 'https://a.test') {
+      return new Promise((_, reject) => {
+        init.signal.addEventListener('abort', () => reject(new Error('aborted')));
+      });
+    }
+    const body = JSON.parse(init.body);
+    return Promise.resolve(jsonRpcResponse(body, { result: 9 }));
+  }, () => rpcTimeout.call('getSlot'));
+  eq(timeoutRes, 9, 'failover on timeout/abort -> second RPC result');
+  deepEq(callsTimeout, ['https://a.test', 'https://b.test'], 'timeout failover order');
+
+  // Deterministic simulation failure (-32002) must NOT fail over to other endpoints.
+  const callsDet = [];
+  let detErr = null;
+  try {
+    await withFetch(async (url, init) => {
+      callsDet.push(url);
+      const body = JSON.parse(init.body);
+      return jsonRpcResponse(body, { error: { code: -32002, message: 'Transaction simulation failed: ProgramFailedToComplete' } });
+    }, () => rpcFail.sendTransaction('AQ==', {}));
+  } catch (err) {
+    detErr = err;
+  }
+  eq(detErr?.rpcCode, -32002, '-32002 simulation failure surfaces immediately');
+  deepEq(callsDet, ['https://a.test'], '-32002 does not fail over across RPCs');
+
+  // Non-429/5xx HTTP error also does not fail over.
+  const calls400 = [];
+  let httpErr = null;
+  try {
+    await withFetch(async (url, init) => {
+      calls400.push(url);
+      return new Response('bad request', { status: 400 });
+    }, () => rpcFail.call('getSlot'));
+  } catch (err) {
+    httpErr = err;
+  }
+  eq(httpErr?.httpStatus, 400, 'HTTP 400 surfaces immediately');
+  deepEq(calls400, ['https://a.test'], 'HTTP 400 does not fail over across RPCs');
+
+  // All RPCs transient -> throws last HTTP error after cycling retries.
+  const callsAll = [];
+  let allErr = null;
+  try {
+    const rpcAll = new SolanaRpc('https://a.test,https://b.test', { maxRetries: 1 });
+    await withFetch(async (url, init) => {
+      callsAll.push(url);
+      return new Response('down', { status: 500 });
+    }, () => rpcAll.call('getSlot'));
+  } catch (err) {
+    allErr = err;
+  }
+  eq(allErr?.httpStatus, 500, 'all transient RPCs fail with last HTTP 500');
+  deepEq(callsAll, ['https://a.test', 'https://b.test', 'https://a.test', 'https://b.test'], 'retry cycles across all URLs');
+
+  // 10b. getTransaction defaults to maxSupportedTransactionVersion: 1, retries v0 on -32602.
+  const rpcTx = new SolanaRpc('https://tx.test', { maxRetries: 0 });
+  const txVersions = [];
+  const txRes = await withFetch(async (url, init) => {
+    const body = JSON.parse(init.body);
+    txVersions.push(body.params[1].maxSupportedTransactionVersion);
+    return jsonRpcResponse(body, { result: { slot: 55 } });
+  }, () => rpcTx.getTransaction('sig1'));
+  eq(txRes?.slot, 55, 'getTransaction returns RPC result');
+  deepEq(txVersions, [1], 'getTransaction sends maxSupportedTransactionVersion: 1');
+
+  const fallbackVersions = [];
+  const fbRes = await withFetch(async (url, init) => {
+    const body = JSON.parse(init.body);
+    fallbackVersions.push(body.params[1].maxSupportedTransactionVersion);
+    if (body.params[1].maxSupportedTransactionVersion === 1) {
+      return jsonRpcResponse(body, { error: { code: -32602, message: 'Invalid params' } });
+    }
+    return jsonRpcResponse(body, { result: { slot: 56 } });
+  }, () => rpcTx.getTransaction('sig2'));
+  eq(fbRes?.slot, 56, 'getTransaction -32602 falls back to v0');
+  deepEq(fallbackVersions, [1, 0], 'getTransaction retries once with maxSupportedTransactionVersion: 0');
+
+  // Integration: check-topup reads v1 txs, and falls back to v0 when the RPC rejects v1.
+  const E = freshEnv({ poolSize: 5 });
+  const token10 = 'r'.repeat(64);
+  const reg10 = await call(registerWalletPost, makeCtx(E.env, {
+    method: 'POST', path: '/api/register-wallet', token: token10, ip: IP_A,
+    body: { senderWallet: senderA.pubkey, displayName: 'ten' },
+  }));
+  eq(reg10.status, 200, '10 player register wallet -> 200');
+  const now10 = Math.floor(Date.now() / 1000);
+  const depV1 = await E.mock.addDeposit(senderA, 10_000, { blockTime: now10, label: 'dep-v1' });
+  const topV1 = await call(checkTopupPost, makeCtx(E.env, { method: 'POST', path: '/api/check-topup', token: token10, body: {} }));
+  eq(topV1.status, 200, 'check-topup v1 -> 200');
+  deepEq(topV1.json?.matchedSigs, [depV1.signature], 'check-topup matches deposit fetching v1');
+  check(E.mock.txVersionSeen.length > 0 && E.mock.txVersionSeen.every((v) => v === 1), 'check-topup sends maxSupportedTransactionVersion: 1');
+  eq(topV1.json?.player?.txCredits, 2, 'check-topup credits 2 txs');
+
+  E.mock.rejectTxVersion1 = true;
+  E.mock.txVersionSeen = [];
+  const depV0 = await E.mock.addDeposit(senderA, 5000, { blockTime: now10, label: 'dep-v0' });
+  const topV0 = await call(checkTopupPost, makeCtx(E.env, { method: 'POST', path: '/api/check-topup', token: token10, body: {} }));
+  eq(topV0.status, 200, 'check-topup -32602 fallback -> 200');
+  deepEq(topV0.json?.matchedSigs, [depV0.signature], 'check-topup matches deposit after v0 fallback');
+  deepEq(E.mock.txVersionSeen, [1, 0], 'check-topup retries getTransaction with v0 on -32602');
+  E.mock.rejectTxVersion1 = false;
+
+  // 10c. Integration: boot with comma-separated RPCs fails over 429 + network error to the live RPC.
+  const ER = freshEnv({ poolSize: 5 });
+  ER.env.SOLANA_RPC_URL = 'https://down1.rpc.local,https://down2.rpc.local,https://mock.rpc.local';
+  const tokenR = 'u'.repeat(64);
+  let downHits = 0;
+  const bootFailover = await withFetch(async (url, init) => {
+    if (url === 'https://down1.rpc.local') { downHits++; return new Response('rate limited', { status: 429 }); }
+    if (url === 'https://down2.rpc.local') { downHits++; throw new Error('ECONNRESET'); }
+    return mockFetch(url, init);
+  }, () => call(bootPost, makeCtx(ER.env, {
+    method: 'POST', path: '/api/boot', token: tokenR, ip: IP_A, body: { displayName: 'failover' },
+  })));
+  eq(bootFailover.status, 200, 'boot succeeds via multi-RPC failover -> 200');
+  check(downHits >= 2, 'boot failed over past both dead RPCs');
+  eq(bootFailover.json?.slotPubkey, slotPubkeyFor(0), 'failover boot claims slot0');
+  check(typeof bootFailover.json?.signature === 'string' && b58decode(bootFailover.json.signature).length === 64, 'failover boot signature valid');
+
+  // 10d. POST /api/release: Bearer, sendBeacon JSON playerToken, auth precedence, idempotency.
+  const relBearer = await call(releasePost, makeCtx(ER.env, {
+    method: 'POST', path: '/api/release', token: tokenR, ip: IP_A, body: {},
+  }));
+  eq(relBearer.status, 200, 'release via Bearer -> 200');
+  eq(relBearer.json?.ok, true, 'release Bearer ok');
+  eq(relBearer.json?.released, true, 'release Bearer released=true');
+  eq(relBearer.json?.poolAvailable, 5, 'release Bearer poolAvailable=5');
+  eq(relBearer.json?.player?.activeSlotPubkey, null, 'release Bearer player.activeSlotPubkey=null');
+  check(!JSON.stringify(relBearer.json).includes('Competes…') && !JSON.stringify(relBearer.json).includes('Competes...'), 'release response has no Competes shorthand');
+
+  const bootBeacon = await withFetch(async (url, init) => {
+    if (url === 'https://down1.rpc.local') return new Response('rate limited', { status: 429 });
+    if (url === 'https://down2.rpc.local') throw new Error('ECONNRESET');
+    return mockFetch(url, init);
+  }, () => call(bootPost, makeCtx(ER.env, {
+    method: 'POST', path: '/api/boot', token: 's'.repeat(64), ip: IP_B, body: { displayName: 'beacon' },
+  })));
+  eq(bootBeacon.status, 200, 'beacon player boot -> 200');
+  const relBeacon = await call(releasePost, makeCtx(ER.env, {
+    method: 'POST', path: '/api/release', token: null, ip: IP_B, body: { playerToken: 's'.repeat(64) },
+  }));
+  eq(relBeacon.status, 200, 'release via body playerToken (sendBeacon style) -> 200');
+  eq(relBeacon.json?.released, true, 'sendBeacon release released=true');
+  eq(relBeacon.json?.poolAvailable, 5, 'sendBeacon release poolAvailable=5');
+  eq(relBeacon.json?.player?.activeSlotPubkey, null, 'sendBeacon release clears active slot');
+  eq(relBeacon.json?.player?.displayName, 'beacon', 'sendBeacon release returns player view');
+
+  const relNoLease = await call(releasePost, makeCtx(ER.env, {
+    method: 'POST', path: '/api/release', token: 's'.repeat(64), ip: IP_B, body: {},
+  }));
+  eq(relNoLease.status, 200, 'release without lease -> 200');
+  eq(relNoLease.json?.released, false, 'release without lease released=false');
+
+  const relBadBody = await call(releasePost, makeCtx(ER.env, {
+    method: 'POST', path: '/api/release', token: null, ip: IP_B, body: { playerToken: 'too-short' },
+  }));
+  eq(relBadBody.status, 401, 'release with invalid body playerToken -> 401');
+  const relNoToken = await call(releasePost, makeCtx(ER.env, {
+    method: 'POST', path: '/api/release', token: null, ip: IP_B, body: {},
+  }));
+  eq(relNoToken.status, 401, 'release without any token -> 401');
+  const relHeaderWins = await call(releasePost, makeCtx(ER.env, {
+    method: 'POST', path: '/api/release', token: 'short', ip: IP_B, body: { playerToken: tokenR },
+  }));
+  eq(relHeaderWins.status, 401, 'invalid Authorization header rejects even with valid body playerToken');
+
+  // 10e. Boot displayName update rules on a new token.
+  const tokenName = 't'.repeat(64);
+  const liveFetch = async (url, init) => {
+    if (url === 'https://down1.rpc.local') return new Response('rate limited', { status: 429 });
+    if (url === 'https://down2.rpc.local') throw new Error('ECONNRESET');
+    return mockFetch(url, init);
+  };
+  const nameBoot = await withFetch(liveFetch, () => call(bootPost, makeCtx(ER.env, {
+    method: 'POST', path: '/api/boot', token: tokenName, ip: IP_C, body: { displayName: '  Alpha  ' },
+  })));
+  eq(nameBoot.status, 200, 'boot with displayName Alpha -> 200');
+  eq(nameBoot.json?.player?.displayName, 'Alpha', 'boot sanitizes displayName -> Alpha');
+  eq(dbPlayer(ER.sqlite, tokenName)?.display_name, 'Alpha', 'db display_name=Alpha');
+
+  const nameUpdate = await withFetch(liveFetch, () => call(bootPost, makeCtx(ER.env, {
+    method: 'POST', path: '/api/boot', token: tokenName, ip: IP_C, body: { displayName: '  Beta\u0000  ' },
+  })));
+  eq(nameUpdate.status, 200, 'boot with updated displayName -> 200');
+  eq(nameUpdate.json?.player?.displayName, 'Beta', 'boot sanitizes and updates displayName -> Beta');
+  eq(nameUpdate.json?.player?.freeTxsLeft, 178, 'name update boot consumes 1 free tx -> 178');
+
+  const nameBlank = await withFetch(liveFetch, () => call(bootPost, makeCtx(ER.env, {
+    method: 'POST', path: '/api/boot', token: tokenName, ip: IP_C, body: { displayName: '\u0000\u0007' },
+  })));
+  eq(nameBlank.status, 200, 'boot with blank displayName keeps existing player name');
+  eq(nameBlank.json?.player?.displayName, 'Beta', 'blank boot displayName preserves Beta');
+
+  // 10f. Paid Game Over releases cabinet immediately + runBestScore covers zeroed BCD score.
+  const EP = freshEnv({ poolSize: 5 });
+  const tokenP = 'p'.repeat(64);
+  const regP = await call(registerWalletPost, makeCtx(EP.env, {
+    method: 'POST', path: '/api/register-wallet', token: tokenP, ip: IP_A,
+    body: { senderWallet: senderA.pubkey, displayName: 'paid' },
+  }));
+  eq(regP.status, 200, 'paid player register -> 200');
+  const nowP = Math.floor(Date.now() / 1000);
+  await EP.mock.addDeposit(senderA, 50_000, { blockTime: nowP, label: 'paid-dep' });
+  const topP = await call(checkTopupPost, makeCtx(EP.env, { method: 'POST', path: '/api/check-topup', token: tokenP, body: {} }));
+  eq(topP.json?.player?.txCredits, 10, 'paid player has 10 credits');
+
+  let pFrame = null;
+  EP.mock.onStep = ({ state }) => { if (pFrame) pFrame(state); };
+  const bootP = await call(bootPost, makeCtx(EP.env, {
+    method: 'POST', path: '/api/boot', token: tokenP, ip: IP_A, body: { cartId: 'tetris' },
+  }));
+  eq(bootP.status, 200, 'paid player boot -> 200');
+  eq(bootP.json?.poolAvailable, 4, 'paid player boot poolAvailable=4');
+  const slotP = bootP.json?.slotPubkey;
+  eq(slotP, slotPubkeyFor(0), 'paid player claims slot0');
+  eq(bootP.json?.player?.txCredits, 9, 'paid boot consumes 1 credit -> 9');
+
+  pFrame = (s) => writeTetrisState(s, { score: [0x00, 0x00, 0x03], lines: [0x40, 0x00], level: 0x04, hramC0: 0x37, ffe1: 0x00 });
+  const playP = await call(stepPost, makeCtx(EP.env, {
+    method: 'POST', path: '/api/step', token: tokenP, ip: IP_A,
+    body: { slotPubkey: slotP, frames: [{ joypadMask: 0x80, maxInsns: 25000, renderPpu: 1 }] },
+  }));
+  eq(playP.status, 200, 'paid gameplay step -> 200');
+  deepEq(playP.json?.tetris, { score: 30000, lines: 40, level: 4, gameOver: false, freeRunJustEnded: false, runBestScore: 30000 }, 'paid gameplay tetris 30,000/40/4');
+  eq(playP.json?.player?.bestScore, 30000, 'paid gameplay sets bestScore=30,000');
+
+  // Game Over frame with BCD score already cleared to zero: runBestScore still counts.
+  pFrame = (s) => writeTetrisState(s, { score: [0x00, 0x00, 0x00], lines: [0x00, 0x00], level: 0x00, hramC0: 0x37, ffe1: 0x04 });
+  const overP = await call(stepPost, makeCtx(EP.env, {
+    method: 'POST', path: '/api/step', token: tokenP, ip: IP_A,
+    body: { slotPubkey: slotP, frames: [{ joypadMask: 0, maxInsns: 25000, renderPpu: 1 }] },
+  }));
+  eq(overP.status, 200, 'paid Game Over step -> 200');
+  deepEq(overP.json?.tetris, { score: 0, lines: 0, level: 0, gameOver: true, freeRunJustEnded: false, runBestScore: 30000 }, 'paid Game Over with zeroed BCD keeps runBestScore=30,000');
+  eq(overP.json?.player?.bestScore, 30000, 'paid Game Over keeps bestScore=30,000');
+  eq(overP.json?.player?.bestLines, 40, 'paid Game Over keeps bestLines=40');
+  eq(overP.json?.player?.bestLevel, 4, 'paid Game Over keeps bestLevel=4');
+  eq(overP.json?.player?.bestTxSig, playP.json?.signature, 'paid Game Over keeps gameplay bestTxSig');
+  eq(overP.json?.poolAvailable, 5, 'paid Game Over returns cabinet to pool immediately');
+  eq(overP.json?.player?.activeSlotPubkey, null, 'paid Game Over clears activeSlotPubkey');
+  const paidReleasedSlot = dbSlot(EP.sqlite, 0);
+  eq(paidReleasedSlot.leased_by, null, 'paid Game Over releases slot0');
+  eq(paidReleasedSlot.cart_id, null, 'paid Game Over clears slot0 cart_id');
+  eq(paidReleasedSlot.lease_expires_at, 0, 'paid Game Over sets lease_expires_at=0');
+  eq(paidReleasedSlot.in_game_seen, 0, 'paid Game Over resets in_game_seen');
+  eq(paidReleasedSlot.run_best_score, 0, 'paid Game Over resets run_best_score');
+  eq(paidReleasedSlot.run_best_lines, 0, 'paid Game Over resets run_best_lines');
+  eq(paidReleasedSlot.run_best_level, 0, 'paid Game Over resets run_best_level');
+  eq(paidReleasedSlot.last_tx_sig, overP.json?.signature, 'paid Game Over records final tx sig on released slot');
+  eq(overP.json?.player?.txCredits, 7, 'paid run consumed 3 credits -> 7');
+
+  // Game Over frame carrying the only score of the run: players.best_score updated from finalRunScore.
+  const tokenP2 = 'q'.repeat(64);
+  const regP2 = await call(registerWalletPost, makeCtx(EP.env, {
+    method: 'POST', path: '/api/register-wallet', token: tokenP2, ip: IP_B,
+    body: { senderWallet: senderB.pubkey, displayName: 'paid2' },
+  }));
+  eq(regP2.status, 200, 'second paid player register -> 200');
+  await EP.mock.addDeposit(senderB, 15_000, { blockTime: nowP, label: 'paid2-dep' });
+  const topP2 = await call(checkTopupPost, makeCtx(EP.env, { method: 'POST', path: '/api/check-topup', token: tokenP2, body: {} }));
+  eq(topP2.json?.player?.txCredits, 3, 'second paid player has 3 credits');
+  const bootP2 = await call(bootPost, makeCtx(EP.env, {
+    method: 'POST', path: '/api/boot', token: tokenP2, ip: IP_B, body: { cartId: 'tetris' },
+  }));
+  eq(bootP2.status, 200, 'second paid player boot -> 200');
+  const slotP2 = bootP2.json?.slotPubkey;
+  eq(slotP2, slotPubkeyFor(0), 'second paid player reuses freed slot0');
+
+  pFrame = (s) => writeTetrisState(s, { score: [0x00, 0x00, 0x00], lines: [0x00, 0x00], level: 0x00, hramC0: 0x37, ffe1: 0x00 });
+  const playP2 = await call(stepPost, makeCtx(EP.env, {
+    method: 'POST', path: '/api/step', token: tokenP2, ip: IP_B,
+    body: { slotPubkey: slotP2, frames: [{ joypadMask: 0x80, maxInsns: 25000, renderPpu: 1 }] },
+  }));
+  eq(playP2.status, 200, 'second paid player gameplay step -> 200');
+  eq(playP2.json?.player?.bestScore, 0, 'zero-score gameplay leaves bestScore=0');
+  eq(dbSlot(EP.sqlite, 0).in_game_seen, 1, 'zero-score gameplay marks in_game_seen=1');
+
+  pFrame = (s) => writeTetrisState(s, { score: [0x00, 0x10, 0x00], lines: [0x07, 0x00], level: 0x01, hramC0: 0x37, ffe1: 0x04 });
+  const overP2 = await call(stepPost, makeCtx(EP.env, {
+    method: 'POST', path: '/api/step', token: tokenP2, ip: IP_B,
+    body: { slotPubkey: slotP2, frames: [{ joypadMask: 0, maxInsns: 25000, renderPpu: 1 }] },
+  }));
+  eq(overP2.status, 200, 'second paid Game Over carrying score -> 200');
+  deepEq(overP2.json?.tetris, { score: 1000, lines: 7, level: 1, gameOver: true, freeRunJustEnded: false, runBestScore: 1000 }, 'Game Over frame score counts as runBestScore');
+  eq(overP2.json?.player?.bestScore, 1000, 'players.best_score updated from finalRunScore');
+  eq(overP2.json?.player?.bestLines, 7, 'players.best_lines from Game Over frame');
+  eq(overP2.json?.player?.bestLevel, 1, 'players.best_level from Game Over frame');
+  eq(overP2.json?.player?.bestTxSig, overP2.json?.signature, 'bestTxSig = Game Over signature');
+  eq(overP2.json?.poolAvailable, 5, 'second paid Game Over returns cabinet to pool');
+  eq(dbSlot(EP.sqlite, 0).leased_by, null, 'second paid Game Over releases slot0');
 });
 
 // ---------------------------------------------------------------------------

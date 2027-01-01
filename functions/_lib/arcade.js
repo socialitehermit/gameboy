@@ -9,7 +9,6 @@
 import {
   LAMPORTS_PER_TX_CREDIT,
   FREE_ATTEMPT_MAX_TXS,
-  LEASE_TTL_SEC,
   STATE_SIZE,
   COMPACT_STATE_SIZE,
   OFF_ROM_PUBKEY,
@@ -24,8 +23,6 @@ import {
   bytesToHex,
   initIx,
   stepFrameIx,
-  setComputeUnitLimitIx,
-  signLegacyTx,
   parseTetrisMetrics,
   verifyEd25519,
   loadSponsorKeypair,
@@ -34,21 +31,21 @@ import {
 
 /** Cartridge catalog: cartId -> ROM selector + Frame-0 boot joypad mask. */
 export const CARTS = Object.freeze({
-  v2_pq: { rom: 'signer', bootJoy: 0x00 },
-  legacy_multi_danger: { rom: 'signer', bootJoy: 0x01 },
-  v0_alt: { rom: 'signer', bootJoy: 0x02 },
-  v1: { rom: 'signer', bootJoy: 0x04 },
   tetris: { rom: 'tetris', bootJoy: 0x00 },
 });
 
 export const WALLET_LINKED_ERROR =
   'This wallet is already linked to another browser session. Connect that wallet to sign and recover your credits, or use a different sending address.';
 export const FREE_CLAIMED_IP_ERROR =
-  'Free attempt already used on this connection. Top up Competes… to continue playing!';
+  'Free attempt already used on this connection. Top up Compete… to continue playing!';
 export const FREE_ATTEMPT_OVER_ERROR =
-  'Free attempt complete! Enter your sending wallet and top up Competes… to play forever.';
+  'Free attempt complete! Enter your sending wallet and top up Compete… to play forever.';
 export const POOL_BUSY_ERROR =
   'All arcade cabinets are currently in active games — retry in a moment.';
+export const NAME_REQUIRED_ERROR =
+  'Enter your leaderboard name (1–16 characters) before claiming a cabinet.';
+export const TETRIS_ONLY_ERROR =
+  'Mainnet arcade cabinets run Tetris only; clear-signing cartridges run in local simulation.';
 
 const TOKEN_RE = /^[0-9a-zA-Z]{32,128}$/;
 const RECOVERY_MAX_SKEW_SEC = 300;
@@ -207,6 +204,11 @@ function changesOf(result) {
   return result && result.meta && typeof result.meta.changes === 'number' ? result.meta.changes : 0;
 }
 
+async function getPoolAvailable(db) {
+  const row = await db.prepare('SELECT COUNT(*) AS n FROM pool_slots WHERE leased_by IS NULL').first();
+  return Number(row ? row.n : 0);
+}
+
 function isUniqueViolation(err) {
   const msg = String(err && err.message ? err.message : err);
   if (/UNIQUE constraint failed/i.test(msg)) return true;
@@ -242,8 +244,8 @@ async function buildPlayerView(env, player, { ipHash = null, now }) {
     ipClaimed = Boolean(claim);
   }
   const activeSlot = await env.DB
-    .prepare('SELECT state_pubkey FROM pool_slots WHERE leased_by = ? AND lease_expires_at >= ? ORDER BY slot_id ASC LIMIT 1')
-    .bind(player.token_hash, now)
+    .prepare('SELECT state_pubkey FROM pool_slots WHERE leased_by = ? ORDER BY slot_id ASC LIMIT 1')
+    .bind(player.token_hash)
     .first();
   const freeTxsLeft = player.free_state === 0
     ? FREE_ATTEMPT_MAX_TXS
@@ -294,10 +296,6 @@ export async function apiStatus(context) {
   const ipHash = await getIpHash(env, context.request);
 
   const totalRow = await env.DB.prepare('SELECT COUNT(*) AS n FROM pool_slots').first();
-  const availRow = await env.DB
-    .prepare('SELECT COUNT(*) AS n FROM pool_slots WHERE leased_by IS NULL OR lease_expires_at < ?')
-    .bind(now)
-    .first();
 
   return jsonResponse({
     ok: true,
@@ -306,7 +304,7 @@ export async function apiStatus(context) {
     lamportsPerCredit: LAMPORTS_PER_TX_CREDIT,
     freeMaxTxs: FREE_ATTEMPT_MAX_TXS,
     poolTotal: Number(totalRow ? totalRow.n : 0),
-    poolAvailable: Number(availRow ? availRow.n : 0),
+    poolAvailable: await getPoolAvailable(env.DB),
     player: await buildPlayerView(env, player, { ipHash, now }),
   });
 }
@@ -512,7 +510,6 @@ export async function apiCheckTopup(context) {
       const tx = await rpc.getTransaction(info.signature, {
         commitment: 'confirmed',
         encoding: 'json',
-        maxSupportedTransactionVersion: 0,
       });
       return { info, tx };
     } catch (err) {
@@ -568,20 +565,20 @@ export async function apiCheckTopup(context) {
 // ---------------------------------------------------------------------------
 // POST /api/boot
 // ---------------------------------------------------------------------------
-async function leaseSlot(db, tokenHash, cartId, now) {
+async function leaseSlot(db, tokenHash, cartId) {
   for (let attempt = 0; attempt < 3; attempt++) {
     const cand = await db.prepare(
       `SELECT slot_id, state_pubkey FROM pool_slots
-       WHERE leased_by = ? OR lease_expires_at < ?
+       WHERE leased_by IS NULL OR leased_by = ?
        ORDER BY CASE WHEN leased_by = ? THEN 0 ELSE 1 END, slot_id ASC
        LIMIT 1`
-    ).bind(tokenHash, now, tokenHash).first();
+    ).bind(tokenHash, tokenHash).first();
     if (!cand) return null;
     const res = await db.prepare(
-      `UPDATE pool_slots SET leased_by = ?, cart_id = ?, lease_expires_at = ?,
+      `UPDATE pool_slots SET leased_by = ?, cart_id = ?, lease_expires_at = 0,
          in_game_seen = 0, run_best_score = 0, run_best_lines = 0, run_best_level = 0, last_tx_sig = NULL
-       WHERE slot_id = ? AND (leased_by IS NULL OR leased_by = ? OR lease_expires_at < ?)`
-    ).bind(tokenHash, cartId, now + LEASE_TTL_SEC, cand.slot_id, tokenHash, now).run();
+       WHERE slot_id = ? AND (leased_by IS NULL OR leased_by = ?)`
+    ).bind(tokenHash, cartId, cand.slot_id, tokenHash).run();
     if (changesOf(res) > 0) return { slot_id: cand.slot_id, state_pubkey: cand.state_pubkey };
   }
   return null;
@@ -661,9 +658,18 @@ export async function apiBoot(context) {
   const { tokenHash, player } = await authenticate(context, now);
   const body = await readJsonBody(request);
 
-  const cartId = typeof body.cartId === 'string' ? body.cartId : '';
-  if (!Object.prototype.hasOwnProperty.call(CARTS, cartId)) {
-    throw new ApiError(400, `cartId must be one of: ${Object.keys(CARTS).join(', ')}.`);
+  const cartId = body.cartId === undefined ? 'tetris' : body.cartId;
+  if (cartId !== 'tetris') {
+    throw new ApiError(400, TETRIS_ONLY_ERROR);
+  }
+  const cleanName = typeof body.displayName === 'string' ? sanitizeDisplayName(body.displayName) : '';
+  const effectiveName = cleanName || (player.display_name || '');
+  if (!effectiveName) {
+    throw new ApiError(400, NAME_REQUIRED_ERROR, { code: 'NAME_REQUIRED' });
+  }
+  if (cleanName && cleanName !== player.display_name) {
+    await env.DB.prepare('UPDATE players SET display_name = ?, updated_at = ? WHERE token_hash = ?')
+      .bind(cleanName, now, tokenHash).run();
   }
   const config = requireArcadeConfig(env);
   const cartInfo = romForCart(config, cartId);
@@ -689,7 +695,7 @@ export async function apiBoot(context) {
   }
 
   // 2. Lease a pool slot before charging so POOL_BUSY never consumes allowance.
-  const slot = await leaseSlot(env.DB, tokenHash, cartId, now);
+  const slot = await leaseSlot(env.DB, tokenHash, cartId);
   if (!slot) throw new ApiError(503, POOL_BUSY_ERROR, { code: 'POOL_BUSY' });
 
   // 3. Charge allowance atomically; release the slot if the charge loses a race.
@@ -739,6 +745,7 @@ export async function apiBoot(context) {
     signature,
     slotPubkey: slot.state_pubkey,
     stateBase64,
+    poolAvailable: await getPoolAvailable(env.DB),
     player: await buildPlayerView(env, fresh, { ipHash, now: nowSec() }),
   });
 }
@@ -765,13 +772,6 @@ function validateFrame(frame, idx) {
   return { joypadMask, maxInsns, renderPpu };
 }
 
-function validateInsns(value, label) {
-  if (!Number.isInteger(value) || value < 1 || value > 65535) {
-    throw new ApiError(400, `${label} must be an integer in 1..65535.`);
-  }
-  return value;
-}
-
 /** Charge txCount: paid credits first, then remaining free-run txs. */
 async function chargeTxs(db, tokenHash, txCount, now) {
   let res = await db.prepare(
@@ -793,8 +793,8 @@ function outOfCreditsMessage(player) {
 }
 
 /**
- * Update slot run stats + player best score + free-run Game Over transition.
- * Returns { gameOver, freeRunJustEnded }.
+ * Update slot run stats + player best score, and release the cabinet on Game Over
+ * (both free and paid runs). Returns { gameOver, freeRunJustEnded, runBestScore }.
  */
 async function recordTetrisOutcome(env, { slot, player, tokenHash, metrics, signature, now }) {
   const inGameNow = Boolean(metrics.inActiveGameplay);
@@ -802,34 +802,38 @@ async function recordTetrisOutcome(env, { slot, player, tokenHash, metrics, sign
   const seenNow = wasInGame || inGameNow;
   const gameOver = seenNow && Boolean(metrics.isGameOverScreen);
 
-  const nextInGameSeen = seenNow ? 1 : 0;
-  let runBestScore = slot.run_best_score;
-  let runBestLines = slot.run_best_lines;
-  let runBestLevel = slot.run_best_level;
-  let playerBest = null;
+  let runBestScore = slot.run_best_score || 0;
+  let runBestLines = slot.run_best_lines || 0;
+  let runBestLevel = slot.run_best_level || 0;
+  const scoreNow = metrics.score;
 
-  if (seenNow && metrics.score !== null && metrics.score > 0) {
-    if (metrics.score > runBestScore) {
-      runBestScore = metrics.score;
-      runBestLines = metrics.lines;
-      runBestLevel = metrics.level;
-    }
-    if (metrics.score > player.best_score) {
-      playerBest = { score: metrics.score, lines: metrics.lines, level: metrics.level };
-    }
+  if (seenNow && scoreNow !== null && scoreNow > 0 && scoreNow > runBestScore) {
+    runBestScore = scoreNow;
+    runBestLines = metrics.lines;
+    runBestLevel = metrics.level;
   }
 
-  const stmts = [
-    env.DB.prepare(
+  // On the Game Over frame the BCD score may already be cleared; the run's peak still counts.
+  const finalRunScore = gameOver ? Math.max(runBestScore, scoreNow || 0) : runBestScore;
+
+  const stmts = [];
+  if (gameOver) {
+    stmts.push(env.DB.prepare(
+      `UPDATE pool_slots SET leased_by = NULL, cart_id = NULL, lease_expires_at = 0,
+         in_game_seen = 0, run_best_score = 0, run_best_lines = 0, run_best_level = 0, last_tx_sig = ?
+       WHERE slot_id = ? AND leased_by = ?`
+    ).bind(signature, slot.slot_id, tokenHash));
+  } else {
+    stmts.push(env.DB.prepare(
       `UPDATE pool_slots SET in_game_seen = ?, run_best_score = ?, run_best_lines = ?, run_best_level = ?, last_tx_sig = ?
        WHERE slot_id = ? AND leased_by = ?`
-    ).bind(nextInGameSeen, runBestScore, runBestLines, runBestLevel, signature, slot.slot_id, tokenHash),
-  ];
-  if (playerBest) {
+    ).bind(seenNow ? 1 : 0, finalRunScore, runBestLines, runBestLevel, signature, slot.slot_id, tokenHash));
+  }
+  if (seenNow && finalRunScore > player.best_score) {
     stmts.push(env.DB.prepare(
       `UPDATE players SET best_score = ?, best_lines = ?, best_level = ?, best_tx_sig = ?, best_state_pubkey = ?, updated_at = ?
        WHERE token_hash = ? AND best_score < ?`
-    ).bind(playerBest.score, playerBest.lines, playerBest.level, signature, slot.state_pubkey, now, tokenHash, playerBest.score));
+    ).bind(finalRunScore, runBestLines, runBestLevel, signature, slot.state_pubkey, now, tokenHash, finalRunScore));
   }
   const freeRunJustEnded = gameOver && player.free_state === 1;
   if (freeRunJustEnded) {
@@ -837,7 +841,7 @@ async function recordTetrisOutcome(env, { slot, player, tokenHash, metrics, sign
       .bind(now, tokenHash));
   }
   await env.DB.batch(stmts);
-  return { gameOver, freeRunJustEnded };
+  return { gameOver, freeRunJustEnded, runBestScore: finalRunScore };
 }
 
 export async function apiStep(context) {
@@ -853,15 +857,11 @@ export async function apiStep(context) {
   if (!slot || slot.leased_by !== tokenHash) {
     throw new ApiError(409, 'This arcade cabinet is not leased to your session. Boot a cartridge first.');
   }
-  if (slot.lease_expires_at < now) {
-    throw new ApiError(409, 'Your arcade cabinet lease expired. Boot a cartridge to start a new run.');
-  }
 
-  const hasFrames = Array.isArray(body.frames);
-  const hasBurst = Array.isArray(body.signBurst);
-  if (hasFrames === hasBurst) {
-    throw new ApiError(400, 'Provide exactly one of frames (1..16) or signBurst (1..8).');
+  if (!Array.isArray(body.frames) || body.frames.length < 1 || body.frames.length > 16) {
+    throw new ApiError(400, 'frames must contain 1..16 StepFrame instructions.');
   }
+  const frames = body.frames.map((f, i) => validateFrame(f, i));
 
   const config = requireArcadeConfig(env);
   const cartInfo = romForCart(config, slot.cart_id);
@@ -876,226 +876,151 @@ export async function apiStep(context) {
     cuLimit = body.cuLimit;
   }
 
-  let mode;
-  let frames = null;
-  let burst = null;
-  if (hasFrames) {
-    if (body.frames.length < 1 || body.frames.length > 16) {
-      throw new ApiError(400, 'frames must contain 1..16 StepFrame instructions.');
-    }
-    frames = body.frames.map((f, i) => validateFrame(f, i));
-    mode = 'frames';
-  } else {
-    if (body.signBurst.length < 1 || body.signBurst.length > 8) {
-      throw new ApiError(400, 'signBurst must contain 1..8 transactions.');
-    }
-    burst = body.signBurst.map((sp, i) => {
-      if (!sp || typeof sp !== 'object' || Array.isArray(sp)) {
-        throw new ApiError(400, `signBurst[${i}] must be an object.`);
-      }
-      return {
-        ix0Insns: validateInsns(sp.ix0Insns, `signBurst[${i}].ix0Insns`),
-        ix1Insns: validateInsns(sp.ix1Insns, `signBurst[${i}].ix1Insns`),
-      };
-    });
-    mode = 'burst';
-  }
-
-  const txCount = mode === 'frames' ? 1 : burst.length;
-  const charge = await chargeTxs(env.DB, tokenHash, txCount, now);
-  if (!charge) {
-    if (player.free_state === 1 && player.free_txs_used >= FREE_ATTEMPT_MAX_TXS) {
-      await env.DB.prepare('UPDATE players SET free_state = 2, updated_at = ? WHERE token_hash = ? AND free_state = 1 AND free_txs_used >= ?')
-        .bind(now, tokenHash, FREE_ATTEMPT_MAX_TXS).run();
-    }
-    throw new ApiError(402, outOfCreditsMessage(player), { code: 'NEED_TOPUP' });
-  }
-
   const ipHash = await getIpHash(env, request);
-  await env.DB.prepare('UPDATE pool_slots SET lease_expires_at = ? WHERE slot_id = ? AND leased_by = ?')
-    .bind(nowSec() + LEASE_TTL_SEC, slot.slot_id, tokenHash).run();
+  const charge = await chargeTxs(env.DB, tokenHash, 1, now);
+  if (!charge) {
+    if (player.free_state === 1) {
+      await env.DB.prepare('UPDATE players SET free_state = 2, updated_at = ? WHERE token_hash = ? AND free_state = 1')
+        .bind(now, tokenHash).run();
+    }
+    // Out of credits ends the run immediately: vacate the cabinet before returning 402.
+    await releaseSlot(env.DB, slot.slot_id, tokenHash);
+    const fresh = await getPlayer(env.DB, tokenHash);
+    throw new ApiError(402, outOfCreditsMessage(player), {
+      code: 'NEED_TOPUP',
+      extra: {
+        poolAvailable: await getPoolAvailable(env.DB),
+        player: await buildPlayerView(env, fresh || player, { ipHash, now: nowSec() }),
+      },
+    });
+  }
 
   const rpc = new SolanaRpc(config.rpcUrl);
-
-  // -------------------------------------------------------------------------
-  // Mode A: 1 tx carrying 1..16 StepFrame instructions
-  // -------------------------------------------------------------------------
-  if (mode === 'frames') {
-    const ixs = frames.map((f) => stepFrameIx(
-      config.programId, cartInfo.romPubkey, slotPubkey, f.joypadMask, f.maxInsns, f.renderPpu, sponsor.pubkey,
-    ));
-    let signature;
-    try {
-      signature = await rpc.sendAndConfirm(sponsor.kp, ixs, {
-        cuLimit,
-        commitment: 'processed',
-        preflightCommitment: 'processed',
-        timeoutMs: 25000,
-      });
-    } catch (err) {
-      const errMsg = String(err && err.message ? err.message : err);
-      console.error('step tx failed:', errMsg);
-      await refundCharge(env.DB, tokenHash, charge, nowSec());
-      const timedOut = err instanceof TxTimeoutError;
-      const isCuOverflow = /ProgramFailedToComplete|Program failed to complete|exceeded CUs|ComputationalBudgetExceeded/i.test(errMsg);
-      if (isCuOverflow) {
-        throw new ApiError(422, 'Batch exceeded compute budget (ProgramFailedToComplete); credit refunded.', { code: 'CU_OVERFLOW' });
-      }
-      throw new ApiError(timedOut ? 504 : 502, timedOut
-        ? 'Solana confirmation timed out during step; your credit was refunded.'
-        : 'Solana transaction failed during step; your credit was refunded.');
-    }
-
-    let fetched;
-    try {
-      fetched = await fetchStateBase64(rpc, slotPubkey);
-    } catch (err) {
-      console.error('step state fetch failed:', err && err.message ? err.message : err);
-      fetched = { acct: null, stateBase64: null };
-    }
-    if (!fetched.stateBase64) {
-      throw new ApiError(502, 'Transaction landed but the cabinet state was unavailable; retry the step.');
-    }
-    const stateBytes = fromBase64(fetched.stateBase64);
-    if (stateBytes.length < COMPACT_STATE_SIZE) {
-      throw new ApiError(502, 'Cabinet state returned by RPC is malformed.');
-    }
-    let fullState;
-    try {
-      fullState = stateBytes.length >= STATE_SIZE ? stateBytes : unpackStateBytes(stateBytes);
-    } catch {
-      throw new ApiError(502, 'Cabinet state returned by RPC is malformed.');
-    }
-
-    let tetris = null;
-    if (slot.cart_id === 'tetris') {
-      if (fetched.acct.owner !== config.programId) {
-        throw new ApiError(502, 'Cabinet state owner does not match the arcade program.');
-      }
-      const onchainRom = fullState.subarray(OFF_ROM_PUBKEY, OFF_ROM_PUBKEY + 32);
-      let romNonZero = false;
-      for (let i = 0; i < 32; i++) {
-        if (onchainRom[i] !== 0) {
-          romNonZero = true;
-          break;
-        }
-      }
-      if (romNonZero && b58encode(onchainRom) !== config.tetrisRomPubkey) {
-        throw new ApiError(502, 'Cabinet state is pinned to a different ROM than the Tetris cartridge.');
-      }
-
-      const metrics = parseTetrisMetrics(fullState);
-      const outcome = await recordTetrisOutcome(env, {
-        slot, player, tokenHash, metrics, signature, now: nowSec(),
-      });
-      tetris = {
-        score: metrics.score,
-        lines: metrics.lines,
-        level: metrics.level,
-        gameOver: outcome.gameOver,
-        freeRunJustEnded: outcome.freeRunJustEnded,
-      };
-    } else {
-      await env.DB.prepare('UPDATE pool_slots SET last_tx_sig = ? WHERE slot_id = ? AND leased_by = ?')
-        .bind(signature, slot.slot_id, tokenHash).run();
-    }
-
-    const fresh = await getPlayer(env.DB, tokenHash);
-    return jsonResponse({
-      ok: true,
-      signature,
-      stateBase64: fetched.stateBase64,
-      tetris,
-      player: await buildPlayerView(env, fresh, { ipHash, now: nowSec() }),
+  const ixs = frames.map((f) => stepFrameIx(
+    config.programId, cartInfo.romPubkey, slotPubkey, f.joypadMask, f.maxInsns, f.renderPpu, sponsor.pubkey,
+  ));
+  let signature;
+  try {
+    signature = await rpc.sendAndConfirm(sponsor.kp, ixs, {
+      cuLimit,
+      commitment: 'processed',
+      preflightCommitment: 'processed',
+      timeoutMs: 25000,
     });
-  }
-
-  // -------------------------------------------------------------------------
-  // Mode B: 1..8 two-instruction signing transactions broadcast in parallel
-  // -------------------------------------------------------------------------
-  let bh;
-  try {
-    bh = await rpc.getLatestBlockhash('confirmed');
   } catch (err) {
-    console.error('step burst blockhash failed:', err && err.message ? err.message : err);
+    const errMsg = String(err && err.message ? err.message : err);
+    console.error('step tx failed:', errMsg);
     await refundCharge(env.DB, tokenHash, charge, nowSec());
-    throw new ApiError(502, 'Solana RPC unavailable during burst; your credits were refunded.');
-  }
-
-  const signedTxs = [];
-  try {
-    for (const sp of burst) {
-      signedTxs.push(await signLegacyTx(sponsor.kp, bh.blockhash, [
-        setComputeUnitLimitIx(1_400_000),
-        stepFrameIx(config.programId, cartInfo.romPubkey, slotPubkey, 0, sp.ix0Insns, 0, sponsor.pubkey),
-        stepFrameIx(config.programId, cartInfo.romPubkey, slotPubkey, 0, sp.ix1Insns, 0, sponsor.pubkey),
-      ]));
+    const timedOut = err instanceof TxTimeoutError;
+    const isCuOverflow = /ProgramFailedToComplete|Program failed to complete|exceeded CUs|ComputationalBudgetExceeded/i.test(errMsg);
+    if (isCuOverflow) {
+      throw new ApiError(422, 'Batch exceeded compute budget (ProgramFailedToComplete); credit refunded.', { code: 'CU_OVERFLOW' });
     }
-  } catch (err) {
-    console.error('step burst signing failed:', err && err.message ? err.message : err);
-    await refundCharge(env.DB, tokenHash, charge, nowSec());
-    throw new ApiError(500, 'Failed to sign burst transactions; your credits were refunded.');
-  }
-
-  // Broadcast in parallel with an 8ms stagger (tx i waits i*8ms before sending).
-  const sendResults = await Promise.allSettled(signedTxs.map((tx, i) => (
-    sleep(i * 8).then(() => rpc.sendTransaction(tx.b64, { encoding: 'base64', skipPreflight: true }))
-  )));
-  const sentSigs = [];
-  let failedSends = 0;
-  for (const res of sendResults) {
-    if (res.status === 'fulfilled' && typeof res.value === 'string' && res.value.length > 0) {
-      sentSigs.push(res.value);
-    } else {
-      failedSends++;
-    }
-  }
-
-  if (sentSigs.length === 0) {
-    await refundCharge(env.DB, tokenHash, charge, nowSec());
-    throw new ApiError(502, 'Solana RPC failed to broadcast the burst; your credits were refunded.');
-  }
-
-  let confirmErr = null;
-  try {
-    await rpc.confirmSignatures(sentSigs, { commitment: 'processed', timeoutMs: 12000, pollMs: 80 });
-  } catch (err) {
-    confirmErr = err;
-  }
-
-  if (failedSends > 0) {
-    await refundCharge(env.DB, tokenHash, { kind: charge.kind, amount: failedSends }, nowSec());
-    throw new ApiError(502, `Solana RPC failed to broadcast ${failedSends} of ${burst.length} burst transactions; ${failedSends} credit(s) refunded.`);
-  }
-  if (confirmErr) {
-    console.error('step burst confirm failed:', confirmErr && confirmErr.message ? confirmErr.message : confirmErr);
-    const timedOut = confirmErr instanceof TxTimeoutError;
     throw new ApiError(timedOut ? 504 : 502, timedOut
-      ? 'Timed out waiting for burst confirmation.'
-      : 'A burst transaction failed on-chain.');
+      ? 'Solana confirmation timed out during step; your credit was refunded.'
+      : 'Solana transaction failed during step; your credit was refunded.');
   }
 
   let fetched;
   try {
     fetched = await fetchStateBase64(rpc, slotPubkey);
   } catch (err) {
-    console.error('step burst state fetch failed:', err && err.message ? err.message : err);
+    console.error('step state fetch failed:', err && err.message ? err.message : err);
     fetched = { acct: null, stateBase64: null };
   }
   if (!fetched.stateBase64) {
-    throw new ApiError(502, 'Burst landed but the cabinet state was unavailable.');
+    throw new ApiError(502, 'Transaction landed but the cabinet state was unavailable; retry the step.');
+  }
+  const stateBytes = fromBase64(fetched.stateBase64);
+  if (stateBytes.length < COMPACT_STATE_SIZE) {
+    throw new ApiError(502, 'Cabinet state returned by RPC is malformed.');
+  }
+  let fullState;
+  try {
+    fullState = stateBytes.length >= STATE_SIZE ? stateBytes : unpackStateBytes(stateBytes);
+  } catch {
+    throw new ApiError(502, 'Cabinet state returned by RPC is malformed.');
   }
 
-  const lastSig = sentSigs[sentSigs.length - 1];
-  await env.DB.prepare('UPDATE pool_slots SET last_tx_sig = ?, lease_expires_at = ? WHERE slot_id = ? AND leased_by = ?')
-    .bind(lastSig, nowSec() + LEASE_TTL_SEC, slot.slot_id, tokenHash).run();
+  if (fetched.acct.owner !== config.programId) {
+    throw new ApiError(502, 'Cabinet state owner does not match the arcade program.');
+  }
+  const onchainRom = fullState.subarray(OFF_ROM_PUBKEY, OFF_ROM_PUBKEY + 32);
+  let romNonZero = false;
+  for (let i = 0; i < 32; i++) {
+    if (onchainRom[i] !== 0) {
+      romNonZero = true;
+      break;
+    }
+  }
+  if (romNonZero && b58encode(onchainRom) !== config.tetrisRomPubkey) {
+    throw new ApiError(502, 'Cabinet state is pinned to a different ROM than the Tetris cartridge.');
+  }
+
+  const metrics = parseTetrisMetrics(fullState);
+  const outcome = await recordTetrisOutcome(env, {
+    slot, player, tokenHash, metrics, signature, now: nowSec(),
+  });
+  const tetris = {
+    score: metrics.score,
+    lines: metrics.lines,
+    level: metrics.level,
+    gameOver: outcome.gameOver,
+    freeRunJustEnded: outcome.freeRunJustEnded,
+    runBestScore: outcome.runBestScore,
+  };
 
   const fresh = await getPlayer(env.DB, tokenHash);
   return jsonResponse({
     ok: true,
-    signatures: sentSigs,
+    signature,
     stateBase64: fetched.stateBase64,
+    tetris,
+    poolAvailable: await getPoolAvailable(env.DB),
     player: await buildPlayerView(env, fresh, { ipHash, now: nowSec() }),
+  });
+}
+
+// ---------------------------------------------------------------------------
+// POST /api/release
+// ---------------------------------------------------------------------------
+export async function apiRelease(context) {
+  const { env, request } = context;
+  const now = nowSec();
+  const authHeader = request.headers.get('authorization');
+  let token = null;
+  if (authHeader !== null) {
+    token = getBearerToken(request);
+  } else {
+    // navigator.sendBeacon cannot set headers; accept the token from the JSON body instead.
+    const body = await readJsonBody(request);
+    const candidate = typeof body.playerToken === 'string' ? body.playerToken : '';
+    if (TOKEN_RE.test(candidate)) token = candidate;
+  }
+  if (!token) {
+    throw new ApiError(401, 'Missing or invalid player token. Send Authorization: Bearer <32..128 alphanumeric token> or a JSON body with playerToken.');
+  }
+  const tokenHash = await sha256Hex(token);
+  const res = await env.DB.prepare(
+    `UPDATE pool_slots SET leased_by = NULL, cart_id = NULL, lease_expires_at = 0,
+       in_game_seen = 0, run_best_score = 0, run_best_lines = 0, run_best_level = 0
+     WHERE leased_by = ?`
+  ).bind(tokenHash).run();
+  let player = await getPlayer(env.DB, tokenHash);
+  if (!player) {
+    await env.DB
+      .prepare('INSERT OR IGNORE INTO players (token_hash, created_at, updated_at) VALUES (?, ?, ?)')
+      .bind(tokenHash, now, now)
+      .run();
+    player = await getPlayer(env.DB, tokenHash);
+  }
+  if (!player) throw new ApiError(500, 'Could not initialize player record.');
+  const ipHash = await getIpHash(env, request);
+  return jsonResponse({
+    ok: true,
+    released: changesOf(res) > 0,
+    poolAvailable: await getPoolAvailable(env.DB),
+    player: await buildPlayerView(env, player, { ipHash, now: nowSec() }),
   });
 }
 

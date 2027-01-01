@@ -1,15 +1,15 @@
 #!/usr/bin/env node
 /**
  * Provision persistent 8,192 B compact (Zero-RLE) StateAcct pool accounts for the
- * Competes... sponsored Mainnet arcade and print a ready-to-run D1 SQL seed for `pool_slots`.
+ * Compete… sponsored Mainnet arcade and print a ready-to-run D1 SQL seed for `pool_slots`.
  *
  * Env:
  *   RPC_URL                 Solana JSON-RPC URL (required)
- *   PAYER_PATH              Competes... sponsor keypair JSON; funds + owns every pool slot
+ *   PAYER_PATH              Compete… sponsor keypair JSON; funds + owns every pool slot
  *                           (alias: SPONSOR_KEYPAIR_PATH) (required)
  *   PROGRAM_ID              gameboy.so program ID (default: GameBoyCabB2d46jYHJtLF9njCQjzHFNd2KDZzEXBTwv)
  *   TETRIS_ROM              pinned Tetris RomAcct pubkey (default: 5kXQHvdejMopY7P84RjdgZo8VdDCNPxZmCN8EWRqa1bu)
- *   POOL_SIZE               number of slots to provision (default: 6)
+ *   POOL_SIZE               number of slots to provision (default: 5)
  *   SLOT_BYTES              StateAcct size for newly created slots: 8192 (default, compact
  *                           Zero-RLE, ~0.0216 SOL rent) or 22560 (full, ~0.0585 SOL rent).
  *                           Existing accounts of either size are accepted and reused.
@@ -54,7 +54,7 @@ const RPC_URL = (process.env.RPC_URL || '').trim();
 const PAYER_PATH = (process.env.PAYER_PATH || process.env.SPONSOR_KEYPAIR_PATH || '').trim();
 const PROGRAM_ID = (process.env.PROGRAM_ID || DEFAULT_PROGRAM_ID).trim();
 const TETRIS_ROM = (process.env.TETRIS_ROM || process.env.TETRIS_ROM_PUBKEY || DEFAULT_TETRIS_ROM).trim();
-const POOL_SIZE = Number(process.env.POOL_SIZE || '6');
+const POOL_SIZE = Number(process.env.POOL_SIZE || '5');
 const EXPECTED_SPONSOR = (process.env.SPONSOR_PUBKEY || DEFAULT_SPONSOR_PUBKEY).trim();
 const IS_LOCAL = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::|\/|$)/.test(RPC_URL);
 const POOL_DIR = (process.env.POOL_KEYPAIR_DIR || process.env.POOL_DIR || (IS_LOCAL ? path.join(ROOT, '.pool-keypairs') : '')).trim();
@@ -214,7 +214,7 @@ console.log(`Program    : ${programAddr}`);
 console.log(`Tetris ROM : ${tetrisRomAddr}`);
 console.log(`Sponsor    : ${sponsor.address}`);
 console.log(`Pool dir   : ${POOL_DIR} (${POOL_SIZE} slot keypair files)`);
-console.log(`Sponsor is ${sponsor.address === DEFAULT_SPONSOR_PUBKEY ? 'the Competes... sponsor' : 'NOT the Competes... sponsor (local/dev run)'}`);
+console.log(`Sponsor is ${sponsor.address === DEFAULT_SPONSOR_PUBKEY ? 'the Compete… sponsor' : 'NOT the Compete… sponsor (local/dev run)'}`);
 
 const balance = (await rpc.getBalance(sponsor.address, { commitment: 'confirmed' }).send()).value;
 const stateRent = await rpc.getMinimumBalanceForRentExemption(SLOT_BYTES).send();
