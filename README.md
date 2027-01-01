@@ -4,9 +4,9 @@ Hardware wallets routinely ask users to blind-sign multi-instruction Solana tran
 
 Live deployment: Solana mainnet-beta program `GameBoyCabB2d46jYHJtLF9njCQjzHFNd2KDZzEXBTwv`, with the interactive showcase at **https://gameboy.hrmt.cc/**. Deployed ROM accounts (`docs/deployment.json`): the 4-in-1 keyless signer cartridge `docs/roms/signer_multi4.gb` at `7Z2z8t2yrFxNrEB9kvrf1EJJRFT2LxpvDiMghsw7mmro` (slots `v2_pq`, `legacy_multi_danger`, `v0_alt`, and `v1`) and Tetris `docs/roms/gb_tetris.gb` at `5kXQHvdejMopY7P84RjdgZo8VdDCNPxZmCN8EWRqa1bu`.
 
-The exact same unmodified 32 KB `.gb` cartridge boots on original 1989 Game Boy (DMG-01), runs at 8.38 MHz double-speed on Game Boy Color (CGB-001) and ModRetro Chromatic hardware, and executes live on-chain inside the included 22,544 B sBPFv3 Game Boy emulator ([emulator/build/gameboy.so](emulator/build/gameboy.so), supporting 32 KB MBC0 and 64 KB to 512 KB MBC1 cartridges) on unmodified Agave 4.5.0.
+The exact same unmodified 32 KB `.gb` cartridge boots on original 1989 Game Boy (DMG-01), runs at 8.38 MHz double-speed on Game Boy Color (CGB-001) and ModRetro Chromatic hardware, and executes live on-chain inside the included 46,576 B sBPFv3 Game Boy emulator ([emulator/build/gameboy.so](emulator/build/gameboy.so), supporting 32 KB MBC0 and 64 KB to 512 KB MBC1 cartridges) on unmodified Agave 4.5.0. A full keyless V2 PQ Ed25519 signature executes ~17.5M LR35902 instructions (`~16.9M` for RFC 8032 signing plus the 8-round RAM scrub) at `~10.16 CU/insn` = `~178M CU`, streamed across `~170` pipelined 2-ix transactions.
 
-The emulator also models scanline `LY` progression (456 T-cycles/line, 0..153), hardware VBlank interrupt delivery at `LY=144`, and an idle-loop fast-forward detector (repeated branch target with no memory write while interrupts are armed) that skips busy-wait spins straight to VBlank just like `HALT`. A real 32 KB **Tetris (World) (Rev A)** cartridge (`docs/roms/gb_tetris.gb`, CRC `46DF91AD`) runs in the showcase: steady frames cost ~84k CU with PPU render (~11× cheaper than executing the spin loop); on-chain it runs 6 frames per transaction.
+The emulator also models scanline `LY` progression (456 T-cycles/line, 0..153), hardware VBlank interrupt delivery at `LY=144`, and an idle-loop fast-forward detector (repeated branch target with no memory write while interrupts are armed) that skips busy-wait spins straight to VBlank just like `HALT`. A real 32 KB **Tetris (World) (Rev A)** cartridge (`docs/roms/gb_tetris.gb`, CRC `46DF91AD`) runs in the showcase: steady frames cost ~79k CU with PPU render (~11× cheaper than executing the spin loop); on-chain it batches adaptively `2..14` frames per transaction.
 
 ![Live Agave 4.5.0 on-chain Game Boy clear-signer and Ed25519 signing frames](build/lean_gb_signer_showcase.png)
 
@@ -29,13 +29,13 @@ After every signature the Ed25519 signer tail-calls the 83-byte routine at `0x02
 Fitting full clear-signing, 8-bit streaming SHA-512, `GF(2^255 - 19)`, and constant-time Ed25519 inside the minimum 32 KB MBC0 cartridge (zero mapper, zero external RAM) uses four layout optimizations:
 
 - **1 KB quarter-square table (`0x3A00..0x3DFF`):** Replaces slow bit-by-bit 8x8 multiply loops with 256-byte-aligned `floor((a+b)^2/4) - floor(|a-b|^2/4)` lookups.
-- **Comba column-order `fe_mul` + symmetric `fe_sq` + Bernstein 11-mul `fe_inv`:** 256-byte-aligned WRAM operands (`0xC600`, `0xC700`) and HRAM accumulators (`0xFF80..0xFF9F`, with `SP = 0xDFFE`) keep `fe_mul` at ~52k instructions and `fe_sq` at ~29k instructions.
+- **3-level Karatsuba `fe_mul` + 2-level symmetric Karatsuba `fe_sq` + Bernstein 11-mul `fe_inv`:** 256-byte-aligned WRAM operands (`0xC600`, `0xC700`) and HRAM accumulators (`0xFF80..0xFF9F`, with `SP = 0xDFFE`) cut `fe_mul` from ~52k to ~21.1k instructions and `fe_sq` from ~29k to ~14.3k instructions.
 - **12,288 B 16-table radix-16 precomputed comb (`0x5000..0x7FFF`):** Stores 16 x 8 affine multiples `(y+x, y-x, 2dxy)` of `65536^t * B`, computing `[r]B` in 64 constant-time mixed additions and 12 doublings with branchless `fe_cmov`/`fe_cswap` and constant-time bitwise `mod L`.
 - **Single scalar multiplication:** Reuses the embedded wallet public key `A` at `0x3FDC` when hashing `k = SHA-512(R || A || M)`.
 
 32 KB ROM map (`32,768 B`, `0x0143 = 0x80` DMG+GBC dual-mode, `0x0147 = 0x00` MBC0):
 - `0x0160..0x02FF`: 7 formally verified low-ROM subroutines at fixed slots (6 parser/gate routines totaling 239 B, plus the 83 B RAM scrub at `0x02A0..0x02F2`).
-- `0x0300..0x280F`: Main parser, UI, ModRetro hardware init, streaming SHA-512 (`1,729 B`), `GF(2^255-19)` (`1,169 B`), and Ed25519 signer (`9,488 B` total for the main program, leaving `4,592 B` free before `0x3A00`).
+- `0x0300..0x39CD`: Main parser, UI, ModRetro hardware init, streaming SHA-512, `GF(2^255-19)` (3-level Karatsuba `fe_mul` / 2-level symmetric Karatsuba `fe_sq`), and Ed25519 signer (`14,030 B` total for the main program, leaving `50 B` free before `0x3A00`).
 - `0x3A00..0x3DFF`: 1,024 B quarter-square multiplication table.
 - `0x3FB0..0x3FBB`: 4 x 16-bit LE multi-tx slot lengths (`0x3FB0..0x3FB7`) and `M4` magic (`0x3FB8..0x3FB9`).
 - `0x3FBC..0x3FFF`: 32 B seed (`0x3FBC`, all zero in keyless mode), 32 B pubkey (`0x3FDC`), 2 B tx length (`0x3FFE`).
@@ -86,9 +86,9 @@ All 26 proofs live across [LeanGB/Proofs.lean](LeanGB/Proofs.lean), [LeanGB/Proo
 | RAM Scrub | `scrub_rom_bytes_correct` | Executing the exact routine zeroes `0xC600..0xCEFF` and `0xFF80..0xFF9F`, sets `0xC051 = 8`, and leaves all other addresses unchanged | `[propext, Classical.choice, Quot.sound]` |
 | RAM Scrub | `scrub_rom_bytes_noninterference` | States agreeing outside the scrubbed range produce identical final memory after the scrub | `[propext, Classical.choice, Quot.sound]` |
 
-## Historical Test-Validator & Cryptographic Verification Results (Agave 4.5.0)
+## Historical Test-Validator & Cryptographic Verification Results (Agave 4.5.0, 22,544 B ELF era)
 
-The on-chain results below are historical measurements from an ephemeral `solana-test-validator 4.5.0` run against the local `build/signer_*.gb` fixture cartridges, not the current mainnet-beta deployment. Every cryptographic primitive and all 7 fixture cartridges were verified end to end:
+The on-chain results below are historical measurements from an ephemeral `solana-test-validator 4.5.0` run against the local `build/signer_*.gb` fixture cartridges and the earlier `22,544 B` ELF, not the current `46,576 B` mainnet-beta deployment. Every cryptographic primitive and all 7 fixture cartridges were verified end to end:
 - `tests/test_ed25519_tables.py`: `21/21 PASSED` (pure Lean SHA-512, RFC 8032 keypair & signing vectors 1 to 3, 12,288 B comb table generated in `55.6 ms`).
 - `tests/test_sha512.py`: `12/12 PASSED` bit-exact against `hashlib.sha512` across empty, single-block, 111/112/127/128/129 B boundaries, and multi-chunk streaming.
 - `tests/test_field25519.py`: `ALL PASSED` (`310` add/sub/neg, `50` mul, `33` sq, `11` canon, `9` inv, constant-time `fe_cmov` `400` insns and `fe_cswap` `496` insns).
@@ -115,8 +115,8 @@ Generated visual artifacts:
 
 - `LeanGB/SolanaTx.lean`: Pure Lean 4 multi-version parser, instruction classifier, `parseConfigMask`, canonical 1/2/3-byte `decodeCompactU16`, and `ClearSignerState` state machine.
 - `LeanGB/Lr35902.lean`: Sharp LR35902 operational semantics (`CpuState`, `step`, `runFuel`), two-pass ROM builder, and 32 KB `.gb` header/checksum finalizer.
-- `LeanGB/Sha512Rom.lean`: Clean-room 8-bit LR35902 streaming SHA-512 (`1,729 B`).
-- `LeanGB/Field25519Rom.lean`: Clean-room 8-bit `GF(2^255 - 19)` (`1,169 B` + 1 KB quarter-square table).
+- `LeanGB/Sha512Rom.lean`: Clean-room 8-bit LR35902 streaming SHA-512 with unrolled word/shift helpers.
+- `LeanGB/Field25519Rom.lean`: Clean-room 8-bit `GF(2^255 - 19)` (3-level Karatsuba `fe_mul`, 2-level symmetric Karatsuba `fe_sq`, + 1 KB quarter-square table).
 - `LeanGB/Ed25519Tables.lean`: Pure Lean 4 SHA-512, RFC 8032 keypair/signing reference, and 12,288 B 16-table radix-16 comb generator.
 - `LeanGB/Ed25519SignRom.lean`: Clean-room 8-bit LR35902 constant-time RFC 8032 Ed25519 signer.
 - `LeanGB/SignerRom.lean`: Verified low-ROM subroutines, multi-instruction parser, boot and keyless state, 4-button passphrase entry, ModRetro Chromatic hardware init, UI, and `buildSignerRomWithSeed`.
@@ -124,7 +124,7 @@ Generated visual artifacts:
 - `LeanGB/Proofs.lean`, `LeanGB/ProofsByte.lean`, `LeanGB/ProofsCompactU16.lean`, `LeanGB/ProofsTrailing.lean`, `LeanGB/ProofsWipe.lean`: All 26 pure-kernel Lean 4 proofs.
 - `Main.lean`: CLI (`lake exe lean-gb-signer --self-test | (--emit-hex | --emit-bin) [--stateless] [--pass-hex <hex>] [--seed-hex <64-hex>] [--wallet-hex <64-hex>] <in> <out.gb>`).
 - `tests/`: Standalone bit-exact unit suites for `Ed25519Tables`, `Sha512Rom`, `Field25519Rom`, and RFC 8032 `Ed25519SignRom`.
-- `emulator/` and `common/`: Standalone `22,544 B` sBPFv3 Game Boy emulator (`gameboy.so`) supporting 32 KB MBC0 and 64 KB to 512 KB MBC1 cartridges + GBC `KEY1`/`STOP` + scanline `LY`/VBlank IRQ + idle-loop fast-forward, Python reference oracle (`ref_gameboy.py`), and sBPFv3 assembler/simulator.
+- `emulator/` and `common/`: Standalone `46,576 B` sBPFv3 Game Boy emulator (`gameboy.so`) supporting 32 KB MBC0 and 64 KB to 512 KB MBC1 cartridges + GBC `KEY1`/`STOP` + scanline `LY`/VBlank IRQ + idle-loop fast-forward, Python reference oracle (`ref_gameboy.py`), and sBPFv3 assembler/simulator.
 - `docs/roms/signer_multi4.gb`: 32 KB 4-in-1 keyless signer cartridge (slots `v2_pq`, `legacy_multi_danger`, `v0_alt`, and `v1`), deployed on Solana mainnet-beta as a 32 KB RomAcct `7Z2z8t2yrFxNrEB9kvrf1EJJRFT2LxpvDiMghsw7mmro` (`docs/deployment.json`).
 - `docs/roms/gb_tetris.gb`: 32 KB Tetris (World) (Rev A) cartridge (CRC `46DF91AD`) for the showcase; deployed on Solana mainnet-beta as a 32 KB RomAcct `5kXQHvdejMopY7P84RjdgZo8VdDCNPxZmCN8EWRqa1bu` (`docs/deployment.json`).
 

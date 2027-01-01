@@ -1,25 +1,33 @@
 #!/usr/bin/env node
 /**
- * Compact deployment for gameboy.so (sBPFv3) on Solana Devnet or Mainnet.
+ * Compact deployment for gameboy.so (sBPFv3, 46,576 B) on Solana Devnet or Mainnet.
  * Exact rent figures from getMinimumBalanceForRentExemption on mainnet-beta:
- *   - 1x gameboy.so programdata (22,544 B ELF + 45 B header = 22,589 B -> 58,496,275 lamports = 0.058496275 SOL)
+ *   - 1x gameboy.so programdata (46,576 B ELF + 45 B header = 46,621 B -> 120,378,675 lamports = 0.120378675 SOL)
  *   - 1x 36 B program account -> 422,300 lamports = 0.000422300 SOL
  *   - 1x 4-in-1 Signer RomAcct (32,768 B -> 84,707,200 lamports = 0.084707200 SOL)
  *   - 1x Tetris RomAcct (32,768 B -> 84,707,200 lamports = 0.084707200 SOL), uploaded by default (skip with DEPLOY_TETRIS=0)
- *   - temporary write-buffer (22,544 B ELF + 37 B header = 22,581 B -> 58,475,675 lamports = 0.058475675 SOL),
+ *   - temporary write-buffer (46,576 B ELF + 37 B header = 46,613 B -> 120,358,075 lamports = 0.120358075 SOL),
  *     reclaimed when the deploy finishes
- *   Locked total without Tetris: 143,625,775 lamports = 0.143625775 SOL
- *   Locked total with Tetris:    228,332,975 lamports = 0.228332975 SOL
+ *   Locked total without Tetris: 205,508,175 lamports = 0.205508175 SOL
+ *   Locked total with Tetris:    290,215,375 lamports = 0.290215375 SOL
  *   Peak wallet balance needed (locked + write-buffer + ~0.002 SOL fees):
- *     without Tetris: 204,101,450 lamports = 0.204101450 SOL
- *     with Tetris:    288,808,650 lamports = 0.288808650 SOL
+ *     without Tetris: 327,866,250 lamports = 0.327866250 SOL
+ *     with Tetris:    412,573,450 lamports = 0.412573450 SOL
+ *
+ * With PROGRAM_ID set and UPGRADE_PROGRAM != 0 (default), an existing BPFLoaderUpgradeable
+ * program is compared byte-for-byte with SO_PATH; ProgramData is extended first if the ELF
+ * grew, and the program is redeployed only when the ELF differs. Existing 32 KB RomAcct
+ * accounts are delta-updated in place chunk-by-chunk, including zero chunks that must
+ * overwrite non-zero on-chain bytes. Re-running the same deployment is a no-op.
  *
  * Optional env:
  *   CLUSTER              devnet (default) or mainnet-beta
  *   RPC_URL              defaults to https://api.devnet.solana.com for devnet
  *   PUBLIC_RPC           RPC URL written into the deployment JSON (defaults to RPC_URL)
  *   PAYER_PATH           funded deployer keypair JSON (required)
- *   PROGRAM_ID           reuse an already-deployed gameboy.so program ID
+ *   PROGRAM_ID           reuse an already-deployed gameboy.so program ID (extends/upgrades in place)
+ *   UPGRADE_PROGRAM      set to 0 to skip the PROGRAM_ID extend/upgrade check (default: upgrade)
+ *   SO_PATH              ELF path override (default emulator/build/gameboy.so)
  *   DEPLOYMENT_OUT       output JSON path (default docs/deployment.json)
  *   DEPLOY_TETRIS        set to 0 to skip the 32 KB Tetris RomAcct (default: uploaded)
  *   SIGNER_ROM_KEYPAIR   keypair JSON for the 4-in-1 Signer RomAcct (required on mainnet-beta;
@@ -50,7 +58,7 @@ if (!PAYER_PATH) throw new Error('Set PAYER_PATH to a funded keypair JSON');
 
 const SOLANA_BIN = process.env.SOLANA_BIN || `${process.env.HOME}/.local/share/solana/install/active_release/bin/solana`;
 const ROOT = path.resolve(new URL('..', import.meta.url).pathname);
-const SO_PATH = path.join(ROOT, 'emulator', 'build', 'gameboy.so');
+const SO_PATH = process.env.SO_PATH || path.join(ROOT, 'emulator', 'build', 'gameboy.so');
 const DOCS_DIR = path.join(ROOT, 'docs');
 const ROMS_DIR = path.join(DOCS_DIR, 'roms');
 const DEPLOYMENT_OUT = process.env.DEPLOYMENT_OUT || path.join(DOCS_DIR, 'deployment.json');
@@ -257,17 +265,31 @@ async function sendTx(instructions, { cuLimit = 200_000, skipPreflight = false }
   }
 }
 
-async function uploadRomPipelined(progAddr, romSigner, romBytes) {
+async function uploadRomPipelined(progAddr, romSigner, romBytes, existingBytes = null) {
   const chunkSize = 860;
   const chunks = [];
+  const totalChunks = Math.ceil(romBytes.length / chunkSize);
   for (let off = 0; off < romBytes.length; off += chunkSize) {
-    const slice = romBytes.subarray(off, Math.min(romBytes.length, off + chunkSize));
-    if (slice.some((b) => b !== 0)) chunks.push([off, slice]);
+    const end = Math.min(romBytes.length, off + chunkSize);
+    const slice = romBytes.subarray(off, end);
+    if (existingBytes === null) {
+      if (slice.some((b) => b !== 0)) chunks.push([off, slice]);
+    } else if (!Buffer.from(slice).equals(existingBytes.subarray(off, end))) {
+      chunks.push([off, slice]);
+    }
+  }
+  if (chunks.length === 0) {
+    console.log('  0 chunks differ from on-chain ROM (0 upload txs).');
+    return 0;
   }
   const isPublicDevnet = RPC_URL.includes('api.devnet.solana.com');
   const paceMs = isPublicDevnet ? 580 : 60;
   const batchSize = isPublicDevnet ? 5 : 12;
-  console.log(`  uploading ${chunks.length} non-zero chunks (skipped ${Math.ceil(romBytes.length / chunkSize) - chunks.length} zero chunks)...`);
+  if (existingBytes === null) {
+    console.log(`  uploading ${chunks.length} non-zero chunks (skipped ${totalChunks - chunks.length} zero chunks)...`);
+  } else {
+    console.log(`  updating ${chunks.length} changed chunks in-place...`);
+  }
   for (let i = 0; i < chunks.length; i += batchSize) {
     const slice = chunks.slice(i, i + batchSize);
     for (let attempt = 0; attempt < 6; attempt++) {
@@ -302,6 +324,7 @@ async function uploadRomPipelined(progAddr, romSigner, romBytes) {
       }
     }
   }
+  return chunks.length;
 }
 
 async function deployVanityProgram(vanityJsonPath, baseKeypairPath, soBytes) {
@@ -359,6 +382,63 @@ async function main() {
   if (process.env.PROGRAM_ID) {
     progAddr = address(process.env.PROGRAM_ID);
     console.log(`Reusing Program ID: ${progAddr}`);
+    if (process.env.UPGRADE_PROGRAM !== '0') {
+      const progAcct = (await rpc.getAccountInfo(progAddr, { encoding: 'base64', commitment: 'confirmed' }).send()).value;
+      if (progAcct && progAcct.owner === String(BPF_LOADER_UPGRADEABLE)) {
+        const progState = Buffer.from(progAcct.data[0], 'base64');
+        let programDataAddr;
+        if (progState.length >= 36 && progState.readUInt32LE(0) === 2) {
+          programDataAddr = getAddressDecoder().decode(new Uint8Array(progState.subarray(4, 36)));
+        } else {
+          [programDataAddr] = await getProgramDerivedAddress({
+            programAddress: BPF_LOADER_UPGRADEABLE,
+            seeds: [addrEnc.encode(progAddr)],
+          });
+        }
+        const programDataAcct = (await rpc.getAccountInfo(programDataAddr, { encoding: 'base64', commitment: 'confirmed' }).send()).value;
+        if (!programDataAcct) throw new Error(`ProgramData account ${programDataAddr} for ${progAddr} not found`);
+        const programData = Buffer.from(programDataAcct.data[0], 'base64');
+        if (programData.length < 45 || programData.readUInt32LE(0) !== 3) {
+          throw new Error(`Unexpected ProgramData state for ${programDataAddr} (${programData.length} B)`);
+        }
+        const localElf = fs.readFileSync(SO_PATH);
+        const localElfBytes = localElf.length;
+        const alreadyMatches = programData.length >= 45 + localElfBytes
+          && Buffer.compare(programData.subarray(45, 45 + localElfBytes), localElf) === 0
+          && programData.subarray(45 + localElfBytes).every((b) => b === 0);
+        if (alreadyMatches) {
+          console.log(`Program ${progAddr} already matches ${SO_PATH} (${localElfBytes} B) — skipping redeploy.`);
+        } else {
+          if (programData.length < 45 + localElfBytes) {
+            const extraBytes = (45 + localElfBytes) - programData.length;
+            const simd0685 = (await rpc.getAccountInfo(address('646WmqJeuJ8HTPyt7dZ6nVsYPGm2ZtF7gC6K9WWdFtMY'), { encoding: 'base64', commitment: 'confirmed' }).send()).value;
+            const simd0685Active = Boolean(simd0685?.data?.[0] && Buffer.from(simd0685.data[0], 'base64')[0] === 1);
+            if (simd0685Active) {
+              console.log(`SIMD-0685 active -> ProgramData auto-resizes by +${extraBytes} bytes during deploy.`);
+            } else {
+              console.log(`Extending ${progAddr} ProgramData by ${extraBytes} bytes (${programData.length} -> ${45 + localElfBytes} B)...`);
+              execFileSync(SOLANA_BIN, [
+                'program', 'extend', String(progAddr), String(extraBytes),
+                '--url', RPC_URL,
+                '--keypair', PAYER_PATH,
+                '--commitment', 'confirmed',
+              ], { encoding: 'utf8' });
+            }
+          }
+          console.log(`Upgrading ${progAddr} -> ${SO_PATH} (${localElfBytes} B)...`);
+          execFileSync(SOLANA_BIN, [
+            'program', 'deploy', SO_PATH,
+            '--program-id', String(progAddr),
+            '--upgrade-authority', PAYER_PATH,
+            '--url', RPC_URL,
+            '--keypair', PAYER_PATH,
+            '--commitment', 'confirmed',
+            '--output', 'json',
+          ], { encoding: 'utf8' });
+          await sleep(1500);
+        }
+      }
+    }
   } else if (process.env.VANITY_PROGRAM_JSON) {
     if (!process.env.VANITY_BASE_KEYPAIR) throw new Error('Set VANITY_BASE_KEYPAIR with VANITY_PROGRAM_JSON');
     progAddr = await deployVanityProgram(process.env.VANITY_PROGRAM_JSON, process.env.VANITY_BASE_KEYPAIR, soBytes);
@@ -408,19 +488,44 @@ async function main() {
     };
   }
 
-  // 1. Upload 1x 32 KB 4-in-1 Signer RomAcct (holds V2 PQ, Legacy 3-ix, V0+ALT, V1)
+  async function ensureRomUploaded(label, romKp, romBytes, expectedSha) {
+    const acct = (await rpc.getAccountInfo(romKp.address, { encoding: 'base64', commitment: 'confirmed' }).send()).value;
+    let uploadTxs = 0;
+    if (!acct) {
+      const rent = await rpc.getMinimumBalanceForRentExemption(BigInt(romBytes.length)).send();
+      console.log(`Uploading ${label} (${romBytes.length} B, ${(Number(rent) / 1e9).toFixed(4)} SOL -> ${romKp.address})...`);
+      await sendTx([createAccountIx(payer, romKp, rent, romBytes.length, progAddr)], { cuLimit: 100_000 });
+      uploadTxs = await uploadRomPipelined(progAddr, romKp, romBytes, null);
+    } else {
+      if (acct.owner !== String(progAddr)) {
+        throw new Error(`${label} account ${romKp.address} is owned by ${acct.owner}, expected ${progAddr}`);
+      }
+      const existingBytes = Buffer.from(acct.data[0], 'base64');
+      if (existingBytes.length !== romBytes.length) {
+        throw new Error(`${label} account ${romKp.address} is ${existingBytes.length} B on-chain, expected ${romBytes.length} B`);
+      }
+      const existingSha = crypto.createHash('sha256').update(existingBytes).digest('hex');
+      if (existingSha === expectedSha) {
+        console.log(`  [ROM UP-TO-DATE] ${label} (${romKp.address}) sha256=${expectedSha.slice(0, 12)}… (0 upload txs)`);
+      } else {
+        console.log(`  Updating existing ${label} in-place (${romKp.address})...`);
+        uploadTxs = await uploadRomPipelined(progAddr, romKp, romBytes, existingBytes);
+      }
+    }
+    const onChain = Buffer.from((await rpc.getAccountInfo(romKp.address, { encoding: 'base64', commitment: 'confirmed' }).send()).value.data[0], 'base64');
+    const onChainSha = crypto.createHash('sha256').update(onChain).digest('hex');
+    if (onChainSha !== expectedSha) {
+      throw new Error(`${label} sha256 mismatch on-chain: ${onChainSha} !== ${expectedSha}`);
+    }
+    console.log(`  [ROM SYNCED] ${label} (${romKp.address}) uploadTxs=${uploadTxs} sha256=${expectedSha.slice(0, 12)}…`);
+    return { uploadTxs, onChainBytes: onChain };
+  }
+
+  // 1. Upload or in-place update 1x 32 KB 4-in-1 Signer RomAcct (holds V2 PQ, Legacy 3-ix, V0+ALT, V1)
   const multiBytes = new Uint8Array(fs.readFileSync(path.join(ROMS_DIR, 'signer_multi4.gb')));
   const multiSha = crypto.createHash('sha256').update(multiBytes).digest('hex');
   const signerRomKp = await loadOrGenerateSigner(process.env.SIGNER_ROM_KEYPAIR, 'SIGNER_ROM_KEYPAIR');
-  const signerRent = await rpc.getMinimumBalanceForRentExemption(BigInt(multiBytes.length)).send();
-  console.log(`Uploading 4-in-1 Signer ROM (${multiBytes.length} B, ${(Number(signerRent) / 1e9).toFixed(4)} SOL -> ${signerRomKp.address})...`);
-  await sendTx([createAccountIx(payer, signerRomKp, signerRent, multiBytes.length, progAddr)], { cuLimit: 100_000 });
-  await uploadRomPipelined(progAddr, signerRomKp, multiBytes);
-
-  const onChainMulti = Buffer.from((await rpc.getAccountInfo(signerRomKp.address, { encoding: 'base64', commitment: 'confirmed' }).send()).value.data[0], 'base64');
-  if (crypto.createHash('sha256').update(onChainMulti).digest('hex') !== multiSha) {
-    throw new Error('4-in-1 Signer ROM sha256 mismatch on-chain!');
-  }
+  await ensureRomUploaded('4-in-1 Signer ROM', signerRomKp, multiBytes, multiSha);
 
   const romsOut = {};
   for (const s of SIGNER_SLOTS) {
@@ -443,20 +548,12 @@ async function main() {
     };
   }
 
-  // 2. Optionally upload 1x 32 KB Tetris (World) (Rev A) RomAcct — busy-wait VBlank IRQ game
+  // 2. Optionally upload or in-place update 1x 32 KB Tetris (World) (Rev A) RomAcct — busy-wait VBlank IRQ game
   if (deployTetris) {
     const tetBytes = new Uint8Array(fs.readFileSync(path.join(ROMS_DIR, 'gb_tetris.gb')));
     const tetSha = crypto.createHash('sha256').update(tetBytes).digest('hex');
     const tetRomKp = await loadOrGenerateSigner(process.env.TETRIS_ROM_KEYPAIR, 'TETRIS_ROM_KEYPAIR');
-    const tetRent = await rpc.getMinimumBalanceForRentExemption(BigInt(tetBytes.length)).send();
-    console.log(`Uploading 32 KB Tetris ROM (${tetBytes.length} B, ${(Number(tetRent) / 1e9).toFixed(4)} SOL -> ${tetRomKp.address})...`);
-    await sendTx([createAccountIx(payer, tetRomKp, tetRent, tetBytes.length, progAddr)], { cuLimit: 100_000 });
-    await uploadRomPipelined(progAddr, tetRomKp, tetBytes);
-
-    const onChainTet = Buffer.from((await rpc.getAccountInfo(tetRomKp.address, { encoding: 'base64', commitment: 'confirmed' }).send()).value.data[0], 'base64');
-    if (crypto.createHash('sha256').update(onChainTet).digest('hex') !== tetSha) {
-      throw new Error('Tetris 32 KB ROM sha256 mismatch on-chain!');
-    }
+    await ensureRomUploaded('32 KB Tetris ROM', tetRomKp, tetBytes, tetSha);
 
     const { bootCu: tetBootCu } = await simulateBoot(tetRomKp.address, 0, 'tetris 32KB');
     console.log(`  [LIVE OK] tetris (32 KB)         | ${tetRomKp.address} | sim CU=${tetBootCu.toLocaleString()} | sha256 OK`);
