@@ -266,11 +266,11 @@ const SPECS = {
 // ---------------------------------------------------------------------------
 // Texture painting: shell color + preserved gold pins & bronze screw + sticker
 // ---------------------------------------------------------------------------
-function paintTexture(originalImage, spec) {
+function paintTexture(originalImage, spec, aoImage, normalImage) {
   const canvas = document.createElement('canvas');
   canvas.width = TEX_SIZE;
   canvas.height = TEX_SIZE;
-  const g = canvas.getContext('2d');
+  const g = canvas.getContext('2d', { willReadFrequently: true });
 
   g.fillStyle = spec.shell;
   g.fillRect(0, 0, TEX_SIZE, TEX_SIZE);
@@ -314,10 +314,129 @@ function paintTexture(originalImage, spec) {
       }
     }
   }
+  // Multiply the moulded crevice/seam ambient-occlusion map and normal-map seam edges into the
+  // painted shell so the back cover, battery seam, screw recesses and ridges read as dark lines
+  // instead of a flat slab.
+  if (aoImage || normalImage) {
+    const ac = document.createElement('canvas');
+    ac.width = 512;
+    ac.height = 512;
+    const ag = ac.getContext('2d', { willReadFrequently: true });
+    let ad = null;
+    if (aoImage) {
+      ag.drawImage(aoImage, 0, 0, 512, 512);
+      ad = ag.getImageData(0, 0, 512, 512).data;
+    }
+    let nd = null;
+    if (normalImage) {
+      const nc = document.createElement('canvas');
+      nc.width = 512;
+      nc.height = 512;
+      const ng = nc.getContext('2d', { willReadFrequently: true });
+      ng.drawImage(normalImage, 0, 0, 512, 512);
+      nd = ng.getImageData(0, 0, 512, 512).data;
+    }
+    for (let y = 0; y < 512; y++) {
+      for (let x = 0; x < 512; x++) {
+        const o = (y * 512 + x) * 4;
+        let factor = 1;
+        if (ad) {
+          const ao = ad[o] / 255; // R channel = occlusion
+          if (ao < 0.985) factor *= 0.28 + 0.72 * Math.pow(ao, 2.3);
+        }
+        if (nd) {
+          // Flat tangent-space normal is (128,128); deflections mark molded seams, cover edges,
+          // screw wells and the ridged grip. Strong deflections become dark crevice lines;
+          // gentle slopes keep a light shading hint instead of going muddy.
+          const nx = nd[o] - 128;
+          const ny = nd[o + 1] - 128;
+          const dev = Math.sqrt(nx * nx + ny * ny);
+          if (dev > 10) {
+            const strong = Math.max(0.2, 1 - ((dev - 10) / 110) * 0.85);
+            const gentle = 1 - Math.min(0.22, (dev - 10) / 400);
+            factor *= Math.min(strong, gentle);
+          }
+        }
+        if (factor >= 0.995) continue;
+        for (let dy = 0; dy < 2; dy++) {
+          for (let dx = 0; dx < 2; dx++) {
+            const oo = ((y * 2 + dy) * TEX_SIZE + (x * 2 + dx)) * 4;
+            out.data[oo] = Math.round(out.data[oo] * factor);
+            out.data[oo + 1] = Math.round(out.data[oo + 1] * factor);
+            out.data[oo + 2] = Math.round(out.data[oo + 2] * factor);
+          }
+        }
+      }
+    }
+  }
   g.putImageData(out, 0, 0);
+
+  // Back shell: explicit battery-cover door, seam lines, screw wells and grip grooves drawn in
+  // the cartridge's back-face UV quadrant (0..512). Coordinates align with the GLB normal map.
+  drawBackShellDetails(g);
 
   drawSticker(g, spec);
   return canvas;
+}
+
+function drawBackShellDetails(g) {
+  const line = (x0, y0, x1, y1, a = 0.5, w = 3) => {
+    g.strokeStyle = `rgba(0,0,0,${a})`;
+    g.lineWidth = w;
+    g.lineCap = 'round';
+    g.beginPath();
+    g.moveTo(x0, y0);
+    g.lineTo(x1, y1);
+    g.stroke();
+  };
+
+  // Horizontal parting seam under the top lip.
+  line(26, 22, 486, 22, 0.42, 4);
+  // Side shell seams above the cover.
+  line(122, 24, 122, 100, 0.28, 2.5);
+  line(392, 24, 392, 100, 0.28, 2.5);
+
+  // Battery cover door: full-width recessed panel with a dark seam, inner highlight and thumb notch.
+  g.fillStyle = 'rgba(0,0,0,0.06)';
+  rr(g, 122, 100, 268, 324, 12);
+  g.fill();
+  g.strokeStyle = 'rgba(0,0,0,0.6)';
+  g.lineWidth = 4.5;
+  rr(g, 122, 100, 268, 324, 12);
+  g.stroke();
+  g.strokeStyle = 'rgba(255,255,255,0.20)';
+  g.lineWidth = 2;
+  rr(g, 129, 107, 254, 310, 9);
+  g.stroke();
+
+  // Thumb notch at the bottom edge of the cover.
+  g.fillStyle = 'rgba(0,0,0,0.55)';
+  rr(g, 236, 409, 28, 18, 6);
+  g.fill();
+
+  // Screw well + central circular moulding.
+  g.strokeStyle = 'rgba(0,0,0,0.62)';
+  g.lineWidth = 4;
+  g.beginPath(); g.arc(250, 155, 15, 0, Math.PI * 2); g.stroke();
+  g.fillStyle = 'rgba(0,0,0,0.35)';
+  g.beginPath(); g.arc(250, 155, 10, 0, Math.PI * 2); g.fill();
+  g.strokeStyle = 'rgba(0,0,0,0.34)';
+  g.lineWidth = 3;
+  g.beginPath(); g.arc(250, 248, 17, 0, Math.PI * 2); g.stroke();
+
+  // Grip ridges near the cartridge bottom.
+  for (let i = 0; i < 5; i++) {
+    const y = 430 + i * 16;
+    line(24, y, 488, y, 0.44, 4);
+    line(24, y + 6, 488, y + 6, 0.16, 2);
+  }
+
+  // Front shell: recessed label window seam.
+  g.strokeStyle = 'rgba(0,0,0,0.45)';
+  g.lineWidth = 4;
+  const p = 10;
+  rr(g, STICKER.x - p, STICKER.y - p, STICKER.w + p * 2, STICKER.h + p * 2, 8);
+  g.stroke();
 }
 
 // ---------------------------------------------------------------------------
@@ -341,8 +460,10 @@ async function loadCartridgeBase() {
       root.traverse((obj) => { if (obj.isMesh && !mesh) mesh = obj; });
       const material = mesh && !Array.isArray(mesh.material) ? mesh.material : null;
       const image = material && material.map ? material.map.image : null;
+      const aoImage = material && material.aoMap ? material.aoMap.image : null;
+      const normalImage = material && material.normalMap ? material.normalMap.image : null;
       if (!mesh || !material || !image) throw new Error('cartridge.glb missing baseColor texture');
-      cartridgeBase = { root, center, size, material, image };
+      cartridgeBase = { root, center, size, material, image, aoImage, normalImage };
       return cartridgeBase;
     })().catch((err) => {
       cartridgeBasePromise = null;
@@ -370,7 +491,7 @@ export async function createCartridgeObject(cartId) {
   }
   const base = await loadCartridgeBase();
 
-  const texCanvas = paintTexture(base.image, spec);
+  const texCanvas = paintTexture(base.image, spec, base.aoImage, base.normalImage);
   const texture = new THREE.CanvasTexture(texCanvas);
   texture.flipY = false;
   texture.colorSpace = THREE.SRGBColorSpace;
@@ -383,15 +504,17 @@ export async function createCartridgeObject(cartId) {
   if (!mesh) throw new Error('cartridge.glb clone missing mesh');
   const material = base.material.clone();
   material.map = texture;
-  // Paint the whole shell cleanly in its cartridge color: drop the baked AO/metal maps that
-  // leave dark lines on the back and sides, keeping only subtle normal shading for the ridges.
-  material.aoMap = null;
+  // Keep the moulded normal map (back cover seam, battery recess, screw wells, ridges) and
+  // occlusion map, but drop the metallic/roughness map so the tinted shell stays matte.
+  material.aoMap = base.material.aoMap;
+  material.aoMapIntensity = 0.85;
+  material.normalMap = base.material.normalMap;
+  if (material.normalScale) material.normalScale.set(0.85, 0.85);
   material.metalnessMap = null;
   material.roughnessMap = null;
-  material.metalness = 0.04;
-  material.roughness = 0.62;
-  if (material.normalScale) material.normalScale.set(0.55, 0.55);
-  material.envMapIntensity = 0.85;
+  material.metalness = 0.05;
+  material.roughness = 0.56;
+  material.envMapIntensity = 0.9;
   material.needsUpdate = true;
   mesh.material = material;
 
@@ -529,7 +652,9 @@ export async function renderCartridgeArt() {
 
     const out = {};
     for (const [id, spec] of Object.entries(SPECS)) {
-      const texCanvas = paintTexture(originalImage, spec);
+      const aoImage = material.aoMap ? material.aoMap.image : null;
+      const normalImage = material.normalMap ? material.normalMap.image : null;
+      const texCanvas = paintTexture(originalImage, spec, aoImage, normalImage);
       const tex = new THREE.CanvasTexture(texCanvas);
       tex.flipY = false;
       tex.colorSpace = THREE.SRGBColorSpace;

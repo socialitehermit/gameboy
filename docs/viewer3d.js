@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
-import { preloadCartridgeModel, createCartridgeObject } from './cartridge_art.js?v=3';
+import { preloadCartridgeModel, createCartridgeObject } from './cartridge_art.js?v=5';
 
 // Single official ModRetro Chromatic "Cloud" colorway (satin white magnesium + lavender-violet A/B + charcoal controls)
 const SHELL_WHITE = '#F5F6F9';
@@ -385,6 +385,150 @@ function buildFaceplateDecalMesh() {
   return mesh;
 }
 
+function rr(g, x, y, w, h, r) {
+  g.beginPath();
+  g.moveTo(x + r, y);
+  g.arcTo(x + w, y, x + w, y + h, r);
+  g.arcTo(x + w, y + h, x, y + h, r);
+  g.arcTo(x, y + h, x, y, r);
+  g.arcTo(x, y, x + w, y, r);
+  g.closePath();
+}
+
+/** Build the back-shell detail decal: battery cover seam, screw wells, cartridge bay shadow, ports. */
+function buildBackDecalMesh() {
+  const W = 1.1579;
+  const H = 2.0;
+  const pxW = 1158;
+  const pxH = 2000;
+  const c = document.createElement('canvas');
+  c.width = pxW;
+  c.height = pxH;
+  const g = c.getContext('2d');
+  g.clearRect(0, 0, pxW, pxH);
+  const mx = (x) => (x + W / 2) * (pxW / W);
+  const my = (y) => (H / 2 - y) * (pxH / H);
+  // Canvas units are 1000 px per model unit vertically; scale stroke widths accordingly.
+  const u = (v) => v * 1000;
+
+  // Cartridge bay cutout: leave the opening clear, draw dark gap/shadow around the cartridge.
+  g.save();
+  const bayHalfW = 0.385;
+  const bayBottomY = 0.145;
+  // Soft contact shadow under the cartridge's bottom lip.
+  const shadow = g.createLinearGradient(0, my(bayBottomY), 0, my(bayBottomY - 0.10));
+  shadow.addColorStop(0, 'rgba(18,20,28,0.62)');
+  shadow.addColorStop(0.5, 'rgba(18,20,28,0.26)');
+  shadow.addColorStop(1, 'rgba(18,20,28,0)');
+  g.fillStyle = shadow;
+  g.fillRect(mx(-bayHalfW - 0.005), my(bayBottomY), u(bayHalfW * 2 + 0.01), u(0.10));
+  // Dark inner rim along the bay sides.
+  g.fillStyle = 'rgba(20,22,30,0.55)';
+  g.fillRect(mx(-bayHalfW - 0.022), my(1.0), u(0.022), u(1.0 - bayBottomY));
+  g.fillRect(mx(bayHalfW), my(1.0), u(0.022), u(1.0 - bayBottomY));
+  g.fillStyle = 'rgba(20,22,30,0.30)';
+  g.fillRect(mx(-bayHalfW - 0.042), my(1.0), u(0.018), u(1.0 - bayBottomY - 0.08));
+  g.fillRect(mx(bayHalfW + 0.024), my(1.0), u(0.018), u(1.0 - bayBottomY - 0.08));
+  g.restore();
+
+  // Battery cover panel seam (lower back).
+  const bx0 = -0.43, bx1 = 0.43, by0 = -0.84, by1 = -0.06;
+  const coverPath = () => {
+    const r = 0.055;
+    g.beginPath();
+    g.moveTo(mx(bx0 + r), my(by1));
+    g.arcTo(mx(bx1), my(by1), mx(bx1), my(by1 - r), u(r));
+    g.lineTo(mx(bx1), my(by0 + r));
+    g.arcTo(mx(bx1), my(by0), mx(bx1 - r), my(by0), u(r));
+    g.lineTo(mx(bx0 + r), my(by0));
+    g.arcTo(mx(bx0), my(by0), mx(bx0), my(by0 + r), u(r));
+    g.lineTo(mx(bx0), my(by1 - r));
+    g.arcTo(mx(bx0), my(by1), mx(bx0 + r), my(by1), u(r));
+    g.closePath();
+  };
+  g.fillStyle = 'rgba(28,32,42,0.045)';
+  coverPath(); g.fill();
+  g.strokeStyle = 'rgba(26,30,40,0.42)';
+  g.lineWidth = u(0.0045);
+  coverPath(); g.stroke();
+  g.strokeStyle = 'rgba(255,255,255,0.55)';
+  g.lineWidth = u(0.002);
+  const inner = () => {
+    const r = 0.05, d = 0.01;
+    g.beginPath();
+    g.moveTo(mx(bx0 + r), my(by1 - d));
+    g.arcTo(mx(bx1 - d), my(by1 - d), mx(bx1 - d), my(by1 - r), u(r));
+    g.lineTo(mx(bx1 - d), my(by0 + r));
+    g.arcTo(mx(bx1 - d), my(by0 + d), mx(bx1 - r), my(by0 + d), u(r));
+    g.lineTo(mx(bx0 + r), my(by0 + d));
+    g.arcTo(mx(bx0 + d), my(by0 + d), mx(bx0 + d), my(by0 + r), u(r));
+    g.lineTo(mx(bx0 + d), my(by1 - r));
+    g.arcTo(mx(bx0 + d), my(by1 - d), mx(bx0 + r), my(by1 - d), u(r));
+    g.closePath();
+  };
+  inner(); g.stroke();
+
+  // Cover pull notch along the bottom edge.
+  g.fillStyle = 'rgba(26,30,40,0.42)';
+  g.beginPath();
+  g.arc(mx(0), my(by0), u(0.045), 0, Math.PI);
+  g.fill();
+
+  // Recessed screw wells (dark rings + Phillips cross) — aligns with the shell's screw posts.
+  const screw = (x, y) => {
+    g.fillStyle = 'rgba(20,23,32,0.88)';
+    g.beginPath(); g.arc(mx(x), my(y), u(0.027), 0, Math.PI * 2); g.fill();
+    g.fillStyle = 'rgba(120,126,140,0.55)';
+    g.beginPath(); g.arc(mx(x), my(y), u(0.017), 0, Math.PI * 2); g.fill();
+    g.strokeStyle = 'rgba(14,16,22,0.95)';
+    g.lineWidth = u(0.006);
+    g.beginPath();
+    g.moveTo(mx(x - 0.011), my(y)); g.lineTo(mx(x + 0.011), my(y));
+    g.moveTo(mx(x), my(y - 0.011)); g.lineTo(mx(x), my(y + 0.011));
+    g.stroke();
+  };
+  screw(-0.437, -0.735);
+  screw(0.437, -0.735);
+  screw(-0.437, 0.315);
+  screw(0.437, 0.315);
+
+  // Bottom-edge recess: USB-C port slot + two small rubber pads.
+  g.fillStyle = 'rgba(18,20,28,0.85)';
+  rr(g, mx(-0.095), my(-0.975), u(0.19), u(0.036), u(0.018));
+  g.fill();
+  g.fillStyle = 'rgba(20,22,30,0.55)';
+  g.fillRect(mx(-0.30), my(-0.985), u(0.055), u(0.014));
+  g.fillRect(mx(0.245), my(-0.985), u(0.055), u(0.014));
+
+  // Subtle embossed wordmark on the battery door.
+  g.fillStyle = 'rgba(28,32,42,0.20)';
+  g.font = '700 30px "Space Grotesk", sans-serif';
+  g.textAlign = 'center';
+  g.textBaseline = 'middle';
+  g.fillText('M O D R E T R O', mx(0), my(-0.60));
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 8;
+  tex.needsUpdate = true;
+
+  const geo = new THREE.PlaneGeometry(W, H);
+  const mat = new THREE.MeshStandardMaterial({
+    map: tex,
+    transparent: true,
+    depthWrite: false,
+    roughness: 0.55,
+    metalness: 0.02,
+    polygonOffset: true,
+    polygonOffsetFactor: -2,
+  });
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.name = 'ModRetroBackDecal';
+  mesh.rotation.y = Math.PI;
+  mesh.position.set(0, 0, -0.2162);
+  return mesh;
+}
+
 function disposeObjectTree(root) {
   const geometries = new Set();
   const materials = new Set();
@@ -657,6 +801,8 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
 
     // Add crisp front faceplate decal (CHROMATIC + lavender bars + A/B/SELECT/START + corner stripes)
     modelRoot.add(buildFaceplateDecalMesh());
+    // Back shell details: battery cover seam, screws, cartridge bay shadow and ports
+    modelRoot.add(buildBackDecalMesh());
 
     // Unlit, untonemapped IPS LCD texture seated cleanly inside the sapphire lens
     const lcdMaterial = new THREE.MeshBasicMaterial({ map: canvasTexture, toneMapped: false });
