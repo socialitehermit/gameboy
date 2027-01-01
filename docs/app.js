@@ -1352,12 +1352,8 @@ function makeCartButton(cart, variant) {
   btn.dataset.mode = cart.mode || '';
   btn.setAttribute('aria-label', cart.fullTitle);
   const tagHtml = cart.tag ? `<span class="tag ${cart.tagCls}">${cart.tag}</span>` : '';
-  const demoBadge = cart.mode !== 'game'
-    ? `<span class="cart-demo-caption" title="Simulated demo fixture — public test keys, not a real transaction">SIMULATED</span>`
-    : '';
   btn.innerHTML =
     `<span class="cart-art-wrap"><img class="cart-art" src="assets/carts/${cart.id}.webp?v=4" alt="" width="440" height="520" decoding="async" /></span>` +
-    demoBadge +
     `<span class="cart-meta"><span class="cart-title">${cart.title}${tagHtml}</span></span>`;
   btn.addEventListener('click', () => selectCartridge(cart, btn));
   return btn;

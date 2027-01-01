@@ -199,26 +199,6 @@ a:hover { color: var(--aqua-lo); }
   justify-content: center;
 }
 
-/* Plain white SIMULATED caption for the four transaction demo cartridges */
-.cart-demo-caption {
-  display: block;
-  margin: -4px 0 -2px;
-  padding: 0;
-  border: 0;
-  border-radius: 0;
-  background: none;
-  box-shadow: none;
-  font-family: var(--font-sans);
-  font-size: 0.83rem;
-  font-weight: 500;
-  letter-spacing: -0.012em;
-  line-height: 1.45;
-  color: #ffffff;
-  text-transform: uppercase;
-  white-space: nowrap;
-  pointer-events: none;
-}
-
 .cart-art {
   width: 122px;
   height: auto;
