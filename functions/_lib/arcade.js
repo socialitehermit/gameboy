@@ -694,7 +694,7 @@ async function fetchStateBase64(rpc, slotPubkey, attempts = 3) {
   return { acct: null, stateBase64: null };
 }
 
-async function sendAndConfirmPreSigned(rpc, signedTx, { skipPreflight = true, timeoutMs = 25000 } = {}) {
+async function sendAndConfirmPreSigned(rpc, signedTx, { skipPreflight = true, timeoutMs = 25000, pollMs = 60 } = {}) {
   const okSet = new Set(['processed', 'confirmed', 'finalized']);
   try {
     await rpc.sendTransaction(signedTx.b64, { skipPreflight, preflightCommitment: 'processed' });
@@ -716,7 +716,7 @@ async function sendAndConfirmPreSigned(rpc, signedTx, { skipPreflight = true, ti
       lastSend = Date.now();
       rpc.sendTransaction(signedTx.b64, { skipPreflight: true }).catch(() => {});
     }
-    await sleep(60);
+    await sleep(pollMs);
   }
   throw new TxTimeoutError(sig);
 }
@@ -734,6 +734,7 @@ async function executeOrderedTxBatches(rpc, sponsorKp, batchIxArrays, {
   skipPreflight = true,
   jitoBundleUrls = [],
   timeoutMs = 25000,
+  pollMs = 60,
   beforeSendSigned = null,
 } = {}) {
   if (batchIxArrays.length >= 2 && Array.isArray(jitoBundleUrls) && jitoBundleUrls.length > 0) {
@@ -782,13 +783,13 @@ async function executeOrderedTxBatches(rpc, sponsorKp, batchIxArrays, {
             allDone = true;
             break;
           }
-          await sleep(50);
+          await sleep(pollMs);
         }
         if (allDone) return { confirmedSigs: sigs };
         if (everSawAny) {
           // Some txs already landed: keep polling instead of re-sending conflicting txs.
           while (Date.now() - pollStart < timeoutMs) {
-            await sleep(50);
+            await sleep(pollMs);
             const statuses = await rpc.getSignatureStatuses(sigs);
             let all = true;
             for (let i = 0; i < sigs.length; i++) {
@@ -809,7 +810,7 @@ async function executeOrderedTxBatches(rpc, sponsorKp, batchIxArrays, {
         const confirmedSigs = [];
         for (let i = 0; i < signed.length; i++) {
           try {
-            const sig = await sendAndConfirmPreSigned(rpc, signed[i], { skipPreflight, timeoutMs });
+            const sig = await sendAndConfirmPreSigned(rpc, signed[i], { skipPreflight, timeoutMs, pollMs });
             confirmedSigs.push(sig);
           } catch (err) {
             if (err && typeof err === 'object') err.confirmedSigs = confirmedSigs;
@@ -834,7 +835,7 @@ async function executeOrderedTxBatches(rpc, sponsorKp, batchIxArrays, {
     const confirmedSigs = [];
     for (let i = 0; i < signed.length; i++) {
       try {
-        const sig = await sendAndConfirmPreSigned(rpc, signed[i], { skipPreflight, timeoutMs });
+        const sig = await sendAndConfirmPreSigned(rpc, signed[i], { skipPreflight, timeoutMs, pollMs });
         confirmedSigs.push(sig);
       } catch (err) {
         if (err && typeof err === 'object') err.confirmedSigs = confirmedSigs;
@@ -906,6 +907,7 @@ export async function prewarmSlotToTitleScreen(env, { slotId, statePubkey }) {
           skipPreflight: true,
           jitoBundleUrls: config.jitoBundleUrls,
           timeoutMs: 20000,
+          pollMs: 260,
           beforeSendSigned: async (lastSig) => {
             const guard = await env.DB.prepare(
               'UPDATE pool_slots SET last_tx_sig = ?, lease_expires_at = ? WHERE slot_id = ? AND leased_by = ?'
