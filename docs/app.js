@@ -82,6 +82,11 @@ function arcadeBestLabel(bestScore) {
   return best > 0 ? `Best: ${best.toLocaleString('en-US')}` : '';
 }
 
+function arcadeLevelNum(v) {
+  const n = Number(v);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 0;
+}
+
 function arcadeTopupSummary() {
   return 'Add more games (0.01 SOL ≈ 20 games)';
 }
@@ -453,7 +458,7 @@ let arcadeViewTimer = null;
 let arcadeRefreshInFlight = null;
 let leaveBusy = false;
 let tetrisLastTxSig = null;
-let tetrisLastMetrics = { score: 0, lines: 0, level: 1 };
+let tetrisLastMetrics = { score: 0, lines: 0, level: 0 };
 let arcadeLastFrameCount = 0;
 let autoSkipCreditsPending = false;
 let queuedTitleStart = false;
@@ -461,7 +466,7 @@ let titleLoadingShown = false;
 let tetrisTitleFb = null;
 let tetrisTitleInFlight = null;
 let tetrisRomBytesCache = null;
-const TETRIS_TX_MAX_ROWS = 80;
+const TETRIS_TX_MAX_ROWS = 400;
 let tetrisTxTotal = 0;
 let tetrisMoveNum = 0;
 let leaderboardEntries = [];
@@ -1308,7 +1313,7 @@ function updateTetrisLiveMetrics(tetris) {
     tetrisLastMetrics = {
       score: Math.max(Number(tetris.runBestScore || 0), Number(tetris.score || 0)),
       lines: Number(tetris.lines || 0),
-      level: Number(tetris.level || 1),
+      level: arcadeLevelNum(tetris.level),
     };
   }
   if (tScore) tScore.textContent = tetrisLastMetrics.score.toLocaleString('en-US');
@@ -1387,7 +1392,7 @@ function updateTetrisUI() {
     if (go) {
       if (tetrisGameOverTitle) tetrisGameOverTitle.textContent = `Game Over · Score ${Number(go.score || 0).toLocaleString('en-US')}`;
       if (tetrisGameOverMeta) {
-        tetrisGameOverMeta.textContent = `${Number(go.lines || 0).toLocaleString('en-US')} lines · Level ${Number(go.level || 1)}${go.freeRunEnded ? ' · Free game complete' : ''}`;
+        tetrisGameOverMeta.textContent = `${Number(go.lines || 0).toLocaleString('en-US')} lines · Level ${arcadeLevelNum(go.level)}${go.freeRunEnded ? ' · Free game complete' : ''}`;
       }
       if (tetrisGameOverLink) {
         if (go.sig) {
@@ -1538,7 +1543,7 @@ function handleArcadeNeedTopup(message) {
 function handleArcadeGameOver(tetris, sig) {
   const score = Math.max(Number(tetris?.runBestScore || 0), Number(tetris?.score || 0));
   const lines = Number(tetris?.lines || 0);
-  const level = Number(tetris?.level || 1);
+  const level = arcadeLevelNum(tetris?.level);
   stopGameLoop();
   arcadeRunActive = false;
   arcadeSlotPubkey = null;
@@ -1687,7 +1692,7 @@ async function attemptStartTetrisRun() {
     activeRomPubkey = deployment?.roms?.tetris?.pubkey || null;
     mPageLabel.textContent = 'Screen';
     gameHelp.hidden = false;
-    tetrisLastMetrics = { score: 0, lines: 0, level: 1 };
+    tetrisLastMetrics = { score: 0, lines: 0, level: 0 };
     setTetrisLatestTx(d.signature || null);
     updateTetrisLiveMetrics();
     if (firstBoot && (!viewer || typeof viewer.getSeatedCartridge !== 'function' || viewer.getSeatedCartridge() !== 'tetris')) {
@@ -1767,7 +1772,7 @@ async function leaveCabinet() {
     }
     queuedTitleStart = false;
     titleLoadingShown = false;
-    tetrisLastMetrics = { score: 0, lines: 0, level: 1 };
+    tetrisLastMetrics = { score: 0, lines: 0, level: 0 };
     updateTetrisLiveMetrics();
     if (currentView === 'tetris') renderTetrisTitlePreview();
     updateTetrisUI();
@@ -2003,7 +2008,7 @@ async function runArcadeCommitLoop(epoch) {
           title: 'Game over · Score ' + onchainScore.toLocaleString('en-US'),
           tag: 'FINAL',
           tagCls: 'tag-ok',
-          meta: Number(tet.lines || 0).toLocaleString('en-US') + ' lines · Level ' + Number(tet.level || 1),
+          meta: Number(tet.lines || 0).toLocaleString('en-US') + ' lines · Level ' + arcadeLevelNum(tet.level),
           txSig: sigs[i],
         });
       } else {

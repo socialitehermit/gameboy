@@ -197,7 +197,7 @@ try {
   assert(start !== -1 && end > start, 'arcade pure helper markers present in docs/app.js');
   const block = appSource.slice(appSource.indexOf('\n', start) + 1, end);
   const helpers = new Function(
-    `${block}\nreturn { ARCADE_STORAGE_TOKEN_KEY, ARCADE_SPONSOR_PUBKEY, ARCADE_NAME_STORAGE_KEY, ARCADE_NAME_MAX, ARCADE_NAME_REQUIRED_MSG, ARCADE_COMPETE_NAME, MAX_TRANSIENT_STEP_RETRIES, ARCADE_MAX_BATCHES_PER_STEP, ARCADE_SUBTX_CU_BUDGET, ARCADE_TARGET_FPS, ARCADE_MAX_UNCONFIRMED_FRAMES, arcadeTokenFromStorage, arcadeApiHeaders, arcadeCleanName, arcadeNameValid, arcadeGamesFromCredits, arcadeAllowanceLabel, arcadeCabinetLabel, arcadeBestLabel, arcadeTopupSummary, arcadeViewFromLocation, arcadeRecoverMessage, arcadeTopupLamports, arcadeNeedsTopup, isTransientArcadeStepStatus, arcadeStepRetryDelayMs, buildArcadeFrameBatch, isArcadeStaticMenuFfe1, isArcadeGameOverFfe1, decodeLocalTetrisMetrics, estimateArcadeFrameCu, packArcadeFrameBatches, arcadeStateCoreMatches };`,
+    `${block}\nreturn { ARCADE_STORAGE_TOKEN_KEY, ARCADE_SPONSOR_PUBKEY, ARCADE_NAME_STORAGE_KEY, ARCADE_NAME_MAX, ARCADE_NAME_REQUIRED_MSG, ARCADE_COMPETE_NAME, MAX_TRANSIENT_STEP_RETRIES, ARCADE_MAX_BATCHES_PER_STEP, ARCADE_SUBTX_CU_BUDGET, ARCADE_TARGET_FPS, ARCADE_MAX_UNCONFIRMED_FRAMES, arcadeTokenFromStorage, arcadeApiHeaders, arcadeCleanName, arcadeNameValid, arcadeGamesFromCredits, arcadeAllowanceLabel, arcadeCabinetLabel, arcadeBestLabel, arcadeLevelNum, arcadeTopupSummary, arcadeViewFromLocation, arcadeRecoverMessage, arcadeTopupLamports, arcadeNeedsTopup, isTransientArcadeStepStatus, arcadeStepRetryDelayMs, buildArcadeFrameBatch, isArcadeStaticMenuFfe1, isArcadeGameOverFfe1, decodeLocalTetrisMetrics, estimateArcadeFrameCu, packArcadeFrameBatches, arcadeStateCoreMatches };`,
   )();
   assert(helpers.ARCADE_STORAGE_TOKEN_KEY === 'leangb_arcade_token_v1', 'arcade token storage key');
   assert(helpers.ARCADE_SPONSOR_PUBKEY === 'Competes2zprAMzXTGK5m8UG7pC9Cx5pGUJTfHgUNhcA', 'sponsor pubkey');
@@ -245,6 +245,9 @@ try {
   assert(helpers.arcadeCabinetLabel(4) === '4 / 5 cabinets open', 'cabinet label defaults total to 5');
   assert(helpers.arcadeBestLabel(1240) === 'Best: 1,240', 'best score label');
   assert(helpers.arcadeBestLabel(0) === '', 'best score hidden at zero');
+  assert(helpers.arcadeLevelNum(0) === 0, 'Game Boy Tetris Level 0 preserved (not coerced to 1)');
+  assert(helpers.arcadeLevelNum(9) === 9, 'Game Boy Tetris Level 9 preserved');
+  assert(helpers.arcadeLevelNum(undefined) === 0, 'missing level defaults to 0');
 
   // Human top-up copy (games, never raw tx counts).
   assert(helpers.arcadeTopupSummary() === 'Add more games (0.01 SOL ≈ 20 games)', 'top-up summary copy');
@@ -551,7 +554,7 @@ try {
   assert(html.includes('id="startTetrisRunBtn"') && html.includes('id="leaveCabinetBtn"'), 'start and leave cabinet buttons present');
   assert(html.includes('id="leaderboardRows"') && html.includes('id="refreshLeaderboardBtn"'), 'integrated leaderboard present');
   assert(!html.includes('id="dockCabinetsBadge"') && !app.includes('dockCabinetsBadge'), 'dock cabinet badge removed');
-  assert(html.includes('style.css?v=32') && html.includes('app.js?v=61') && html.includes('viewer3d.js?v=22'), 'cache busters bumped');
+  assert(html.includes('style.css?v=32') && html.includes('app.js?v=62') && html.includes('viewer3d.js?v=22'), 'cache busters bumped');
   assert(html.includes('property="og:image" content="https://gameboy.hrmt.cc/og.png?v=2"') && html.includes('name="twitter:card" content="summary_large_image"'), 'OpenGraph and Twitter large image tags wired');
   assert(html.includes('content="100% on-chain GameBoy!"') && !html.includes('sign it on-chain'), 'human OpenGraph title and updated meta description');
   const ogBytes = readFileSync(resolve(here, '../docs/og.png'));
@@ -603,7 +606,7 @@ try {
   assert(html.includes('id="tetrisTxSection"') && html.includes('id="tetrisTxCount"') && html.includes('id="tetrisTxEmpty"') && html.includes('id="tetrisTxFeed"'), 'live Mainnet transactions section present');
   assert(app.includes('pushTetrisTxRow') && app.includes('resetTetrisTxFeed') && app.includes('Game started') && app.includes('Cartridge boot'), 'boot tx rows wired');
   assert(app.includes("title: 'Game over · Score ' + onchainScore.toLocaleString('en-US')") && app.includes("tag: 'FINAL'"), 'game over tx row wired');
-  assert(app.includes('const TETRIS_TX_MAX_ROWS = 80'), 'tx feed capped at 80 rows');
+  assert(app.includes('const TETRIS_TX_MAX_ROWS = 400'), 'tx feed keeps full run up to 400 rows down to BOOT');
 
   // Human copywriting on Signatures + Tetris, zero engineering X-ray.
   assert(html.includes('>Transaction Preview<') && html.includes('>Security<') && html.includes('id="mSecurity"') && !html.includes('id="mCu"'), 'right window human title and Security metric');
