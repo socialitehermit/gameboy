@@ -54,6 +54,15 @@
       "size": 32768,
       "sha256": "0d6535aef23969c7e5af2b077acaddb4a445b3d0df7bf34c8acef07b51b015c3",
       "bootCu": 469937
+    },
+    "bit_hopper": {
+      "pubkey": "4tY8WZZ7uLVqmhoaddxEWnPevg6LmeNytHaA1kvqqDWa",
+      "file": "gb_hopper.gb",
+      "downloadFile": "gb_hopper.gb",
+      "bootJoy": 0,
+      "size": 2048,
+      "sha256": "52ec9a93578cff6e33c03a9e015d574e7a47e00769ab795b72b0d31673fd0af4",
+      "bootCu": 154271
     }
   }
 }
