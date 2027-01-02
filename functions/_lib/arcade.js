@@ -51,6 +51,7 @@ const TOKEN_RE = /^[0-9a-zA-Z]{32,128}$/;
 const RECOVERY_MAX_SKEW_SEC = 300;
 const RECOVERY_MESSAGE_PREFIX = 'gameboy.hrmt.cc recover ';
 const DEFAULT_IP_SALT = 'chromatic-arcade-v1';
+export const DEAD_TAB_TTL_SEC = 180;
 
 // ---------------------------------------------------------------------------
 // HTTP helpers
@@ -204,8 +205,10 @@ function changesOf(result) {
   return result && result.meta && typeof result.meta.changes === 'number' ? result.meta.changes : 0;
 }
 
-async function getPoolAvailable(db) {
-  const row = await db.prepare('SELECT COUNT(*) AS n FROM pool_slots WHERE leased_by IS NULL').first();
+async function getPoolAvailable(db, now = nowSec()) {
+  const row = await db.prepare(
+    'SELECT COUNT(*) AS n FROM pool_slots WHERE leased_by IS NULL OR (lease_expires_at > 0 AND lease_expires_at <= ?)'
+  ).bind(now).first();
   return Number(row ? row.n : 0);
 }
 
@@ -304,7 +307,7 @@ export async function apiStatus(context) {
     lamportsPerCredit: LAMPORTS_PER_TX_CREDIT,
     freeMaxTxs: FREE_ATTEMPT_MAX_TXS,
     poolTotal: Number(totalRow ? totalRow.n : 0),
-    poolAvailable: await getPoolAvailable(env.DB),
+    poolAvailable: await getPoolAvailable(env.DB, now),
     player: await buildPlayerView(env, player, { ipHash, now }),
   });
 }
@@ -565,20 +568,22 @@ export async function apiCheckTopup(context) {
 // ---------------------------------------------------------------------------
 // POST /api/boot
 // ---------------------------------------------------------------------------
-async function leaseSlot(db, tokenHash, cartId) {
+async function leaseSlot(db, tokenHash, cartId, now = nowSec()) {
+  const expiresAt = now + DEAD_TAB_TTL_SEC;
   for (let attempt = 0; attempt < 3; attempt++) {
     const cand = await db.prepare(
       `SELECT slot_id, state_pubkey FROM pool_slots
-       WHERE leased_by IS NULL OR leased_by = ?
-       ORDER BY CASE WHEN leased_by = ? THEN 0 ELSE 1 END, slot_id ASC
+       WHERE leased_by IS NULL OR leased_by = ? OR (lease_expires_at > 0 AND lease_expires_at <= ?)
+       ORDER BY CASE WHEN leased_by = ? THEN 0 WHEN leased_by IS NULL THEN 1 ELSE 2 END,
+                lease_expires_at ASC, slot_id ASC
        LIMIT 1`
-    ).bind(tokenHash, tokenHash).first();
+    ).bind(tokenHash, now, tokenHash).first();
     if (!cand) return null;
     const res = await db.prepare(
-      `UPDATE pool_slots SET leased_by = ?, cart_id = ?, lease_expires_at = 0,
+      `UPDATE pool_slots SET leased_by = ?, cart_id = ?, lease_expires_at = ?,
          in_game_seen = 0, run_best_score = 0, run_best_lines = 0, run_best_level = 0, last_tx_sig = NULL
-       WHERE slot_id = ? AND (leased_by IS NULL OR leased_by = ?)`
-    ).bind(tokenHash, cartId, cand.slot_id, tokenHash).run();
+       WHERE slot_id = ? AND (leased_by IS NULL OR leased_by = ? OR (lease_expires_at > 0 AND lease_expires_at <= ?))`
+    ).bind(tokenHash, cartId, expiresAt, cand.slot_id, tokenHash, now).run();
     if (changesOf(res) > 0) return { slot_id: cand.slot_id, state_pubkey: cand.state_pubkey };
   }
   return null;
@@ -695,7 +700,7 @@ export async function apiBoot(context) {
   }
 
   // 2. Lease a pool slot before charging so POOL_BUSY never consumes allowance.
-  const slot = await leaseSlot(env.DB, tokenHash, cartId);
+  const slot = await leaseSlot(env.DB, tokenHash, cartId, now);
   if (!slot) throw new ApiError(503, POOL_BUSY_ERROR, { code: 'POOL_BUSY' });
 
   // 3. Charge allowance atomically; release the slot if the charge loses a race.
@@ -764,9 +769,10 @@ export async function apiBoot(context) {
 
   const signature = sig2 || sig1;
   const bootSignatures = sig2 ? [sig1, sig2] : [sig1];
+  const doneNow = nowSec();
 
-  await env.DB.prepare('UPDATE pool_slots SET last_tx_sig = ? WHERE slot_id = ? AND leased_by = ?')
-    .bind(signature, slot.slot_id, tokenHash).run();
+  await env.DB.prepare('UPDATE pool_slots SET last_tx_sig = ?, lease_expires_at = ? WHERE slot_id = ? AND leased_by = ?')
+    .bind(signature, doneNow + DEAD_TAB_TTL_SEC, slot.slot_id, tokenHash).run();
   const fresh = await getPlayer(env.DB, tokenHash);
   return jsonResponse({
     ok: true,
@@ -774,8 +780,8 @@ export async function apiBoot(context) {
     bootSignatures,
     slotPubkey: slot.state_pubkey,
     stateBase64,
-    poolAvailable: await getPoolAvailable(env.DB),
-    player: await buildPlayerView(env, fresh, { ipHash, now: nowSec() }),
+    poolAvailable: await getPoolAvailable(env.DB, doneNow),
+    player: await buildPlayerView(env, fresh, { ipHash, now: doneNow }),
   });
 }
 
@@ -854,9 +860,9 @@ async function recordTetrisOutcome(env, { slot, player, tokenHash, metrics, sign
     ).bind(signature, slot.slot_id, tokenHash));
   } else {
     stmts.push(env.DB.prepare(
-      `UPDATE pool_slots SET in_game_seen = ?, run_best_score = ?, run_best_lines = ?, run_best_level = ?, last_tx_sig = ?
+      `UPDATE pool_slots SET lease_expires_at = ?, in_game_seen = ?, run_best_score = ?, run_best_lines = ?, run_best_level = ?, last_tx_sig = ?
        WHERE slot_id = ? AND leased_by = ?`
-    ).bind(seenNow ? 1 : 0, finalRunScore, runBestLines, runBestLevel, signature, slot.slot_id, tokenHash));
+    ).bind(now + DEAD_TAB_TTL_SEC, seenNow ? 1 : 0, finalRunScore, runBestLines, runBestLevel, signature, slot.slot_id, tokenHash));
   }
   if (seenNow && finalRunScore > player.best_score) {
     stmts.push(env.DB.prepare(
@@ -939,7 +945,10 @@ export async function apiStep(context) {
   } catch (err) {
     const errMsg = String(err && err.message ? err.message : err);
     console.error('step tx failed:', errMsg);
-    await refundCharge(env.DB, tokenHash, charge, nowSec());
+    const errNow = nowSec();
+    await refundCharge(env.DB, tokenHash, charge, errNow);
+    await env.DB.prepare('UPDATE pool_slots SET lease_expires_at = ? WHERE slot_id = ? AND leased_by = ?')
+      .bind(errNow + DEAD_TAB_TTL_SEC, slot.slot_id, tokenHash).run();
     const timedOut = err instanceof TxTimeoutError;
     const isCuOverflow = /ProgramFailedToComplete|Program failed to complete|exceeded CUs|ComputationalBudgetExceeded/i.test(errMsg);
     if (isCuOverflow) {
@@ -958,6 +967,8 @@ export async function apiStep(context) {
     fetched = { acct: null, stateBase64: null };
   }
   if (!fetched.stateBase64) {
+    await env.DB.prepare('UPDATE pool_slots SET lease_expires_at = ? WHERE slot_id = ? AND leased_by = ?')
+      .bind(nowSec() + DEAD_TAB_TTL_SEC, slot.slot_id, tokenHash).run();
     throw new ApiError(502, 'Your move was saved, but the cabinet state could not be loaded. Try that move again.');
   }
   const stateBytes = fromBase64(fetched.stateBase64);

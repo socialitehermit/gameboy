@@ -65,6 +65,7 @@ import {
   POOL_BUSY_ERROR,
   NAME_REQUIRED_ERROR,
   TETRIS_ONLY_ERROR,
+  DEAD_TAB_TTL_SEC,
 } from '../functions/_lib/arcade.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -954,7 +955,12 @@ await section('2. free boot claims slot 0 (name required, Tetris-only)', async (
   eq(slot.leased_by, sha256Hex(TOKEN_A), 'slot0 leased_by=sha256(A)');
   eq(slot.cart_id, 'tetris', 'slot0 cart_id=tetris (default when cartId omitted)');
   eq(slot.in_game_seen, 0, 'slot0 in_game_seen=0');
-  eq(slot.lease_expires_at, 0, 'slot0 lease_expires_at=0 (no idle auto-expiry)');
+  const nowAfterBoot = Math.floor(Date.now() / 1000);
+  check(
+    slot.lease_expires_at >= nowAfterBoot + DEAD_TAB_TTL_SEC - 5
+      && slot.lease_expires_at <= nowAfterBoot + DEAD_TAB_TTL_SEC + 5,
+    'slot0 lease_expires_at set to 3-minute dead-tab heartbeat',
+  );
 
   // IPs are hashed with the salt, never stored raw.
   const claim = mainSqlite.prepare('SELECT * FROM ip_free_claims').get();
@@ -1407,16 +1413,17 @@ await section('5. register-wallet, top-up credits, recovery, paid play', async (
   }));
   eq(otherLease.status, 409, 'step on another session cabinet -> 409');
 
-  // Stale lease_expires_at no longer auto-expires a cabinet: only losing/release frees it.
+  // Unclaimed expired heartbeat does NOT kick the owner: stepping refreshes heartbeat to now + 180s.
   mainSqlite.prepare('UPDATE pool_slots SET lease_expires_at = 1 WHERE slot_id = 0').run();
   setMainScript([(s) => writeTetrisState(s, { score: [0, 0, 0], lines: [0, 0], level: 0, hramC0: 0, ffe1: 1 })]);
   const staleLeaseStep = await call(stepPost, makeCtx(mainEnv, {
     method: 'POST', path: '/api/step', token: TOKEN_C, ip: IP_C,
     body: { slotPubkey: SLOT0, frames: [{ maxInsns: 1000 }] },
   }));
-  eq(staleLeaseStep.status, 200, 'step works despite stale lease_expires_at (no idle expiry)');
+  eq(staleLeaseStep.status, 200, 'step works on unclaimed expired heartbeat and refreshes it');
   eq(staleLeaseStep.json?.player?.txCredits, 4113, 'stale-lease step consumes 1 credit -> 4,113');
-  eq(staleLeaseStep.json?.poolAvailable, 4, 'stale-lease slot still occupied in poolAvailable');
+  eq(staleLeaseStep.json?.poolAvailable, 4, 'refreshed heartbeat marks slot occupied in poolAvailable');
+  check(dbSlot(mainSqlite, 0).lease_expires_at > Math.floor(Date.now() / 1000) + 100, 'step refreshed lease_expires_at');
 
   // RPC failure during boot refunds the credit and releases the slot.
   mainMock.failNextSend = { code: -32002, message: 'Transaction simulation failed: Error processing Instruction 1' };
@@ -1562,22 +1569,47 @@ await section('7. 5-cabinet pool, no idle unlock, release, free ceiling', async 
   eq(E.sqlite.prepare('SELECT COUNT(*) AS n FROM ip_free_claims').get().n, 5, 'POOL_BUSY does not claim IP');
   eq(E.sqlite.prepare('SELECT COUNT(*) AS n FROM ip_free_claims WHERE ip_hash = ?').get(sha256Hex('198.51.100.6' + 'test-salt')).n, 0, 'IP 6 unclaimed after POOL_BUSY');
 
-  // Stale lease_expires_at must NOT auto-release a cabinet (no idle unlock).
+  // Live heartbeat (lease_expires_at in the future) is never stolen; expired dead-tab (<= now)
+  // still lets the original owner resume if unclaimed, AND is reclaimable when all 5 slots are full.
   E.sqlite.prepare('UPDATE pool_slots SET lease_expires_at = 1 WHERE slot_id = 2').run();
-  const stStale = await call(statusGet, makeCtx(E.env, { path: '/api/status', token: tokens[0], ip: '198.51.100.1' }));
-  eq(stStale.json?.poolAvailable, 0, 'stale lease_expires_at does not free slot in status');
-  const stillBusy = await call(bootPost, makeCtx(E.env, {
-    method: 'POST', path: '/api/boot', token: tokens[5], ip: '198.51.100.6', body: { displayName: 'p5' },
-  }));
-  eq(stillBusy.status, 503, 'stale lease_expires_at does not let 6th player boot');
-  eq(dbSlot(E.sqlite, 2).leased_by, sha256Hex(tokens[2]), 'slot2 still leased by token2 despite lease_expires_at=1');
+  const stDead = await call(statusGet, makeCtx(E.env, { path: '/api/status', token: tokens[0], ip: '198.51.100.1' }));
+  eq(stDead.json?.poolAvailable, 1, '3-min dead-tab slot counts as available in status');
+  // Original owner wakes up before anyone else boots -> seamless resume + heartbeat refreshed!
   const ownerStep = await call(stepPost, makeCtx(E.env, {
     method: 'POST', path: '/api/step', token: tokens[2], ip: '198.51.100.3',
     body: { slotPubkey: slotPubkeyFor(2), frames: [{ maxInsns: 1000 }] },
   }));
-  eq(ownerStep.status, 200, 'owner can still step with stale lease_expires_at');
+  eq(ownerStep.status, 200, 'owner can seamlessly resume unclaimed expired slot');
+  eq(ownerStep.json?.poolAvailable, 0, 'resumed slot refreshes heartbeat -> poolAvailable back to 0');
+  const blockedWhileLive = await call(bootPost, makeCtx(E.env, {
+    method: 'POST', path: '/api/boot', token: tokens[5], ip: '198.51.100.6', body: { displayName: 'p5' },
+  }));
+  eq(blockedWhileLive.status, 503, 'refreshed live slot cannot be stolen by 6th player');
 
-  // Explicit POST /api/release (Bearer) frees the cabinet for the next player.
+  // Now simulate slot 4 crashing for >3 minutes while slots 0..3 are active:
+  // 6th player reclaims dead slot 4, and if slot 4's dead tab wakes up later it gets 409.
+  const token6 = `07${'f'.repeat(62)}`;
+  E.sqlite.prepare('UPDATE pool_slots SET lease_expires_at = 1, in_game_seen = 1, run_best_score = 9000 WHERE slot_id = 4').run();
+  const reclaimDead = await call(bootPost, makeCtx(E.env, {
+    method: 'POST', path: '/api/boot', token: token6, ip: '198.51.100.7', body: { displayName: 'p6' },
+  }));
+  eq(reclaimDead.status, 200, '6th player reclaims 3-min crashed slot 4 -> 200');
+  eq(reclaimDead.json?.slotPubkey, slotPubkeyFor(4), 'reclaimed slot is dead slot 4 (live slots 0..3 untouched)');
+  eq(reclaimDead.json?.poolAvailable, 0, 'after reclaiming dead slot 4, poolAvailable=0');
+  const reclaimedRow = dbSlot(E.sqlite, 4);
+  eq(reclaimedRow.leased_by, sha256Hex(token6), 'slot 4 now leased by token6');
+  eq(reclaimedRow.in_game_seen, 0, 'reclaiming dead slot resets in_game_seen=0');
+  eq(reclaimedRow.run_best_score, 0, 'reclaiming dead slot resets run_best_score=0');
+  check(reclaimedRow.lease_expires_at > Math.floor(Date.now() / 1000) + 100, 'reclaimed slot gets fresh 3-min heartbeat');
+  const zombieStep = await call(stepPost, makeCtx(E.env, {
+    method: 'POST', path: '/api/step', token: tokens[4], ip: '198.51.100.5',
+    body: { slotPubkey: slotPubkeyFor(4), frames: [{ maxInsns: 1000 }] },
+  }));
+  eq(zombieStep.status, 409, 'crashed tab waking up after reclamation gets clean 409');
+
+  // Explicit POST /api/release (Bearer) frees slot 2; even if slot 0's heartbeat is also expired,
+  // truly empty slots (leased_by IS NULL) are always allocated ahead of expired dead-tab slots!
+  E.sqlite.prepare('UPDATE pool_slots SET lease_expires_at = 1 WHERE slot_id = 0').run();
   const lastSigBeforeRelease = dbSlot(E.sqlite, 2).last_tx_sig;
   check(typeof lastSigBeforeRelease === 'string' && lastSigBeforeRelease.length > 0, 'slot2 records last_tx_sig before release');
   const rel = await call(releasePost, makeCtx(E.env, {
@@ -1586,7 +1618,7 @@ await section('7. 5-cabinet pool, no idle unlock, release, free ceiling', async 
   eq(rel.status, 200, 'Bearer release -> 200');
   eq(rel.json?.ok, true, 'release ok=true');
   eq(rel.json?.released, true, 'release released=true');
-  eq(rel.json?.poolAvailable, 1, 'release poolAvailable=1');
+  eq(rel.json?.poolAvailable, 2, 'release poolAvailable=2 (empty slot 2 + expired slot 0)');
   eq(rel.json?.player?.activeSlotPubkey, null, 'release player.activeSlotPubkey=null');
   const relSlot = dbSlot(E.sqlite, 2);
   eq(relSlot.leased_by, null, 'release clears leased_by');
@@ -1605,7 +1637,8 @@ await section('7. 5-cabinet pool, no idle unlock, release, free ceiling', async 
     method: 'POST', path: '/api/boot', token: tokens[5], ip: '198.51.100.6', body: { displayName: 'p5' },
   }));
   eq(fill.status, 200, 'boot after explicit release -> 200');
-  eq(fill.json?.slotPubkey, slotPubkeyFor(2), 'explicit release lets token5 claim slot 2');
+  eq(fill.json?.slotPubkey, slotPubkeyFor(2), 'empty slot 2 allocated ahead of lower-numbered expired slot 0');
+  eq(dbSlot(E.sqlite, 0).leased_by, sha256Hex(tokens[0]), 'expired slot 0 untouched while empty slot 2 was available');
   eq(fill.json?.player?.freeState, 1, 'released-slot boot starts free run');
   const oldOwnerStep = await call(stepPost, makeCtx(E.env, {
     method: 'POST', path: '/api/step', token: tokens[2], ip: '198.51.100.3',
