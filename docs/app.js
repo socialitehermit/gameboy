@@ -65,7 +65,7 @@ function arcadeAllowanceLabel(player) {
   const credits = Number(player.txCredits || 0);
   if (credits > 0) {
     const games = arcadeGamesFromCredits(credits);
-    return `~${games} ${games === 1 ? 'game' : 'games'} left`;
+    return `${games} ${games === 1 ? 'game' : 'games'} left`;
   }
   if (player.freeState === 0 || player.freeState === 1) return '1 free game';
   return 'Free game used';
@@ -1241,7 +1241,9 @@ function updateTetrisUI() {
     tetrisTopupDetails.hidden = !statusLoaded;
     if (statusLoaded && !canPlay) {
       tetrisTopupDetails.classList.add('prominent');
-      if (!arcadeTopupPinned) {
+      // Don't slam open the deposit form right on the Game Over frame (which hides Your Solana Transactions);
+      // open automatically on fresh revisit or when they click Play Again while out of games.
+      if (!arcadeTopupPinned && !arcadeGameOverInfo) {
         arcadeTopupPinned = true;
         tetrisTopupDetails.open = true;
       }
@@ -1447,6 +1449,10 @@ async function attemptStartTetrisRun() {
     return;
   }
   if (!arcadePlayer?.canPlay) {
+    if (tetrisTopupDetails) {
+      tetrisTopupDetails.open = true;
+      arcadeTopupPinned = true;
+    }
     setTetrisMsg(`You're out of games. ${arcadeTopupSummary()}.`, { highlight: true });
     updateTetrisUI();
     return;

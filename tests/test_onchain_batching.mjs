@@ -233,8 +233,8 @@ try {
   assert(helpers.arcadeGamesFromCredits(undefined) === 0, 'missing credits -> 0 games');
   assert(helpers.arcadeAllowanceLabel({ freeState: 0, txCredits: 0 }) === '1 free game', 'allowance free unused');
   assert(helpers.arcadeAllowanceLabel({ freeState: 1, txCredits: 0 }) === '1 free game', 'allowance free active');
-  assert(helpers.arcadeAllowanceLabel({ freeState: 2, txCredits: 2000 }) === '~20 games left', 'allowance paid credits');
-  assert(helpers.arcadeAllowanceLabel({ freeState: 2, txCredits: 100 }) === '~1 game left', 'allowance one paid game');
+  assert(helpers.arcadeAllowanceLabel({ freeState: 2, txCredits: 2000 }) === '20 games left', 'allowance paid credits');
+  assert(helpers.arcadeAllowanceLabel({ freeState: 2, txCredits: 100 }) === '1 game left', 'allowance one paid game');
   assert(helpers.arcadeAllowanceLabel({ freeState: 2, txCredits: 0 }) === 'Free game used', 'allowance exhausted');
   assert(helpers.arcadeAllowanceLabel(null) === 'Add games to play', 'allowance missing player');
 
@@ -335,7 +335,7 @@ try {
   assert(html.includes('id="startTetrisRunBtn"') && html.includes('id="leaveCabinetBtn"'), 'start and leave cabinet buttons present');
   assert(html.includes('id="leaderboardRows"') && html.includes('id="refreshLeaderboardBtn"'), 'integrated leaderboard present');
   assert(!html.includes('id="dockCabinetsBadge"') && !app.includes('dockCabinetsBadge'), 'dock cabinet badge removed');
-  assert(html.includes('style.css?v=32') && html.includes('app.js?v=56') && html.includes('viewer3d.js?v=22'), 'cache busters bumped');
+  assert(html.includes('style.css?v=32') && html.includes('app.js?v=57') && html.includes('viewer3d.js?v=22'), 'cache busters bumped');
   assert(html.includes('property="og:image" content="https://gameboy.hrmt.cc/og.png?v=2"') && html.includes('name="twitter:card" content="summary_large_image"'), 'OpenGraph and Twitter large image tags wired');
   assert(html.includes('content="100% on-chain GameBoy!"') && !html.includes('sign it on-chain'), 'human OpenGraph title and updated meta description');
   const ogBytes = readFileSync(resolve(here, '../docs/og.png'));
