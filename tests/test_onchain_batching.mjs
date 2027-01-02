@@ -336,6 +336,10 @@ try {
   assert(html.includes('id="leaderboardRows"') && html.includes('id="refreshLeaderboardBtn"'), 'integrated leaderboard present');
   assert(!html.includes('id="dockCabinetsBadge"') && !app.includes('dockCabinetsBadge'), 'dock cabinet badge removed');
   assert(html.includes('style.css?v=32') && html.includes('app.js?v=56') && html.includes('viewer3d.js?v=22'), 'cache busters bumped');
+  assert(html.includes('property="og:image" content="https://gameboy.hrmt.cc/og.png?v=1"') && html.includes('name="twitter:card" content="summary_large_image"'), 'OpenGraph and Twitter large image tags wired');
+  assert(html.includes('content="100% on-chain GameBoy!"') && !html.includes('sign it on-chain'), 'human OpenGraph title and updated meta description');
+  const ogBytes = readFileSync(resolve(here, '../docs/og.png'));
+  assert(ogBytes[0] === 0x89 && ogBytes[1] === 0x50 && ogBytes.readUInt32BE(16) === 1200 && ogBytes.readUInt32BE(20) === 630, 'docs/og.png is a valid 1200x630 PNG');
   assert(html.includes('id="mobileGate"') && html.includes('Please open on desktop to try!'), 'desktop-only phone gate window present');
   assert(css.includes('--col-max-h') && css.includes('scrollbar-gutter: stable'), 'Tetris card bounded to controls bottom with scrollable tx feed');
   assert(app.includes("import('./viewer3d.js?v=22')"), 'viewer3d dynamic import cache buster bumped');
