@@ -1,8 +1,8 @@
 /**
  * Shared business logic + D1 queries for the Chromatic sponsored Mainnet arcade.
  *
- * Flow: 1 free attempt per connection (180 tx ceiling) -> sender-wallet 1:1 SOL
- * top-up credits (5,000 lamports per tx, never expires) -> verified on-chain
+ * Flow: 1 free game per connection (180 move txs) -> sender-wallet 1:1 SOL
+ * top-up games (5,000 lamports per game tx, never expires) -> verified on-chain
  * Tetris public leaderboard.
  */
 
@@ -35,15 +35,15 @@ export const CARTS = Object.freeze({
 });
 
 export const WALLET_LINKED_ERROR =
-  'This wallet is already linked to another browser session. Connect that wallet to sign and recover your credits, or use a different sending address.';
+  'This wallet is already linked to another browser session. Connect that wallet to recover your games, or use a different sending address.';
 export const FREE_CLAIMED_IP_ERROR =
-  'Free attempt already used on this connection. Top up Compete… to continue playing!';
+  'Free game already used on this connection. Add SOL to Compete… to keep playing.';
 export const FREE_ATTEMPT_OVER_ERROR =
-  'Free attempt complete! Enter your sending wallet and top up Compete… to play forever.';
+  'Free game complete! Save your sending wallet and add SOL to Compete… to keep playing.';
 export const POOL_BUSY_ERROR =
-  'All arcade cabinets are currently in active games — retry in a moment.';
+  'All 5 arcade cabinets are currently in active games. Try again in a moment.';
 export const NAME_REQUIRED_ERROR =
-  'Enter your leaderboard name (1–16 characters) before claiming a cabinet.';
+  'Enter your name (1–16 characters) for the leaderboard before starting.';
 export const TETRIS_ONLY_ERROR =
   'Mainnet arcade cabinets run Tetris only; clear-signing cartridges run in local simulation.';
 
@@ -171,19 +171,19 @@ async function resolveSponsor(env, { requireSecret = false } = {}) {
       return { kp, pubkey: kp.pubkey };
     } catch (err) {
       console.error('Invalid SPONSOR_SECRET_KEY:', err && err.message ? err.message : err);
-      throw new ApiError(503, 'Arcade sponsor key is not configured correctly.');
+      throw new ApiError(503, 'Arcade is temporarily unavailable. Try again in a moment.');
     }
   }
   if (!requireSecret && typeof env.SPONSOR_PUBKEY === 'string' && isValidPubkey(env.SPONSOR_PUBKEY)) {
     return { kp: null, pubkey: env.SPONSOR_PUBKEY };
   }
-  throw new ApiError(503, 'Arcade is not configured: set the SPONSOR_SECRET_KEY secret.');
+  throw new ApiError(503, 'Arcade is not configured yet. Try again in a moment.');
 }
 
 function requireArcadeConfig(env) {
   const config = resolveConfig(env);
   if (!isValidPubkey(config.programId) || !isValidPubkey(config.signerRomPubkey) || !isValidPubkey(config.tetrisRomPubkey)) {
-    throw new ApiError(503, 'Arcade program configuration is invalid.');
+    throw new ApiError(503, 'Arcade is temporarily unavailable. Try again in a moment.');
   }
   return config;
 }
@@ -222,7 +222,7 @@ async function getPlayer(db, tokenHash) {
 async function authenticate(context, now) {
   const token = getBearerToken(context.request);
   if (!token) {
-    throw new ApiError(401, 'Missing or invalid player token. Send Authorization: Bearer <32..128 alphanumeric token>.');
+    throw new ApiError(401, 'Your player session is missing or invalid. Reload the page and try again.');
   }
   const tokenHash = await sha256Hex(token);
   let player = await getPlayer(context.env.DB, tokenHash);
@@ -380,11 +380,11 @@ export async function apiRegisterWallet(context) {
 
   const senderWallet = typeof body.senderWallet === 'string' ? body.senderWallet.trim() : '';
   if (!isValidPubkey(senderWallet)) {
-    throw new ApiError(400, 'senderWallet must be a valid Base58 Solana address.');
+    throw new ApiError(400, 'Enter a valid Solana sending wallet address.');
   }
   const sponsor = await resolveSponsor(env);
   if (senderWallet === sponsor.pubkey) {
-    throw new ApiError(400, 'The sponsor wallet cannot be registered as a sending wallet.');
+    throw new ApiError(400, 'That wallet cannot be used as your sending wallet.');
   }
 
   let displayName; // undefined = not provided
@@ -469,7 +469,7 @@ export async function apiCheckTopup(context) {
   const now = nowSec();
   const { tokenHash, player } = await authenticate(context, now);
   if (!player.sender_wallet) {
-    throw new ApiError(400, 'Register your sending wallet before checking for top-ups.');
+    throw new ApiError(400, 'Save your sending wallet before checking for deposits.');
   }
   const config = requireArcadeConfig(env);
   const sponsor = await resolveSponsor(env, { requireSecret: true });
@@ -480,7 +480,7 @@ export async function apiCheckTopup(context) {
     sigInfos = await rpc.getSignaturesForAddress(sponsor.pubkey, { limit: 40 });
   } catch (err) {
     console.error('check-topup getSignaturesForAddress failed:', err && err.message ? err.message : err);
-    throw new ApiError(502, 'Solana RPC unavailable while checking top-ups. Try again in a moment.');
+    throw new ApiError(502, 'Could not check for deposits right now. Try again in a moment.');
   }
 
   // Successful signatures only (err must be null); process oldest-first so remainder carries chronologically.
@@ -707,20 +707,45 @@ export async function apiBoot(context) {
     throw new ApiError(402, overFree ? FREE_ATTEMPT_OVER_ERROR : FREE_CLAIMED_IP_ERROR, { code: 'NEED_TOPUP' });
   }
 
-  // 4. Send [ComputeBudget, Init, StepFrame(bootJoy)] and return the fresh StateAcct.
+  // 4. Tx #1: [ComputeBudget, Init, StepFrame(bootJoy, 25000, 0), StepFrame(bootJoy, 25000, 1)].
+  //    Tx #2 (best-effort): fast-forward frames 2..7 to the first visible LCD-on Tetris screen
+  //    (ffe1 = 0x25), landing on lastInsns ~16,608. Both txs stay inside the single boot charge.
   const rpc = new SolanaRpc(config.rpcUrl);
-  let signature;
+  let sig1;
+  let sig2 = null;
   let stateBase64;
   try {
-    signature = await rpc.sendAndConfirm(sponsor.kp, [
+    sig1 = await rpc.sendAndConfirm(sponsor.kp, [
       initIx(config.programId, cartInfo.romPubkey, slot.state_pubkey, sponsor.pubkey),
+      stepFrameIx(config.programId, cartInfo.romPubkey, slot.state_pubkey, cartInfo.cart.bootJoy, 25000, 0, sponsor.pubkey),
       stepFrameIx(config.programId, cartInfo.romPubkey, slot.state_pubkey, cartInfo.cart.bootJoy, 25000, 1, sponsor.pubkey),
     ], {
-      cuLimit: 1_200_000,
+      cuLimit: 1_400_000,
       commitment: 'processed',
       preflightCommitment: 'processed',
       timeoutMs: 25000,
     });
+
+    if (body.fastForward !== false) {
+      try {
+        sig2 = await rpc.sendAndConfirm(sponsor.kp, [
+          stepFrameIx(config.programId, cartInfo.romPubkey, slot.state_pubkey, 0, 25000, 0, sponsor.pubkey),
+          stepFrameIx(config.programId, cartInfo.romPubkey, slot.state_pubkey, 0, 25000, 0, sponsor.pubkey),
+          stepFrameIx(config.programId, cartInfo.romPubkey, slot.state_pubkey, 0, 17000, 0, sponsor.pubkey),
+          stepFrameIx(config.programId, cartInfo.romPubkey, slot.state_pubkey, 0, 17000, 0, sponsor.pubkey),
+          stepFrameIx(config.programId, cartInfo.romPubkey, slot.state_pubkey, 0, 17000, 1, sponsor.pubkey),
+        ], {
+          cuLimit: 1_400_000,
+          commitment: 'processed',
+          preflightCommitment: 'processed',
+          timeoutMs: 25000,
+        });
+      } catch (err) {
+        console.warn('boot fast-forward failed:', err && err.message ? err.message : err);
+        sig2 = null;
+      }
+    }
+
     const fetched = await fetchStateBase64(rpc, slot.state_pubkey);
     if (!fetched.stateBase64) throw new Error('StateAcct missing after boot confirmation');
     const bytes = fromBase64(fetched.stateBase64);
@@ -733,9 +758,12 @@ export async function apiBoot(context) {
     await releaseSlot(env.DB, slot.slot_id, tokenHash);
     const timedOut = err instanceof TxTimeoutError;
     throw new ApiError(timedOut ? 504 : 502, timedOut
-      ? 'Solana confirmation timed out during boot; your credit was refunded.'
-      : 'Solana transaction failed during boot; your credit was refunded.');
+      ? 'Solana confirmation timed out; your game allowance was not charged.'
+      : 'Solana transaction failed; your game allowance was not charged.');
   }
+
+  const signature = sig2 || sig1;
+  const bootSignatures = sig2 ? [sig1, sig2] : [sig1];
 
   await env.DB.prepare('UPDATE pool_slots SET last_tx_sig = ? WHERE slot_id = ? AND leased_by = ?')
     .bind(signature, slot.slot_id, tokenHash).run();
@@ -743,6 +771,7 @@ export async function apiBoot(context) {
   return jsonResponse({
     ok: true,
     signature,
+    bootSignatures,
     slotPubkey: slot.state_pubkey,
     stateBase64,
     poolAvailable: await getPoolAvailable(env.DB),
@@ -789,7 +818,7 @@ async function chargeTxs(db, tokenHash, txCount, now) {
 
 function outOfCreditsMessage(player) {
   if (player.free_state === 1) return FREE_ATTEMPT_OVER_ERROR;
-  return 'Out of transaction credits. Send SOL to the sponsor wallet and run Check Top-Up to keep playing.';
+  return 'Out of games. Send SOL to Compete… and click Check Deposit to add more games.';
 }
 
 /**
@@ -851,27 +880,27 @@ export async function apiStep(context) {
   const body = await readJsonBody(request);
 
   const slotPubkey = typeof body.slotPubkey === 'string' ? body.slotPubkey.trim() : '';
-  if (!isValidPubkey(slotPubkey)) throw new ApiError(400, 'slotPubkey must be a valid Base58 Solana address.');
+  if (!isValidPubkey(slotPubkey)) throw new ApiError(400, 'That arcade cabinet address is not valid.');
 
   const slot = await env.DB.prepare('SELECT * FROM pool_slots WHERE state_pubkey = ?').bind(slotPubkey).first();
   if (!slot || slot.leased_by !== tokenHash) {
-    throw new ApiError(409, 'This arcade cabinet is not leased to your session. Boot a cartridge first.');
+    throw new ApiError(409, 'This cabinet is not active on your session. Start a game first.');
   }
 
   if (!Array.isArray(body.frames) || body.frames.length < 1 || body.frames.length > 16) {
-    throw new ApiError(400, 'frames must contain 1..16 StepFrame instructions.');
+    throw new ApiError(400, 'frames must contain 1 to 16 moves.');
   }
   const frames = body.frames.map((f, i) => validateFrame(f, i));
 
   const config = requireArcadeConfig(env);
   const cartInfo = romForCart(config, slot.cart_id);
-  if (!cartInfo) throw new ApiError(409, 'This cabinet has an unknown cartridge; boot a cartridge again.');
+  if (!cartInfo) throw new ApiError(409, 'This cabinet has an unknown cartridge. Start a game again.');
   const sponsor = await resolveSponsor(env, { requireSecret: true });
 
   let cuLimit = 1_400_000;
   if (body.cuLimit !== undefined && body.cuLimit !== null) {
     if (!Number.isInteger(body.cuLimit) || body.cuLimit < 50_000 || body.cuLimit > 1_400_000) {
-      throw new ApiError(400, 'cuLimit must be an integer in 50000..1400000.');
+      throw new ApiError(400, 'cuLimit must be an integer between 50000 and 1400000.');
     }
     cuLimit = body.cuLimit;
   }
@@ -914,11 +943,11 @@ export async function apiStep(context) {
     const timedOut = err instanceof TxTimeoutError;
     const isCuOverflow = /ProgramFailedToComplete|Program failed to complete|exceeded CUs|ComputationalBudgetExceeded/i.test(errMsg);
     if (isCuOverflow) {
-      throw new ApiError(422, 'Batch exceeded compute budget (ProgramFailedToComplete); credit refunded.', { code: 'CU_OVERFLOW' });
+      throw new ApiError(422, 'That batch of moves was too large to run; your game allowance was not charged.', { code: 'CU_OVERFLOW' });
     }
     throw new ApiError(timedOut ? 504 : 502, timedOut
-      ? 'Solana confirmation timed out during step; your credit was refunded.'
-      : 'Solana transaction failed during step; your credit was refunded.');
+      ? 'Solana confirmation timed out; your game allowance was not charged.'
+      : 'Solana transaction failed; your game allowance was not charged.');
   }
 
   let fetched;
@@ -929,21 +958,21 @@ export async function apiStep(context) {
     fetched = { acct: null, stateBase64: null };
   }
   if (!fetched.stateBase64) {
-    throw new ApiError(502, 'Transaction landed but the cabinet state was unavailable; retry the step.');
+    throw new ApiError(502, 'Your move was saved, but the cabinet state could not be loaded. Try that move again.');
   }
   const stateBytes = fromBase64(fetched.stateBase64);
   if (stateBytes.length < COMPACT_STATE_SIZE) {
-    throw new ApiError(502, 'Cabinet state returned by RPC is malformed.');
+    throw new ApiError(502, 'The cabinet returned an invalid state. Try again.');
   }
   let fullState;
   try {
     fullState = stateBytes.length >= STATE_SIZE ? stateBytes : unpackStateBytes(stateBytes);
   } catch {
-    throw new ApiError(502, 'Cabinet state returned by RPC is malformed.');
+    throw new ApiError(502, 'The cabinet returned an invalid state. Try again.');
   }
 
   if (fetched.acct.owner !== config.programId) {
-    throw new ApiError(502, 'Cabinet state owner does not match the arcade program.');
+    throw new ApiError(502, 'The cabinet state does not belong to this arcade.');
   }
   const onchainRom = fullState.subarray(OFF_ROM_PUBKEY, OFF_ROM_PUBKEY + 32);
   let romNonZero = false;
@@ -954,7 +983,7 @@ export async function apiStep(context) {
     }
   }
   if (romNonZero && b58encode(onchainRom) !== config.tetrisRomPubkey) {
-    throw new ApiError(502, 'Cabinet state is pinned to a different ROM than the Tetris cartridge.');
+    throw new ApiError(502, 'This cabinet is running a different game than Tetris.');
   }
 
   const metrics = parseTetrisMetrics(fullState);
@@ -998,7 +1027,7 @@ export async function apiRelease(context) {
     if (TOKEN_RE.test(candidate)) token = candidate;
   }
   if (!token) {
-    throw new ApiError(401, 'Missing or invalid player token. Send Authorization: Bearer <32..128 alphanumeric token> or a JSON body with playerToken.');
+    throw new ApiError(401, 'Your player session is missing or invalid. Reload the page and try again.');
   }
   const tokenHash = await sha256Hex(token);
   const res = await env.DB.prepare(

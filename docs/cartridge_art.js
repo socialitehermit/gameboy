@@ -15,8 +15,9 @@ const STICKER = { x: 580, y: 90, w: 376, h: 308 };
 const STICKER_INNER_W = 363;
 const STICKER_INNER_H = 301;
 
-const FONT_SANS = '"Space Grotesk", "Helvetica Neue", Arial, sans-serif';
-const FONT_MONO = '"IBM Plex Mono", ui-monospace, Menlo, monospace';
+export const CARTRIDGE_IDS = ['v2_pq', 'legacy_multi_danger', 'v0_alt', 'v1', 'tetris'];
+
+const FONT_SANS = '"Inter", "Helvetica Neue", Arial, sans-serif';
 
 function rr(g, x, y, w, h, r) {
   g.beginPath();
@@ -116,18 +117,18 @@ const SPECS = {
       g.fillStyle = '#5b37a3';
       for (let i = 0; i < 4; i++) g.fillRect(8, 238 + i * 15, 8, 8);
 
-      txt(g, 'SIMD-0759', 42, 46, `600 19px ${FONT_MONO}`, '#c0ff01');
+      txt(g, 'POST-QUANTUM', 42, 40, `700 17px ${FONT_SANS}`, '#c0ff01');
       g.fillStyle = 'rgba(192,255,1,0.55)';
-      g.fillRect(42, 58, 294, 2);
+      g.fillRect(42, 52, 294, 2);
 
-      txt(g, 'V2 PQ', 38, 138, `700 66px ${FONT_SANS}`, '#ffffff');
-      txt(g, '1.5 SOL', 42, 194, `700 40px ${FONT_SANS}`, '#c0ff01');
+      txt(g, 'V2 PQ', 38, 112, `700 64px ${FONT_SANS}`, '#ffffff');
+      txt(g, '1.5 SOL', 42, 184, `700 38px ${FONT_SANS}`, '#c0ff01');
 
       g.fillStyle = 'rgba(255,255,255,0.32)';
-      g.fillRect(42, 222, 294, 2);
+      g.fillRect(42, 216, 294, 2);
 
-      drawSolanaMark(g, 42, 238, 36, 32, ['#c0ff01', '#b9a2f0', '#ffffff']);
-      txt(g, 'SOLANA SIGNER', 92, 260, `600 16px ${FONT_MONO}`, 'rgba(255,255,255,0.88)');
+      drawSolanaMark(g, 42, 236, 36, 32, ['#c0ff01', '#b9a2f0', '#ffffff']);
+      txt(g, 'SOLANA SIGNER', 92, 258, `700 16px ${FONT_SANS}`, 'rgba(255,255,255,0.90)');
     },
   },
 
@@ -135,13 +136,13 @@ const SPECS = {
     shell: '#b82235',
     bg: '#17181c',
     paint(g) {
-      hazardBand(g, 0, 0, STICKER_INNER_W, 30, '#ffd23f', '#17181c', 15);
-      hazardBand(g, 0, STICKER_INNER_H - 30, STICKER_INNER_W, 30, '#ffd23f', '#17181c', 15);
+      hazardBand(g, 0, 0, STICKER_INNER_W, 28, '#ffd23f', '#17181c', 15);
+      hazardBand(g, 0, STICKER_INNER_H - 28, STICKER_INNER_W, 28, '#ffd23f', '#17181c', 15);
 
-      txt(g, 'DANGER', 20, 104, `700 58px ${FONT_SANS}`, '#ff4455');
-      txt(g, 'LEGACY 3-IX', 20, 158, `700 40px ${FONT_SANS}`, '#ffffff');
-      txt(g, 'SPL APPROVE', 20, 202, `600 25px ${FONT_MONO}`, '#ffd23f');
-      txt(g, '3 INSTRUCTIONS · 1 PAGE', 20, 242, `500 15px ${FONT_MONO}`, '#9aa0ad');
+      txt(g, 'DANGER', 20, 98, `700 56px ${FONT_SANS}`, '#ff4455');
+      txt(g, 'LEGACY 3-IX', 20, 152, `700 38px ${FONT_SANS}`, '#ffffff');
+      txt(g, 'SPL APPROVE', 20, 198, `700 23px ${FONT_SANS}`, '#ffd23f');
+      txt(g, '3 INSTRUCTIONS · 1 PAGE', 20, 240, `600 15px ${FONT_SANS}`, '#9aa0ad');
     },
   },
 
@@ -169,34 +170,34 @@ const SPECS = {
       g.lineWidth = 3;
       g.strokeRect(9, 9, STICKER_INNER_W - 18, STICKER_INNER_H - 18);
 
-      txt(g, 'LOOKUP TABLE', 24, 44, `600 16px ${FONT_MONO}`, '#2b5bc4');
-      txt(g, 'V0 + ALT', 20, 124, `700 58px ${FONT_SANS}`, '#12306e');
+      txt(g, 'LOOKUP TABLE', 24, 42, `700 16px ${FONT_SANS}`, '#2b5bc4');
+      txt(g, 'V0 + ALT', 20, 112, `700 56px ${FONT_SANS}`, '#12306e');
 
       g.fillStyle = '#2b5bc4';
-      g.fillRect(24, 140, 314, 3);
+      g.fillRect(24, 130, 314, 3);
 
       g.fillStyle = '#2b5bc4';
-      rr(g, 24, 156, 136, 44, 6);
+      rr(g, 24, 148, 150, 44, 7);
       g.fill();
-      txt(g, 'ALT #04', 92, 186, `700 24px ${FONT_MONO}`, '#ffffff', 'center');
+      txt(g, 'ALT TABLE', 99, 177, `700 21px ${FONT_SANS}`, '#ffffff', 'center');
 
-      txt(g, '2 IX', 24, 254, `700 40px ${FONT_SANS}`, '#12306e');
+      txt(g, '2 IX', 24, 250, `700 40px ${FONT_SANS}`, '#12306e');
 
       // Technical crosshair
       g.strokeStyle = '#2b5bc4';
       g.lineWidth = 3;
       g.beginPath();
-      g.arc(294, 178, 22, 0, Math.PI * 2);
+      g.arc(294, 176, 22, 0, Math.PI * 2);
       g.stroke();
       g.beginPath();
-      g.moveTo(294, 148);
-      g.lineTo(294, 208);
-      g.moveTo(264, 178);
-      g.lineTo(324, 178);
+      g.moveTo(294, 146);
+      g.lineTo(294, 206);
+      g.moveTo(264, 176);
+      g.lineTo(324, 176);
       g.stroke();
       g.fillStyle = '#2b5bc4';
       g.beginPath();
-      g.arc(294, 178, 4, 0, Math.PI * 2);
+      g.arc(294, 176, 4, 0, Math.PI * 2);
       g.fill();
     },
   },
@@ -212,20 +213,20 @@ const SPECS = {
 
       g.strokeStyle = 'rgba(36,27,16,0.35)';
       g.lineWidth = 2;
-      g.strokeRect(12, 34, STICKER_INNER_W - 24, 250);
+      g.strokeRect(12, 32, STICKER_INNER_W - 24, 252);
 
-      txt(g, 'SOL TRANSFER', 26, 60, `600 16px ${FONT_MONO}`, '#8a5a0c');
-      txt(g, 'V1 TX', 24, 132, `700 64px ${FONT_SANS}`, '#241b10');
+      txt(g, 'SYSTEM PROGRAM', 26, 54, `700 15px ${FONT_SANS}`, '#8a5a0c');
+      txt(g, 'V1 TX', 24, 112, `700 62px ${FONT_SANS}`, '#241b10');
 
       g.fillStyle = '#241b10';
-      rr(g, 24, 150, 122, 46, 8);
+      rr(g, 24, 142, 170, 44, 8);
       g.fill();
-      txt(g, '0x81', 85, 182, `700 28px ${FONT_MONO}`, '#f7ecd4', 'center');
+      txt(g, 'SOL TRANSFER', 109, 170, `700 19px ${FONT_SANS}`, '#f7ecd4', 'center');
 
-      txt(g, '0.25 SOL', 24, 252, `700 38px ${FONT_SANS}`, '#241b10');
+      txt(g, '0.25 SOL', 24, 248, `700 38px ${FONT_SANS}`, '#241b10');
 
       g.fillStyle = '#d98b16';
-      g.fillRect(24, 268, 310, 4);
+      g.fillRect(24, 266, 310, 4);
     },
   },
 
@@ -258,7 +259,7 @@ const SPECS = {
       // Decorative side pieces
       blk(30, 96, light); blk(46, 96, light); blk(62, 96, light); blk(30, 112, light);
       blk(282, 88, mid); blk(298, 88, mid); blk(298, 104, mid); blk(314, 104, mid);
-      txt(g, 'GAME BOY · 1989', STICKER_INNER_W / 2, 274, `600 16px ${FONT_MONO}`, mid, 'center');
+      txt(g, 'GAME BOY · 1989', STICKER_INNER_W / 2, 274, `700 15px ${FONT_SANS}`, mid, 'center');
     },
   },
 };
@@ -393,11 +394,23 @@ function drawFrontHeader(g, spec) {
   g.translate(-cx, -cy);
   g.translate(585, 94);
 
-  // Cover the whole top strip in the shell colour so the generic GAME BOY oval/ridge texture is
-  // replaced by the ModRetro raised header seen on Chromatic cartridges.
+  // Cover the upper front shell & oval grip indent cleanly in the shell colour so no baked
+  // Sketchfab scratches or ghost "GAME BOY" AO pixels appear above the MODRETRO header.
   g.fillStyle = spec.shell;
-  g.fillRect(-78, -96, 524, 95);
+  g.fillRect(-58, -196, 464, 195);
+  // Subtle clean moulded grip recess pill above the MODRETRO header bar.
+  g.fillStyle = 'rgba(0,0,0,0.055)';
+  rr(g, -18, -152, 380, 62, 31);
+  g.fill();
+  g.strokeStyle = 'rgba(0,0,0,0.16)';
+  g.lineWidth = 2.5;
+  rr(g, -18, -152, 380, 62, 31);
+  g.stroke();
+
   // Header panel seam across the top of the front shell.
+  g.fillStyle = spec.shell;
+  rr(g, -54, -80, 452, 72, 10);
+  g.fill();
   g.fillStyle = 'rgba(255,255,255,0.07)';
   rr(g, -54, -80, 452, 72, 10);
   g.fill();
@@ -412,7 +425,7 @@ function drawFrontHeader(g, spec) {
 
   // Embossed MODRETRO wordmark, centered above the label window.
   const text = 'MODRETRO';
-  g.font = '700 50px "Space Grotesk", "Helvetica Neue", Arial, sans-serif';
+  g.font = `700 50px ${FONT_SANS}`;
   g.textAlign = 'center';
   g.textBaseline = 'middle';
   try { g.letterSpacing = '6px'; } catch { /* older canvas */ }

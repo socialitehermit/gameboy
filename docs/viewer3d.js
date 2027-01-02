@@ -2,12 +2,15 @@ import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
-import { preloadCartridgeModel, createCartridgeObject } from './cartridge_art.js?v=8';
+import { preloadCartridgeModel, createCartridgeObject, CARTRIDGE_IDS } from './cartridge_art.js?v=10';
 
 // Single official ModRetro Chromatic "Cloud" colorway (satin white magnesium + lavender-violet A/B + charcoal controls)
 const SHELL_WHITE = '#F5F6F9';
+const HARDWARE_BLACK = '#16181E';
 const BTN_VIOLET = '#8662C0';
 const BTN_CHARCOAL = '#34373D';
+const FONT_SANS = '"Inter", "Helvetica Neue", Arial, sans-serif';
+const VALID_CART_IDS = new Set(CARTRIDGE_IDS);
 
 const NODE = {
   shell: 'CaseShell',
@@ -40,10 +43,13 @@ const MAX_POLAR = Math.PI - 0.35;
 const BUTTON_TRAVEL = 0.022;
 const DPAD_TILT = 0.17;
 const DPAD_TRAVEL = 0.008;
-// Cursor follow: smooth tanh saturation approaches +/-45 deg without a hard stop
-const MAX_CURSOR_TILT = Math.PI / 4;
-const CURSOR_STIFFNESS = 0.85;
-const CURSOR_DAMPING = 0.08;
+// Natural cursor follow with smooth tanh response; stiffens upright when in active use.
+const MAX_CURSOR_YAW = 0.30;
+const MAX_CURSOR_PITCH = 0.21;
+const CURSOR_STIFFNESS = 0.95;
+const IDLE_DAMPING = 0.09;
+const STIFF_DAMPING = 0.22;
+const DEFAULT_INPUT_HOLD_MS = 1800;
 
 const AXIS_X = new THREE.Vector3(1, 0, 0);
 const AXIS_Y = new THREE.Vector3(0, 1, 0);
@@ -53,17 +59,20 @@ const AXIS_NEG_Z = new THREE.Vector3(0, 0, -1);
 const PRESS_TINT = 0.78;
 const DPAD_PRESS_TINT = 0.84;
 
-// Cartridge-insertion timeline (seconds). The 3D cartridge is normalized to height 1 by
-// cartridge_art.js; these values place it at the Chromatic's top-back slot.
-const CART_HEIGHT = 0.94;
-const SLOT_Z = -0.12;
-const DESCENT_START_Y = 2.85;
-const MOUTH_Y = 1.56;
-const SEATED_Y = 0.62;
+// Cartridge seating & insertion timeline.
+// Normalized cartridge.glb group spans [0.78594, 1.0, 0.09779]; non-uniform scale matches
+// real ModRetro Chromatic rear bay proportions [X: -0.4205..+0.4205, Y: 0.042..1.000, Z: -0.102..+0.033]
+// inside the dark-lined [X: -0.431..+0.431, Y: 0.475..1.000, Z: -0.118..+0.040] bay.
+const CART_SCALE_X = 1.070;
+const CART_SCALE_Y = 0.958;
+const CART_SCALE_Z = 1.380;
+const SLOT_Z = -0.0345;
+const DESCENT_START_Y = 2.75;
+const MOUTH_Y = 1.48;
+const SEATED_Y = 0.521;
 const CARD_ART_FILL = 0.725;
-// Extra canvas space above the normal Chromatic view so the inserted cartridge can protrude
-// above the console's top edge without being clipped by the stage box.
-const STAGE_HEADROOM_PX = 80;
+// Subtle headroom for the nearly-flush cartridge lip (Y = 1.012) & top power switch (Y = 1.018).
+const STAGE_HEADROOM_PX = 16;
 const FLY_GROWTH = 1.6;
 const INSERT_FLY_END = 0.70;
 const INSERT_WHIP_END = 0.72;
@@ -202,7 +211,7 @@ function buildSapphireLensMesh() {
   // Crisp "MODRETRO" wordmark centered in the upper sapphire glass border
   g.save();
   g.fillStyle = 'rgba(238, 240, 248, 0.9)';
-  g.font = '700 28px "Space Grotesk", sans-serif';
+  g.font = `700 28px ${FONT_SANS}`;
   g.textAlign = 'center';
   g.textBaseline = 'middle';
   const word = 'MODRETRO';
@@ -277,7 +286,7 @@ function buildFaceplateDecalMesh() {
   const barY = my(-0.062);
   const leftX = mx(-0.452);
   g.fillStyle = '#A9A3BE';
-  g.font = '700 35px "Space Grotesk", sans-serif';
+  g.font = `700 35px ${FONT_SANS}`;
   g.textAlign = 'left';
   g.textBaseline = 'middle';
   const title = 'CHROMATIC';
@@ -286,7 +295,7 @@ function buildFaceplateDecalMesh() {
     g.fillText(ch, tx, barY);
     tx += g.measureText(ch).width + 2.8;
   }
-  g.font = '600 13px "Space Grotesk", sans-serif';
+  g.font = `600 13px ${FONT_SANS}`;
   g.fillText('®', tx + 2, barY - 10);
 
   g.fillStyle = '#9270CC';
@@ -313,7 +322,7 @@ function buildFaceplateDecalMesh() {
 
   // 2. Subtle lavender "B" and "A" legends below ButtonB (0.198, -0.394) and ButtonA (0.403, -0.298)
   g.fillStyle = '#9E88C4';
-  g.font = '700 24px "Space Grotesk", sans-serif';
+  g.font = `700 24px ${FONT_SANS}`;
   g.textAlign = 'center';
   g.textBaseline = 'middle';
   g.save();
@@ -330,7 +339,7 @@ function buildFaceplateDecalMesh() {
 
   // 3. Subtle tilted "SELECT" and "START" legends under the pill buttons
   g.fillStyle = '#A49FB8';
-  g.font = '700 18px "Space Grotesk", sans-serif';
+  g.font = `700 18px ${FONT_SANS}`;
   g.save();
   g.translate(mx(-0.095), my(-0.772));
   g.rotate(-0.44);
@@ -455,26 +464,9 @@ function buildBackDecalMesh() {
   g.arc(mx(0), my(by0 + 0.035), u(0.048), 0.15 * Math.PI, 0.85 * Math.PI);
   g.stroke();
 
-  // Recessed screw wells — the only two real circular recesses in the shell mesh:
-  // centered at (±0.502, -0.575), radius ~0.018.
-  const screw = (x, y) => {
-    g.fillStyle = 'rgba(18,21,29,0.92)';
-    g.beginPath(); g.arc(mx(x), my(y), u(0.017), 0, Math.PI * 2); g.fill();
-    g.fillStyle = 'rgba(105,110,124,0.55)';
-    g.beginPath(); g.arc(mx(x), my(y), u(0.011), 0, Math.PI * 2); g.fill();
-    g.strokeStyle = 'rgba(12,14,20,0.95)';
-    g.lineWidth = u(0.0045);
-    g.beginPath();
-    g.moveTo(mx(x - 0.008), my(y)); g.lineTo(mx(x + 0.008), my(y));
-    g.moveTo(mx(x), my(y - 0.008)); g.lineTo(mx(x), my(y + 0.008));
-    g.stroke();
-  };
-  screw(-0.502, -0.575);
-  screw(0.502, -0.575);
-
   // Subtle embossed wordmark on the battery door.
   g.fillStyle = 'rgba(28,32,42,0.20)';
-  g.font = '700 30px "Space Grotesk", sans-serif';
+  g.font = `700 28px ${FONT_SANS}`;
   g.textAlign = 'center';
   g.textBaseline = 'middle';
   g.fillText('M O D R E T R O', mx(0), my(-0.53));
@@ -499,6 +491,376 @@ function buildBackDecalMesh() {
   mesh.rotation.y = Math.PI;
   mesh.position.set(0, 0, -0.2146);
   return mesh;
+}
+
+/**
+ * Partition CaseShell's indexed BufferGeometry into [shellWhiteMat, hardwareDarkMat]
+ * along exact sculpted CAD pocket boundaries so all 4 screw wells, upper rear rectangular
+ * clip slots, upper side strap slots, bottom battery latch, bottom ports, top switch/IR
+ * pockets, side port slots, and inner cartridge bay cavity render crisp matte-black with
+ * zero floating planes or Z-fighting.
+ */
+function partitionCaseShellMaterials(shellNode) {
+  const whiteMat = new THREE.MeshStandardMaterial(standardParams(SHELL_WHITE, 0.34, 0.05, 0.95));
+  const darkMat = new THREE.MeshStandardMaterial(standardParams(HARDWARE_BLACK, 0.60, 0.06, 0.62));
+
+  shellNode.traverse((obj) => {
+    if (!obj.isMesh || !obj.geometry || !obj.geometry.index) return;
+    const geo = obj.geometry;
+    const pos = geo.attributes.position;
+    const idx = geo.index;
+    const triCount = Math.floor(idx.count / 3);
+    if (!pos || triCount <= 0) {
+      obj.material = whiteMat;
+      return;
+    }
+
+    const oldMats = Array.isArray(obj.material) ? obj.material : [obj.material];
+    for (const m of oldMats) if (m && typeof m.dispose === 'function') m.dispose();
+
+    const whiteTris = [];
+    const darkTris = [];
+
+    for (let t = 0; t < triCount; t++) {
+      const i0 = idx.getX(t * 3);
+      const i1 = idx.getX(t * 3 + 1);
+      const i2 = idx.getX(t * 3 + 2);
+
+      const x0 = pos.getX(i0), y0 = pos.getY(i0), z0 = pos.getZ(i0);
+      const x1 = pos.getX(i1), y1 = pos.getY(i1), z1 = pos.getZ(i1);
+      const x2 = pos.getX(i2), y2 = pos.getY(i2), z2 = pos.getZ(i2);
+
+      const cx = (x0 + x1 + x2) / 3;
+      const cy = (y0 + y1 + y2) / 3;
+      const cz = (z0 + z1 + z2) / 3;
+      const ax = Math.abs(cx);
+      const sx = cx >= 0 ? 1 : -1;
+
+      const ux = x1 - x0, uy = y1 - y0, uz = z1 - z0;
+      const vx = x2 - x0, vy = y2 - y0, vz = z2 - z0;
+      let nx = uy * vz - uz * vy;
+      let ny = uz * vx - ux * vz;
+      let nz = ux * vy - uy * vx;
+      const nLen = Math.hypot(nx, ny, nz) || 1;
+      nx /= nLen;
+      ny /= nLen;
+      nz /= nLen;
+
+      let isDark = false;
+
+      // 1. Upper-left & upper-right rear circular screw counterbores (±0.4975, +0.9272)
+      const dux = ax - 0.4975;
+      const duy = cy - 0.9272;
+      const ru = Math.hypot(dux, duy);
+      const zSkinUpper = -0.1163 + Math.max(0, ax - 0.465) * 0.40;
+      if (ru < 0.0325 && cz < -0.075) {
+        if (ru < 0.0285 || (dux * nx * sx + duy * ny) < -0.02 || cz > zSkinUpper + 0.0020) {
+          isDark = true;
+        }
+      }
+
+      // 2. Upper-left & upper-right rear rectangular clip slots (|X| in 0.470..0.531, Y in 0.786..0.894)
+      if (!isDark && ax > 0.470 && ax < 0.531 && cy > 0.786 && cy < 0.894 && cz < -0.060) {
+        const drx = ax - 0.5005;
+        const dry = cy - 0.8400;
+        if ((drx * nx * sx + dry * ny) < -0.02 || cz > zSkinUpper + 0.0020) {
+          isDark = true;
+        }
+      }
+
+      // 3. Upper-left & upper-right side-seam strap slots (|X| > 0.544, Y in 0.780..0.891)
+      if (!isDark && ax > 0.544 && cy > 0.780 && cy < 0.891 && cz > -0.038 && cz < 0.054) {
+        if (((cy - 0.835) * ny + (cz - 0.008) * nz) < -0.03 || ax < 0.5735) {
+          isDark = true;
+        }
+      }
+
+      // 4. Lower-left & lower-right rear circular screw counterbores (±0.5008, -0.5744)
+      if (!isDark && cy > -0.614 && cy < -0.535 && ax > 0.464 && ax < 0.537 && cz < -0.160) {
+        const dlx = ax - 0.5008;
+        const dly = cy + 0.5744;
+        const rl = Math.hypot(dlx, dly);
+        const zSkinLower = -0.2148 + Math.max(0, ax - 0.470) * 0.36;
+        if (rl < 0.0355 && (rl < 0.0320 || (dlx * nx * sx + dly * ny) < -0.015 || cz > zSkinLower + 0.0020)) {
+          isDark = true;
+        }
+      }
+
+      // 5. Bottom battery-door release latch button (|X| < 0.064, Y in -0.992..-0.948, Z in -0.194..-0.150)
+      if (!isDark && ax < 0.064 && cy < -0.948 && cy > -0.992 && cz > -0.194 && cz < -0.150) {
+        isDark = true;
+      }
+
+      // 6. Bottom recessed ports (3.5mm jack, LED pinhole, USB-C, 10 speaker grille holes)
+      if (!isDark && cy > -0.9980 && cy < -0.930 && cz > 0.078 && cz < 0.182 && ax < 0.410) {
+        isDark = true;
+      }
+
+      // 7. Top pockets (Power switch channel on -X, IR transceiver window on +X)
+      if (!isDark && cy > 0.940 && cy < 0.9965 && cz > 0.043 && cz < 0.148) {
+        if ((cx > -0.452 && cx < -0.211) || (cx > -0.004 && cx < 0.452)) {
+          isDark = true;
+        }
+      }
+
+      // 8. Side seam slots (+X volume wheel slot, -X link port slot)
+      if (!isDark && ax > 0.540 && ax < 0.5755 && cy > 0.010 && cy < 0.261 && cz > 0.015 && cz < 0.086) {
+        isDark = true;
+      }
+
+      // 9. Inner rear cartridge bay cavity (|X| < 0.4335, Y > 0.462, Z in -0.1165..+0.054)
+      if (!isDark && ax < 0.4335 && cy > 0.462 && cz > -0.1165 && cz < 0.054) {
+        const isOuterRearBelowBay = cy < 0.484 && cz < -0.1150 && nz < -0.75;
+        const isTopOuterSkin = cy > 0.9975 && ny > 0.85;
+        if (!isOuterRearBelowBay && !isTopOuterSkin) {
+          isDark = true;
+        }
+      }
+
+      // 10. Interior shell wall behind open screw & slot through-holes
+      if (!isDark && cz > 0.032 && cz < 0.056 && nz < -0.80 && ax < 0.550) {
+        if (cy > 0.460 || (cy > -0.630 && cy < -0.520 && ax > 0.450)) {
+          isDark = true;
+        }
+      }
+      if (!isDark && ax > 0.510 && ax < 0.568 && cy > 0.760 && cy < 0.900 && cz > -0.050 && cz < 0.055 && (nx * sx) < -0.70) {
+        isDark = true;
+      }
+
+      if (isDark) darkTris.push(i0, i1, i2);
+      else whiteTris.push(i0, i1, i2);
+    }
+
+    const totalIdx = whiteTris.length + darkTris.length;
+    const ArrayCtor = pos.count > 65535 ? Uint32Array : Uint16Array;
+    const merged = new ArrayCtor(totalIdx);
+    merged.set(whiteTris, 0);
+    merged.set(darkTris, whiteTris.length);
+
+    geo.setIndex(new THREE.BufferAttribute(merged, 1));
+    geo.clearGroups();
+    if (whiteTris.length > 0) geo.addGroup(0, whiteTris.length, 0);
+    if (darkTris.length > 0) geo.addGroup(whiteTris.length, darkTris.length, 1);
+    obj.material = [whiteMat, darkMat];
+  });
+}
+
+/**
+ * Build 3D Cartridge Bay Liner & Connector Housing + Spring-Loaded Slot Dust-Cover Flap.
+ * Seals the entire rear cartridge bay [X: -0.431..+0.431, Y: 0.470..0.998, Z: -0.116..+0.039]
+ * in matte charcoal/black hardware and exposes setDustCoverOpen(amount01).
+ */
+function buildCartridgeBayAssembly() {
+  const group = new THREE.Group();
+  group.name = 'ModRetroCartridgeBay';
+
+  const linerMat = new THREE.MeshStandardMaterial(standardParams('#181B22', 0.66, 0.06, 0.58));
+  const deepMat = new THREE.MeshStandardMaterial(standardParams('#0F1116', 0.80, 0.04, 0.35));
+  const flapMat = new THREE.MeshStandardMaterial(standardParams('#1D2028', 0.54, 0.07, 0.65));
+  const pinMat = new THREE.MeshStandardMaterial(standardParams('#8E7438', 0.38, 0.72, 0.85));
+
+  // Front inner bay floor wall (ahead of CaseShell's Z = +0.0402 wall, tucked below Y = 0.990)
+  const frontWall = new THREE.Mesh(new THREE.BoxGeometry(0.860, 0.520, 0.0042), linerMat);
+  frontWall.position.set(0, 0.730, 0.0376);
+  group.add(frontWall);
+
+  // Subtle vertical molded guide ribs on the bay inner wall (visible when bay is empty;
+  // behind Z = +0.0330 when a cartridge is seated)
+  const ribGeo = new THREE.BoxGeometry(0.012, 0.456, 0.0022);
+  for (const rx of [-0.30, -0.11, 0.11, 0.30]) {
+    const rib = new THREE.Mesh(ribGeo, deepMat);
+    rib.position.set(rx, 0.716, 0.0352);
+    group.add(rib);
+  }
+
+  // Left & right inner bay side liners + guide cheeks (X in ±[0.4222..0.4308], Y in [0.472..0.974]
+  // so the rear top corner never pokes above CaseShell's rounded rear shoulder bevel)
+  const sideGeo = new THREE.BoxGeometry(0.0086, 0.502, 0.1510);
+  const leftSide = new THREE.Mesh(sideGeo, linerMat);
+  leftSide.position.set(-0.4265, 0.723, -0.0375);
+  group.add(leftSide);
+
+  const rightSide = new THREE.Mesh(sideGeo, linerMat);
+  rightSide.position.set(0.4265, 0.723, -0.0375);
+  group.add(rightSide);
+
+  // Upper-front side cheeks (Z in [-0.045..+0.038], Y in [0.974..0.990]) where the top shell is full height
+  const upperCheekGeo = new THREE.BoxGeometry(0.0086, 0.016, 0.083);
+  const leftUpperCheek = new THREE.Mesh(upperCheekGeo, linerMat);
+  leftUpperCheek.position.set(-0.4265, 0.982, -0.0035);
+  group.add(leftUpperCheek);
+
+  const rightUpperCheek = new THREE.Mesh(upperCheekGeo, linerMat);
+  rightUpperCheek.position.set(0.4265, 0.982, -0.0035);
+  group.add(rightUpperCheek);
+
+  // Bottom bay throat seal & connector housing sill (Y in [0.466..0.483])
+  const bottomSill = new THREE.Mesh(new THREE.BoxGeometry(0.860, 0.017, 0.1535), linerMat);
+  bottomSill.position.set(0, 0.4745, -0.0385);
+  group.add(bottomSill);
+
+  // Deep recessed 32-pin edge-connector slot throat (visible only when peering down into empty slot)
+  const slotWell = new THREE.Mesh(new THREE.BoxGeometry(0.710, 0.006, 0.056), deepMat);
+  slotWell.position.set(0, 0.4835, -0.0392);
+  group.add(slotWell);
+
+  const pinStrip = new THREE.Mesh(new THREE.BoxGeometry(0.640, 0.003, 0.012), pinMat);
+  pinStrip.position.set(0, 0.4852, -0.0392);
+  group.add(pinStrip);
+
+  // Spring-loaded upper dust-cover flap hinged along the front-upper edge (Y = 0.974, Z = +0.0355)
+  const dustCoverPivot = new THREE.Group();
+  dustCoverPivot.name = 'CartridgeDustCoverPivot';
+  dustCoverPivot.position.set(0, 0.974, 0.0355);
+  group.add(dustCoverPivot);
+
+  // Flap spans X in [-0.421..+0.421] (0.842 wide) and local Z in [-0.1455..0] (world Z: -0.110..+0.0355 when closed)
+  const flapPlate = new THREE.Mesh(new THREE.BoxGeometry(0.842, 0.0055, 0.1455), flapMat);
+  flapPlate.position.set(0, 0, -0.07275);
+  dustCoverPivot.add(flapPlate);
+
+  // Subtle molded seam ridge & rear lip across the dust cover so it reads as real hinged hardware
+  const flapSeam = new THREE.Mesh(new THREE.BoxGeometry(0.836, 0.0022, 0.006), deepMat);
+  flapSeam.position.set(0, 0.0032, -0.074);
+  dustCoverPivot.add(flapSeam);
+
+  const flapRearLip = new THREE.Mesh(new THREE.BoxGeometry(0.840, 0.0075, 0.008), linerMat);
+  flapRearLip.position.set(0, -0.001, -0.1415);
+  dustCoverPivot.add(flapRearLip);
+
+  function setDustCoverOpen(amount01) {
+    const t = clamp01(amount01);
+    // Closed: slight 1.5 deg upward spring preload; Open: folds -88.5 deg downward flat against Z = +0.0355
+    dustCoverPivot.rotation.x = 0.026 * (1 - t) - Math.PI * 0.492 * t;
+  }
+  setDustCoverOpen(0);
+
+  return { group, setDustCoverOpen };
+}
+
+/**
+ * Build 3D dark hardware accents seated inside CaseShell's sculpted CAD pockets:
+ * - 4x black-oxide cross-head screws + backing plugs (upper & lower rear screw wells)
+ * - 2x upper rear rectangular clip-slot backing plugs + 2x upper side-seam slot plugs
+ * - Top sliding matte-black Power Switch (-X) + flush dark-smoked IR window (+X)
+ * - Side serrated matte-black Volume Wheel & Menu Button (+X) + recessed Link Port (-X)
+ */
+function buildHardwareAccents() {
+  const group = new THREE.Group();
+  group.name = 'ModRetroHardwareAccents';
+
+  const plugMat = new THREE.MeshStandardMaterial(standardParams('#0E1015', 0.82, 0.04, 0.30));
+  const hwMat = new THREE.MeshStandardMaterial(standardParams('#1C1F27', 0.48, 0.08, 0.72));
+  const screwHeadMat = new THREE.MeshStandardMaterial(standardParams('#20242E', 0.40, 0.34, 0.80));
+  const slotDarkMat = new THREE.MeshStandardMaterial(standardParams('#090A0E', 0.88, 0.05, 0.20));
+  const irGlassMat = new THREE.MeshStandardMaterial(standardParams('#0D0F15', 0.16, 0.08, 1.15));
+
+  function makeScrewUnit(x, y, z, tiltY, wellRadius, headRadius) {
+    const unit = new THREE.Group();
+    unit.position.set(x, y, z);
+    unit.rotation.y = tiltY;
+
+    const wellPlug = new THREE.Mesh(new THREE.CylinderGeometry(wellRadius, wellRadius, 0.012, 24), plugMat);
+    wellPlug.rotation.x = Math.PI / 2;
+    wellPlug.position.z = 0.004;
+    unit.add(wellPlug);
+
+    const head = new THREE.Mesh(new THREE.CylinderGeometry(headRadius, headRadius, 0.0055, 24), screwHeadMat);
+    head.rotation.x = Math.PI / 2;
+    head.position.z = -0.001;
+    unit.add(head);
+
+    const crossW = headRadius * 1.22;
+    const crossT = headRadius * 0.22;
+    const barA = new THREE.Mesh(new THREE.BoxGeometry(crossW, crossT, 0.0022), slotDarkMat);
+    barA.position.z = -0.0034;
+    unit.add(barA);
+
+    const barB = new THREE.Mesh(new THREE.BoxGeometry(crossT, crossW, 0.0022), slotDarkMat);
+    barB.position.z = -0.0034;
+    unit.add(barB);
+
+    return unit;
+  }
+
+  // Upper-left & upper-right rear screws (±0.4975, +0.9272)
+  group.add(makeScrewUnit(0.4975, 0.9272, -0.1020, -0.37, 0.025, 0.0150));
+  group.add(makeScrewUnit(-0.4975, 0.9272, -0.1020, 0.37, 0.025, 0.0150));
+
+  // Lower-left & lower-right rear screws (±0.5008, -0.5744)
+  group.add(makeScrewUnit(0.5008, -0.5744, -0.2025, -0.34, 0.028, 0.0162));
+  group.add(makeScrewUnit(-0.5008, -0.5744, -0.2025, 0.34, 0.028, 0.0162));
+
+  // Upper-left & upper-right rear rectangular clip-slot deep backing plugs (±0.5005, +0.8400)
+  const rectPlugGeo = new THREE.BoxGeometry(0.052, 0.100, 0.014);
+  for (const sx of [1, -1]) {
+    const rp = new THREE.Mesh(rectPlugGeo, plugMat);
+    rp.position.set(sx * 0.5005, 0.8400, -0.0915);
+    rp.rotation.y = -sx * 0.38;
+    group.add(rp);
+  }
+
+  // Upper-left & upper-right side-seam strap slot backing plugs (±0.556, +0.835, +0.008)
+  const sideStrapPlugGeo = new THREE.BoxGeometry(0.014, 0.102, 0.078);
+  for (const sx of [1, -1]) {
+    const sp = new THREE.Mesh(sideStrapPlugGeo, plugMat);
+    sp.position.set(sx * 0.556, 0.835, 0.008);
+    group.add(sp);
+  }
+
+  // Top Power Switch (-X pocket: X in [-0.450..-0.213], Y_floor = 0.985, Z in [0.045..0.146])
+  const pwrBase = new THREE.Mesh(new THREE.BoxGeometry(0.228, 0.012, 0.094), plugMat);
+  pwrBase.position.set(-0.331, 0.988, 0.0955);
+  group.add(pwrBase);
+
+  const pwrKnob = new THREE.Mesh(new THREE.BoxGeometry(0.086, 0.025, 0.066), hwMat);
+  pwrKnob.position.set(-0.354, 1.002, 0.0955);
+  group.add(pwrKnob);
+
+  const pwrRidgeGeo = new THREE.BoxGeometry(0.0065, 0.0055, 0.054);
+  for (const rx of [-0.370, -0.354, -0.338]) {
+    const ridge = new THREE.Mesh(pwrRidgeGeo, hwMat);
+    ridge.position.set(rx, 1.0165, 0.0955);
+    group.add(ridge);
+  }
+
+  // Top smoked IR transceiver window (+X pocket: X in [-0.002..+0.450], Z in [0.045..0.146])
+  const irWin = new THREE.Mesh(new THREE.BoxGeometry(0.442, 0.013, 0.095), irGlassMat);
+  irWin.position.set(0.224, 0.989, 0.0955);
+  group.add(irWin);
+
+  // +X Side (left edge in rear view): serrated matte-black Volume Wheel + Menu Button
+  const wheelGroup = new THREE.Group();
+  wheelGroup.position.set(0.506, 0.158, 0.048);
+  const wheelDisc = new THREE.Mesh(new THREE.CylinderGeometry(0.085, 0.085, 0.032, 36), hwMat);
+  wheelDisc.rotation.x = Math.PI / 2;
+  wheelGroup.add(wheelDisc);
+
+  const toothGeo = new THREE.BoxGeometry(0.0055, 0.0045, 0.030);
+  const toothCount = 24;
+  for (let i = 0; i < toothCount; i++) {
+    const a = (i / toothCount) * Math.PI * 2;
+    const tooth = new THREE.Mesh(toothGeo, plugMat);
+    tooth.position.set(Math.cos(a) * 0.0855, Math.sin(a) * 0.0855, 0);
+    tooth.rotation.z = a;
+    wheelGroup.add(tooth);
+  }
+  group.add(wheelGroup);
+
+  const menuBtn = new THREE.Mesh(new THREE.CapsuleGeometry(0.010, 0.044, 6, 12), hwMat);
+  menuBtn.position.set(0.5735, -0.078, 0.046);
+  group.add(menuBtn);
+
+  // -X Side (right edge in rear view): dark recessed EXT Link Cable port insert
+  const extHousing = new THREE.Mesh(new THREE.BoxGeometry(0.022, 0.178, 0.046), plugMat);
+  extHousing.position.set(-0.562, 0.109, 0.046);
+  group.add(extHousing);
+
+  const extTongue = new THREE.Mesh(new THREE.BoxGeometry(0.010, 0.118, 0.009), hwMat);
+  extTongue.position.set(-0.565, 0.109, 0.046);
+  group.add(extTongue);
+
+  return group;
 }
 
 function disposeObjectTree(root) {
@@ -545,11 +907,18 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
   let resizeObserver = null;
   let activePointer = null;
   let orbitDragging = false;
+  let pointerNormX = 0;
+  let pointerNormY = 0;
   let targetYaw = 0;
   let targetPitch = 0;
   let curYaw = 0;
   let curPitch = 0;
+  let activeUse = false;
+  let activeUseUntil = 0;
   let signing = false;
+  let seatedCartId = null;
+  let pendingInsertCartId = null;
+  let bayAssembly = null;
   let scene = null;
   let camera = null;
   let controls = null;
@@ -595,6 +964,8 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
     if (cleanedUp) return;
     cleanedUp = true;
     activePointer = null;
+    pendingInsertCartId = null;
+    seatedCartId = null;
     insertToken++;
     insert = null;
     if (renderer) renderer.setAnimationLoop(null);
@@ -753,8 +1124,8 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
       });
     }
 
-    // Apply single official ModRetro Chromatic Cloud (White + Violet) colorway
-    tuneNodeMaterials(nodes[NODE.shell], standardParams(SHELL_WHITE, 0.34, 0.05, 0.95));
+    // Apply single official ModRetro Chromatic Cloud (White + Violet) colorway + dark CAD recesses
+    partitionCaseShellMaterials(nodes[NODE.shell]);
     dpadMats = tuneNodeMaterials(nodes[NODE.dpad], standardParams(BTN_CHARCOAL, 0.54, 0.06, 0.85));
     startMats = tuneNodeMaterials(nodes[NODE.start], standardParams(BTN_CHARCOAL, 0.54, 0.06, 0.85));
     selectMats = tuneNodeMaterials(nodes[NODE.select], standardParams(BTN_CHARCOAL, 0.54, 0.06, 0.85));
@@ -773,8 +1144,13 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
 
     // Add crisp front faceplate decal (CHROMATIC + lavender bars + A/B/SELECT/START + corner stripes)
     modelRoot.add(buildFaceplateDecalMesh());
-    // Back shell details: battery cover seam, screw wells at real recesses, cartridge slot shadow
+    // Back battery door seam & subtle wordmark
     modelRoot.add(buildBackDecalMesh());
+    // 3D dark-lined cartridge bay + spring-loaded dust-cover flap
+    bayAssembly = buildCartridgeBayAssembly();
+    modelRoot.add(bayAssembly.group);
+    // 3D black hardware screws, slot plugs, top power switch & IR window, side volume wheel & menu button
+    modelRoot.add(buildHardwareAccents());
 
     // Unlit, untonemapped IPS LCD texture seated cleanly inside the sapphire lens
     const lcdMaterial = new THREE.MeshBasicMaterial({ map: canvasTexture, toneMapped: false });
@@ -853,10 +1229,20 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
       modelRoot.updateMatrixWorld(true);
     }
 
+    function setActiveUse(isActive) {
+      activeUse = Boolean(isActive);
+    }
+
+    function notifyUserInput(holdMs = DEFAULT_INPUT_HOLD_MS) {
+      const ms = Number.isFinite(holdMs) ? Math.max(0, holdMs) : DEFAULT_INPUT_HOLD_MS;
+      activeUseUntil = Math.max(activeUseUntil, performance.now() + ms);
+    }
+
     function pressVisual(name, down) {
       const key = String(name || '').toLowerCase();
       if (!BUTTON_NAMES.has(key)) return false;
       const want = Boolean(down);
+      if (want) notifyUserInput(DEFAULT_INPUT_HOLD_MS);
       if (pressed.has(key) === want) return false;
       if (want) pressed.add(key);
       else pressed.delete(key);
@@ -902,6 +1288,7 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
       e.preventDefault();
       try { domEl.setPointerCapture(e.pointerId); } catch { /* ignore */ }
       domEl.style.cursor = 'pointer';
+      notifyUserInput(DEFAULT_INPUT_HOLD_MS);
       pressVisual(name, true);
       if (typeof cb.onButtonDown === 'function') cb.onButtonDown(name);
     };
@@ -940,27 +1327,8 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
     window.addEventListener('pointerup', onPointerRelease, true);
     window.addEventListener('pointercancel', onPointerRelease, true);
 
-    // Soft cursor tracking (max +/-45 deg via tanh); locks straight forward when hovered over the handheld
-    const handheldLocalBox = localBoundingBox(nodes[NODE.shell]);
-    const shellInvWorld = new THREE.Matrix4();
-    const localRay = new THREE.Ray();
-    const hoverNdc = new THREE.Vector2();
-    const hoverRaycaster = new THREE.Raycaster();
-
-    function isHoveringHandheld(clientX, clientY) {
-      if (handheldLocalBox.isEmpty()) return false;
-      const rect = domEl.getBoundingClientRect();
-      if (!rect.width || !rect.height) return false;
-      if (clientX < rect.left || clientX > rect.right || clientY < rect.top || clientY > rect.bottom) return false;
-      hoverNdc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
-      hoverNdc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
-      hoverRaycaster.setFromCamera(hoverNdc, camera);
-      tiltGroup.updateMatrixWorld(true);
-      shellInvWorld.copy(nodes[NODE.shell].matrixWorld).invert();
-      localRay.copy(hoverRaycaster.ray).applyMatrix4(shellInvWorld);
-      return localRay.intersectsBox(handheldLocalBox);
-    }
-
+    // Natural window-wide cursor tracking; attenuates as camera orbits away from front (+Z)
+    // and stiffens smoothly upright whenever the user is actively interacting with the handheld.
     const canHover = window.matchMedia && window.matchMedia('(hover: hover)').matches;
     onControlsStart = () => { orbitDragging = true; };
     onControlsEnd = () => { orbitDragging = false; };
@@ -968,23 +1336,16 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
     controls.addEventListener('end', onControlsEnd);
 
     onGlobalPointerMove = (e) => {
-      if (insert || !canHover || e.pointerType === 'touch' || orbitDragging) return;
-      if (isHoveringHandheld(e.clientX, e.clientY)) {
-        targetYaw = 0;
-        targetPitch = 0;
-        return;
-      }
+      if (!canHover || e.pointerType === 'touch') return;
       const rect = domEl.getBoundingClientRect();
-      const cx = rect.left + rect.width * 0.5;
-      const cy = rect.top + rect.height * 0.5;
-      const nx = (e.clientX - cx) / Math.max(window.innerWidth * 0.5, 1);
-      const ny = (e.clientY - cy) / Math.max(window.innerHeight * 0.5, 1);
-      targetYaw = MAX_CURSOR_TILT * Math.tanh(nx * CURSOR_STIFFNESS);
-      targetPitch = MAX_CURSOR_TILT * Math.tanh(ny * CURSOR_STIFFNESS);
+      const cx = rect.width > 0 ? rect.left + rect.width * 0.5 : window.innerWidth * 0.5;
+      const cy = rect.height > 0 ? rect.top + rect.height * 0.5 : window.innerHeight * 0.5;
+      pointerNormX = (e.clientX - cx) / Math.max(window.innerWidth * 0.5, 1);
+      pointerNormY = (e.clientY - cy) / Math.max(window.innerHeight * 0.5, 1);
     };
     onGlobalPointerLeave = () => {
-      targetYaw = 0;
-      targetPitch = 0;
+      pointerNormX = 0;
+      pointerNormY = 0;
     };
     window.addEventListener('pointermove', onGlobalPointerMove, { passive: true });
     document.addEventListener('mouseleave', onGlobalPointerLeave);
@@ -1110,32 +1471,116 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
       if (controls) controls.enabled = !activePointer;
     }
 
+    function ensureCartHolder() {
+      if (!cartHolder) {
+        cartHolder = new THREE.Group();
+        cartHolder.name = 'CartridgeFly';
+        scene.add(cartHolder);
+      }
+      return cartHolder;
+    }
+
     function detachInsertedCart() {
       if (!cartHolder) return;
       if (cartHolder.parent && cartHolder.parent !== scene) cartHolder.parent.remove(cartHolder);
       if (cartHolder.parent !== scene) scene.add(cartHolder);
     }
 
+    function mountSeatedCartObject(cartId, cartObj) {
+      if (cleanedUp || !tiltGroup || !cartObj) return;
+      ensureCartHolder();
+      if (cartPivot && cartPivot !== cartObj.group) cartHolder.remove(cartPivot);
+      cartPivot = cartObj.group;
+      if (cartObj.group.parent !== cartHolder) cartHolder.add(cartObj.group);
+      if (cartHolder.parent && cartHolder.parent !== tiltGroup) cartHolder.parent.remove(cartHolder);
+      if (cartHolder.parent !== tiltGroup) tiltGroup.add(cartHolder);
+      cartHolder.visible = true;
+      cartHolder.position.set(0, SEATED_Y, SLOT_Z);
+      cartHolder.quaternion.identity();
+      cartHolder.scale.set(CART_SCALE_X, CART_SCALE_Y, CART_SCALE_Z);
+      seatedCartId = cartId;
+      if (bayAssembly) bayAssembly.setDustCoverOpen(1);
+    }
+
     function finishInsert(a) {
       if (insert === a) insert = null;
+      pendingInsertCartId = null;
       restoreAfterInsert(a);
       if (cartHolder) {
-        // Leave the cartridge visibly seated, parented to the console so it follows orbit/tilt.
         cartHolder.visible = true;
         cartHolder.position.set(0, SEATED_Y, SLOT_Z);
         cartHolder.quaternion.identity();
-        cartHolder.scale.setScalar(CART_HEIGHT);
-        if (tiltGroup) tiltGroup.add(cartHolder);
+        cartHolder.scale.set(CART_SCALE_X, CART_SCALE_Y, CART_SCALE_Z);
+        if (tiltGroup && cartHolder.parent !== tiltGroup) {
+          if (cartHolder.parent) cartHolder.parent.remove(cartHolder);
+          tiltGroup.add(cartHolder);
+        }
       }
+      if (a && a.cartId) seatedCartId = a.cartId;
+      if (bayAssembly) bayAssembly.setDustCoverOpen(1);
     }
 
     function cancelInsert() {
       insertToken++;
+      pendingInsertCartId = null;
       if (!insert) return;
       const a = insert;
       insert = null;
       if (cartHolder) cartHolder.visible = false;
       restoreAfterInsert(a);
+      if (bayAssembly) bayAssembly.setDustCoverOpen(seatedCartId ? 1 : 0);
+    }
+
+    function setSeatedCartridge(cartId) {
+      if (cleanedUp || !scene || !tiltGroup) return Promise.resolve(false);
+      if (!cartId) {
+        cancelInsert();
+        seatedCartId = null;
+        if (cartHolder) cartHolder.visible = false;
+        if (bayAssembly) bayAssembly.setDustCoverOpen(0);
+        return Promise.resolve(true);
+      }
+      const id = String(cartId);
+      if (!VALID_CART_IDS.has(id)) {
+        console.warn(`[modretro] unknown cartridge id: ${id}`);
+        return Promise.resolve(false);
+      }
+      // If this exact cartridge is already mid-insert animation (or loading for insert), let it finish!
+      if ((insert && insert.cartId === id) || pendingInsertCartId === id) {
+        seatedCartId = id;
+        return Promise.resolve(true);
+      }
+      // Cancel any in-flight insert animation for a different cartridge.
+      if (insert || pendingInsertCartId) {
+        cancelInsert();
+      }
+      const token = ++insertToken;
+      seatedCartId = id;
+      const cached = cartCache.get(id);
+      if (cached) {
+        mountSeatedCartObject(id, cached);
+        return Promise.resolve(true);
+      }
+      if (cartHolder) cartHolder.visible = false;
+      if (bayAssembly) bayAssembly.setDustCoverOpen(0);
+      return getCartObject(id)
+        .then((cartObj) => {
+          if (token !== insertToken || cleanedUp) return false;
+          mountSeatedCartObject(id, cartObj);
+          return true;
+        })
+        .catch((err) => {
+          if (token === insertToken) {
+            seatedCartId = null;
+            if (bayAssembly) bayAssembly.setDustCoverOpen(0);
+          }
+          console.warn('[modretro] failed to seat cartridge:', err && err.message ? err.message : err);
+          return false;
+        });
+    }
+
+    function getSeatedCartridge() {
+      return seatedCartId;
     }
 
     function beginInsert(token, cartId, cartObj, options) {
@@ -1151,11 +1596,7 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
       const stageRect = containerEl.getBoundingClientRect();
       if (!stageRect.width || !stageRect.height) return;
 
-      if (!cartHolder) {
-        cartHolder = new THREE.Group();
-        cartHolder.name = 'CartridgeFly';
-        scene.add(cartHolder);
-      }
+      ensureCartHolder();
       detachInsertedCart();
       if (cartPivot && cartPivot !== cartObj.group) cartHolder.remove(cartPivot);
       cartPivot = cartObj.group;
@@ -1164,6 +1605,8 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
       cartHolder.position.set(0, 0, 0);
       cartHolder.quaternion.identity();
       cartHolder.scale.setScalar(1);
+      seatedCartId = cartId;
+      if (bayAssembly) bayAssembly.setDustCoverOpen(0);
 
       if (activePointer) releaseActive();
       orbitDragging = false;
@@ -1227,26 +1670,37 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
 
     async function playCartridgeInsert(cartId, options = {}) {
       if (cleanedUp || !scene || !camera || !controls) return;
+      const id = String(cartId || '');
+      if (!VALID_CART_IDS.has(id)) return;
       const token = ++insertToken;
+      pendingInsertCartId = id;
+      seatedCartId = id;
       if (insert) {
         const prev = insert;
         insert = null;
         if (cartHolder) cartHolder.visible = false;
         restoreAfterInsert(prev);
       }
-      let cartObj = cartCache.get(cartId);
+      if (cartHolder) cartHolder.visible = false;
+      if (bayAssembly) bayAssembly.setDustCoverOpen(0);
+      let cartObj = cartCache.get(id);
       if (!cartObj) {
         try {
-          cartObj = await getCartObject(cartId);
+          cartObj = await getCartObject(id);
         } catch (err) {
+          if (token === insertToken) {
+            pendingInsertCartId = null;
+            seatedCartId = null;
+          }
           console.warn('[modretro] cartridge art unavailable:', err && err.message ? err.message : err);
           return;
         }
         if (token !== insertToken || cleanedUp) return;
       }
       if (token !== insertToken || cleanedUp) return;
+      pendingInsertCartId = null;
       try {
-        beginInsert(token, cartId, cartObj, options);
+        beginInsert(token, id, cartObj, options);
       } catch (err) {
         console.warn('[modretro] cartridge animation skipped:', err && err.message ? err.message : err);
         cancelInsert();
@@ -1312,9 +1766,10 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
           cartHolder.scale.setScalar(worldH);
           const roll = 0.12 * Math.sin(tA * Math.PI * 1.1);
           cartHolder.quaternion.copy(camera.quaternion).multiply(CARD_VIEW_OFFSET).multiply(LABEL_TO_FRONT).multiply(tmpQuat.setFromAxisAngle(AXIS_Z, roll));
+          if (bayAssembly) bayAssembly.setDustCoverOpen(0);
         } else if (t < INSERT_SEAT_END) {
           // Phase 2/3: drop straight down from off-screen above, vertically aligned with the
-          // top-back slot (x=0, yaw/roll=0, label facing front), then seat with a small bounce.
+          // top-back slot (x=0, yaw/roll=0, label facing rear), pushing open the dust-cover flap.
           cartHolder.visible = true;
           let y;
           if (t < INSERT_SEAT_START) {
@@ -1325,18 +1780,23 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
             y -= 0.055 * Math.sin(bounce * Math.PI);
           } else {
             const tC = clamp01((t - INSERT_SEAT_START) / (INSERT_SEAT_END - INSERT_SEAT_START));
-            const eC = easeOutBack(tC, 1.6);
+            const eC = easeOutBack(tC, 1.45);
             y = MOUTH_Y + (SEATED_Y - MOUTH_Y) * eC;
           }
           cartHolder.position.set(0, y, SLOT_Z);
           cartHolder.quaternion.identity();
-          cartHolder.scale.setScalar(CART_HEIGHT);
+          cartHolder.scale.set(CART_SCALE_X, CART_SCALE_Y, CART_SCALE_Z);
+          if (bayAssembly) {
+            const cartBottomY = y - 0.5 * CART_SCALE_Y;
+            bayAssembly.setDustCoverOpen(clamp01((0.995 - cartBottomY) / 0.165));
+          }
         } else {
           // Phase 4: the cartridge stays visibly seated in the slot.
           cartHolder.visible = true;
           cartHolder.position.set(0, SEATED_Y, SLOT_Z);
           cartHolder.quaternion.identity();
-          cartHolder.scale.setScalar(CART_HEIGHT);
+          cartHolder.scale.set(CART_SCALE_X, CART_SCALE_Y, CART_SCALE_Z);
+          if (bayAssembly) bayAssembly.setDustCoverOpen(1);
         }
       }
 
@@ -1345,7 +1805,7 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
 
     function resetCamera() {
       if (cleanedUp) return;
-      if (insert) cancelInsert();
+      if (insert) finishInsert(insert);
       targetYaw = 0;
       targetPitch = 0;
       curYaw = 0;
@@ -1363,21 +1823,36 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
       if (!signing && signingLight) signingLight.intensity = 0;
     }
 
+    const camDirTmp = new THREE.Vector3();
     renderer.setAnimationLoop(() => {
       if (cleanedUp) return;
+      const now = performance.now();
       if (insert) {
-        updateInsert(performance.now());
+        updateInsert(now);
       } else {
         controls.update();
       }
       if (tiltGroup && !insert) {
-        curYaw += (targetYaw - curYaw) * CURSOR_DAMPING;
-        curPitch += (targetPitch - curPitch) * CURSOR_DAMPING;
+        const inUse = activeUse || now < activeUseUntil || pressed.size > 0 || activePointer !== null || signing || orbitDragging;
+        let damping = IDLE_DAMPING;
+        if (inUse) {
+          targetYaw = 0;
+          targetPitch = 0;
+          damping = STIFF_DAMPING;
+        } else {
+          camDirTmp.copy(camera.position).sub(controls.target);
+          const dist = camDirTmp.length();
+          const frontAlign = dist > 1e-5 ? Math.max(0, camDirTmp.z / dist) : 1;
+          targetYaw = frontAlign * MAX_CURSOR_YAW * Math.tanh(pointerNormX * CURSOR_STIFFNESS);
+          targetPitch = frontAlign * MAX_CURSOR_PITCH * Math.tanh(pointerNormY * CURSOR_STIFFNESS);
+        }
+        curYaw += (targetYaw - curYaw) * damping;
+        curPitch += (targetPitch - curPitch) * damping;
         tiltGroup.rotation.y = curYaw;
         tiltGroup.rotation.x = curPitch;
       }
       if (signingLight) {
-        const target = signing ? 0.65 + 0.35 * Math.sin(performance.now() * 0.009) : 0;
+        const target = signing ? 0.65 + 0.35 * Math.sin(now * 0.009) : 0;
         signingLight.intensity += (target - signingLight.intensity) * 0.25;
       }
       renderer.render(scene, camera);
@@ -1394,6 +1869,10 @@ export async function createModRetroViewer(containerEl, lcdCanvas, callbacks = {
       playCartridgeInsert,
       preloadCartridges,
       isInsertAnimating: () => Boolean(insert),
+      setSeatedCartridge,
+      getSeatedCartridge,
+      setActiveUse,
+      notifyUserInput,
       destroy: cleanup,
     };
   } catch (err) {

@@ -16,14 +16,14 @@
     }
   }
   </script>
-  <link rel="stylesheet" href="vendor/fonts/fonts.css?v=1" />
-  <link rel="stylesheet" href="style.css?v=30" />
+  <link rel="stylesheet" href="vendor/fonts/fonts.css?v=2" />
+  <link rel="stylesheet" href="style.css?v=31" />
   <link rel="preload" href="assets/modretro.glb?v=4" as="fetch" crossorigin />
   <link rel="modulepreload" href="vendor/three/build/three.module.js" />
   <link rel="modulepreload" href="vendor/three/addons/loaders/GLTFLoader.js" />
   <link rel="modulepreload" href="vendor/three/addons/controls/OrbitControls.js" />
   <link rel="modulepreload" href="vendor/three/addons/environments/RoomEnvironment.js" />
-  <link rel="modulepreload" href="viewer3d.js?v=21" />
+  <link rel="modulepreload" href="viewer3d.js?v=22" />
 </head>
 <body>
   <header class="topbar">
@@ -59,6 +59,7 @@
   <main class="workbench">
     <aside id="sigLeftCol" class="col-left" aria-label="Signature cartridges">
       <div id="cartGrid" class="cart-grid" role="group" aria-label="Select signature cartridge"></div>
+      <div id="tetrisCartSlot" class="tetris-cart-slot" role="group" aria-label="Play Tetris on Solana"></div>
     </aside>
 
     <aside id="tetrisLeftCol" class="col-left" aria-label="Mainnet Tetris" hidden>
@@ -69,10 +70,18 @@
             <span class="win-dot dot-y"></span>
             <span class="win-dot dot-g"></span>
           </div>
-          <strong class="win-title">Mainnet Tetris</strong>
+          <strong class="win-title">Tetris on Solana</strong>
           <span class="win-spacer" aria-hidden="true"></span>
         </div>
         <div class="win-body">
+          <div class="tetris-cart-header">
+            <img src="assets/carts/tetris.webp?v=5" alt="" width="440" height="520" decoding="async" />
+            <div>
+              <strong>Tetris</strong>
+              <span>Live on Solana · 5 arcade cabinets</span>
+            </div>
+          </div>
+
           <div class="arcade-status-row">
             <span id="tetrisAllowancePill" class="arcade-pill">Checking…</span>
             <span id="tetrisCabinetPill" class="arcade-pill">5 / 5 cabinets open</span>
@@ -87,10 +96,10 @@
 
           <div id="tetrisStartBox" class="tetris-box" hidden>
             <label class="field-row">
-              <span>Leaderboard name</span>
+              <span>Your name for the leaderboard</span>
               <input id="tetrisNameInput" type="text" maxlength="16" placeholder="Enter your name (1–16 chars)" autocomplete="off" spellcheck="false" />
             </label>
-            <button type="button" id="startTetrisRunBtn" class="btn btn-primary">Start Mainnet Run</button>
+            <button type="button" id="startTetrisRunBtn" class="btn btn-primary">Play Tetris</button>
           </div>
 
           <div id="tetrisLiveBox" class="tetris-box" hidden>
@@ -100,12 +109,12 @@
                 <span id="tScore" class="metric-v">0</span>
               </div>
               <div class="metric">
-                <span class="metric-k">Lines · Lv</span>
-                <span id="tLines" class="metric-v">0 · Lv 1</span>
+                <span class="metric-k">Lines</span>
+                <span id="tLines" class="metric-v">0</span>
               </div>
               <div class="metric">
-                <span class="metric-k">Batch</span>
-                <span id="tBatch" class="metric-v">–</span>
+                <span class="metric-k">Level</span>
+                <span id="tLevel" class="metric-v">1</span>
               </div>
             </div>
             <div class="tetris-live-meta">
@@ -118,23 +127,25 @@
           <div id="tetrisMsg" class="arcade-msg" role="status"></div>
 
           <details id="tetrisTopupDetails" class="topup-details" hidden>
-            <summary id="tetrisTopupSummary">Top up Compete… to play forever (0.01 SOL = 2,000 txs)</summary>
+            <summary id="tetrisTopupSummary">Add more games (0.01 SOL ≈ 20 games)</summary>
             <div id="tetrisTopupBox" class="tetris-topup-box">
               <section class="arcade-step">
                 <div class="arcade-step-head">
                   <span class="arcade-step-num">1</span>
-                  <strong>Your sending wallet</strong>
+                  <strong>Save your sending wallet</strong>
                 </div>
+                <span id="arcadeWalletSaved" class="arcade-wallet-saved" hidden></span>
                 <label class="field-row">
                   <span>Sending wallet</span>
-                  <input id="arcadeWalletInput" type="text" placeholder="Paste wallet address you'll send from" autocomplete="off" spellcheck="false" />
+                  <input id="arcadeWalletInput" type="text" placeholder="Paste the wallet address you'll send from" autocomplete="off" spellcheck="false" />
                 </label>
                 <label class="field-row">
-                  <span>Leaderboard handle <em>(optional)</em></span>
+                  <span>Leaderboard name <em>(optional)</em></span>
                   <input id="arcadeNameInput" type="text" maxlength="16" placeholder="Leaderboard name (optional)" autocomplete="off" spellcheck="false" />
                 </label>
                 <div class="btn-row">
                   <button type="button" id="saveWalletBtn" class="btn btn-primary">Save Wallet</button>
+                  <button type="button" id="useWalletBtn" class="btn" hidden>Use Wallet</button>
                   <button type="button" id="recoverWalletBtn" class="btn" hidden title="Sign a recovery message with your browser wallet to link this browser to an existing player">Verify &amp; Recover via Wallet Signature</button>
                 </div>
               </section>
@@ -145,37 +156,47 @@
                 <div class="arcade-step-head">
                   <span class="arcade-step-num">2</span>
                   <strong>Send SOL to Compete…</strong>
-                  <span class="arcade-rate">0.01 SOL = 2,000 txs</span>
+                  <span class="arcade-rate">0.01 SOL ≈ 20 games</span>
                 </div>
-                <div class="arcade-address-row">
-                  <code id="arcadeSponsorAddr" class="arcade-address">Competes2zprAMzXTGK5m8UG7pC9Cx5pGUJTfHgUNhcA</code>
-                  <button type="button" id="copySponsorBtn" class="btn">Copy Address</button>
+                <div id="arcadeStep2Locked" class="arcade-locked">Save your sending wallet in Step 1 first to unlock the deposit address, so we know which transfer is yours.</div>
+                <div id="arcadeStep2Unlocked" class="arcade-step2-unlocked" hidden>
+                  <div id="arcadeAddressWrap" class="arcade-address-row" hidden>
+                    <code id="arcadeSponsorAddr" class="arcade-address">Competes2zprAMzXTGK5m8UG7pC9Cx5pGUJTfHgUNhcA</code>
+                    <button type="button" id="copySponsorBtn" class="btn" hidden>Copy Address</button>
+                  </div>
+                  <div class="btn-row">
+                    <button type="button" id="sendSolBtn" class="btn btn-primary" hidden>Send 0.01 SOL (~20 games)</button>
+                    <button type="button" id="checkDepositBtn" class="btn" hidden>Check Deposit</button>
+                  </div>
+                  <div id="arcadeTopupStatus" class="arcade-topup-status">Save your sending wallet to auto-check deposits.</div>
                 </div>
-                <div class="btn-row">
-                  <button type="button" id="sendSolBtn" class="btn btn-primary" hidden>Send 0.01 SOL via Wallet</button>
-                  <button type="button" id="checkDepositBtn" class="btn">Check Deposit</button>
-                </div>
-                <div id="arcadeTopupStatus" class="arcade-topup-status">Save your sending wallet to auto-check deposits.</div>
               </section>
             </div>
           </details>
+
+          <section id="tetrisTxSection" class="tetris-tx-section">
+            <div class="tetris-tx-head">
+              <strong>Your Solana Transactions</strong>
+              <span id="tetrisTxCount" class="tetris-tx-count">0</span>
+            </div>
+            <div id="tetrisTxEmpty" class="tetris-tx-empty">Start a game to see every move confirmed live on Solana.</div>
+            <div id="tetrisTxFeed" class="tetris-tx-feed" aria-live="polite"></div>
+          </section>
         </div>
       </div>
     </aside>
 
     <section id="handheldCol" class="handheld-col" aria-label="Interactive ModRetro Chromatic">
       <div class="control-dock" role="toolbar" aria-label="View and proofs controls">
-        <button type="button" id="viewSwitchBtn" class="mode-switch" data-view="signatures" role="switch" aria-checked="false" aria-label="Switch between Signatures and Tetris views">
-          <span class="ms-opt ms-left" data-view="signatures">Signatures</span>
-          <span class="ms-track" aria-hidden="true"><span class="ms-thumb"></span></span>
-          <span class="ms-opt ms-right" data-view="tetris">Tetris</span>
-        </button>
-        <span class="dock-sep" aria-hidden="true"></span>
+        <a id="dockGithubLink" class="dock-btn" href="https://github.com/socialitehermit/gameboy" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <div class="dock-nav" role="tablist" aria-label="Switch page">
+          <button type="button" id="viewSignaturesBtn" class="dock-nav-btn active" data-view="signatures" role="tab" aria-selected="true">Signatures</button>
+          <button type="button" id="viewTetrisBtn" class="dock-nav-btn" data-view="tetris" role="tab" aria-selected="false">Tetris</button>
+        </div>
         <button type="button" id="openProofsBtn" class="dock-btn" aria-haspopup="dialog" aria-controls="proofsModal">
           <span>Lean proofs</span>
           <span id="proofsCountBadge" class="dock-count">26</span>
         </button>
-        <span id="dockCabinetsBadge" class="arcade-pill" hidden>5 / 5 cabinets open</span>
       </div>
 
       <div id="stage3d" class="stage-3d" role="group" aria-label="Interactive 3D ModRetro Chromatic">
@@ -203,16 +224,42 @@
       </div>
 
       <div id="gameHelp" class="game-help" hidden>
-        <span class="game-help-item"><kbd>←</kbd><kbd>↑</kbd><kbd>↓</kbd><kbd>→</kbd> / <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> <em>D-pad</em></span>
-        <span class="game-help-item"><kbd>Z</kbd> / <kbd>Space</kbd> <em>A</em></span>
-        <span class="game-help-item"><kbd>X</kbd> <em>B</em></span>
-        <span class="game-help-item"><kbd>Enter</kbd> <em>Start</em></span>
-        <span class="game-help-item"><kbd>Q</kbd> / <kbd>Backspace</kbd> <em>Select</em></span>
-        <span class="game-help-item game-help-hint">or tap the handheld buttons</span>
+        <div class="help-cluster help-move">
+          <div class="help-pads">
+            <div class="help-dpad" aria-label="Arrow keys">
+              <kbd class="key-up">↑</kbd>
+              <kbd class="key-left">←</kbd>
+              <kbd class="key-down">↓</kbd>
+              <kbd class="key-right">→</kbd>
+            </div>
+            <div class="help-dpad" aria-label="W A S D keys">
+              <kbd class="key-up">W</kbd>
+              <kbd class="key-left">A</kbd>
+              <kbd class="key-down">S</kbd>
+              <kbd class="key-right">D</kbd>
+            </div>
+          </div>
+          <span class="help-caption">Move</span>
+        </div>
+        <div class="help-cluster help-actions">
+          <div class="help-actions-row">
+            <span class="help-action help-action-b"><kbd>X</kbd><em>B</em></span>
+            <span class="help-action help-action-a"><span class="help-keys"><kbd>Z</kbd><kbd>Space</kbd></span><em>A</em></span>
+          </div>
+          <span class="help-caption">Actions</span>
+        </div>
+        <div class="help-cluster help-system">
+          <div class="help-system-row">
+            <span class="help-sys"><kbd>Backspace</kbd><em>Select</em></span>
+            <span class="help-sys"><kbd>Enter</kbd><em>Start</em></span>
+          </div>
+          <span class="help-caption">System</span>
+        </div>
+        <p class="help-hint">Or click the buttons directly on the Game Boy</p>
       </div>
     </section>
 
-    <aside id="sigRightCol" class="col-right" aria-label="Simulation status and transactions">
+    <aside id="sigRightCol" class="col-right" aria-label="Transaction preview and activity">
       <div class="win right-card">
         <div class="win-bar">
           <div class="win-dots" aria-hidden="true">
@@ -220,7 +267,7 @@
             <span class="win-dot dot-y"></span>
             <span class="win-dot dot-g"></span>
           </div>
-          <strong id="chainLabel" class="win-title">Simulated</strong>
+          <strong id="chainLabel" class="win-title">Transaction Preview</strong>
           <span class="win-bar-actions">
             <button type="button" id="downloadRomBtn" class="link-btn" hidden>Download .gb</button>
           </span>
@@ -228,49 +275,49 @@
 
         <div class="win-body">
           <div class="telemetry-row">
-          <div class="metric">
-            <span class="metric-k">Status</span>
-            <span id="mStatus" class="metric-v">STANDBY</span>
-          </div>
-          <div class="metric">
-            <span class="metric-k" id="mPageLabel">Page</span>
-            <span id="mPage" class="metric-v">-</span>
-          </div>
-          <div class="metric">
-            <span class="metric-k">CU</span>
-            <span id="mCu" class="metric-v">-</span>
-          </div>
-        </div>
-
-        <div class="divider"></div>
-
-        <div id="sigBlock" class="sig-block" hidden>
-          <div class="sig-head">
-            <strong id="sigHeadLabel">Ed25519 signature</strong>
-            <span id="verifyBadge" class="verify-badge"></span>
-          </div>
-          <pre id="sigHex" class="mono-box"></pre>
-          <div id="keylessPrompt" class="keyless-prompt" hidden>
-            <strong id="keylessTitle">Keyless passphrase (0/4)</strong>
-            <p id="keylessBody" class="note">0 key bytes in cartridge ROM. Tap 4 buttons on the Chromatic (passphrase: ↑ ↓ ← →) to derive the key in temporary RAM, sign, and shred it 8x.</p>
-            <div class="keyless-controls">
-              <button type="button" id="demoKeyBtn" class="btn btn-primary">Tap Passphrase (↑ ↓ ← →)</button>
-              <div class="keyless-pad" role="group" aria-label="Keyless passphrase buttons">
-                <button type="button" class="btn keyless-pad-btn" data-btn="up" aria-label="Up">▲</button>
-                <button type="button" class="btn keyless-pad-btn" data-btn="down" aria-label="Down">▼</button>
-                <button type="button" class="btn keyless-pad-btn" data-btn="left" aria-label="Left">◀</button>
-                <button type="button" class="btn keyless-pad-btn" data-btn="right" aria-label="Right">▶</button>
-                <button type="button" class="btn keyless-pad-btn" data-btn="a" aria-label="A">A</button>
-                <button type="button" class="btn keyless-pad-btn" data-btn="b" aria-label="B">B</button>
-              </div>
+            <div class="metric">
+              <span class="metric-k">Status</span>
+              <span id="mStatus" class="metric-v">Standby</span>
+            </div>
+            <div class="metric">
+              <span class="metric-k" id="mPageLabel">Screen</span>
+              <span id="mPage" class="metric-v">–</span>
+            </div>
+            <div class="metric">
+              <span class="metric-k">Security</span>
+              <span id="mSecurity" class="metric-v">Simulated</span>
             </div>
           </div>
-          <div id="scrubStrip" class="scrub-strip" hidden></div>
-        </div>
 
-        <div id="txFeed" class="tx-feed" aria-live="polite">
-          <div id="txEmpty" class="tx-empty">Pick a cartridge to start.</div>
-        </div>
+          <div class="divider"></div>
+
+          <div id="sigBlock" class="sig-block" hidden>
+            <div class="sig-head">
+              <strong id="sigHeadLabel">Ed25519 signature</strong>
+              <span id="verifyBadge" class="verify-badge"></span>
+            </div>
+            <pre id="sigHex" class="sig-box"></pre>
+            <div id="keylessPrompt" class="keyless-prompt" hidden>
+              <strong id="keylessTitle">Tap 4-button passphrase (0/4)</strong>
+              <p id="keylessBody" class="note">This cartridge stores no private key. Tap 4 buttons on the Game Boy (demo: ↑ ↓ ← →) to derive a one-time key, sign the transaction, and wipe memory clean.</p>
+              <div class="keyless-controls">
+                <button type="button" id="demoKeyBtn" class="btn btn-primary">Auto-tap demo key (↑ ↓ ← →)</button>
+                <div class="keyless-pad" role="group" aria-label="Keyless passphrase buttons">
+                  <button type="button" class="btn keyless-pad-btn" data-btn="up" aria-label="Up">▲</button>
+                  <button type="button" class="btn keyless-pad-btn" data-btn="down" aria-label="Down">▼</button>
+                  <button type="button" class="btn keyless-pad-btn" data-btn="left" aria-label="Left">◀</button>
+                  <button type="button" class="btn keyless-pad-btn" data-btn="right" aria-label="Right">▶</button>
+                  <button type="button" class="btn keyless-pad-btn" data-btn="a" aria-label="A">A</button>
+                  <button type="button" class="btn keyless-pad-btn" data-btn="b" aria-label="B">B</button>
+                </div>
+              </div>
+            </div>
+            <div id="scrubStrip" class="scrub-strip" hidden></div>
+          </div>
+
+          <div id="txFeed" class="tx-feed" aria-live="polite">
+            <div id="txEmpty" class="tx-empty">Pick a cartridge on the left to inspect and sign a transaction.</div>
+          </div>
         </div>
       </div>
     </aside>
@@ -283,19 +330,18 @@
             <span class="win-dot dot-y"></span>
             <span class="win-dot dot-g"></span>
           </div>
-          <strong class="win-title">Mainnet Leaderboard</strong>
+          <strong class="win-title">Leaderboard</strong>
           <div class="win-bar-actions">
             <button type="button" id="refreshLeaderboardBtn" class="link-btn" title="Refresh leaderboard from Mainnet">Refresh</button>
           </div>
         </div>
-        <p class="leaderboard-sub">Verified on-chain inside <code>GameBoyCab…</code> &middot; 1 free run, top up <code>Compete…</code> to play forever</p>
+        <p class="leaderboard-sub">Live Tetris scores verified on Solana. Your first game is free.</p>
         <div class="leaderboard-body" role="region" aria-label="Mainnet Tetris leaderboard">
           <div class="lb-row lb-head" aria-hidden="true">
-            <span>Rank</span>
+            <span>#</span>
             <span>Player</span>
             <span class="lb-score">Score</span>
-            <span class="lb-lines">Lines &middot; Lv</span>
-            <span class="lb-proof-h">Proof</span>
+            <span class="lb-proof-h">Tx</span>
           </div>
           <div id="leaderboardEmpty" class="leaderboard-empty">Loading leaderboard…</div>
           <div id="leaderboardRows" class="leaderboard-rows"></div>
@@ -327,6 +373,6 @@
     </div>
   </div>
 
-  <script type="module" src="app.js?v=53"></script>
+  <script type="module" src="app.js?v=54"></script>
 </body>
 </html>

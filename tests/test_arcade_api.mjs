@@ -10,7 +10,7 @@
 // Run: node tests/test_arcade_api.mjs
 
 import { DatabaseSync } from 'node:sqlite';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import crypto from 'node:crypto';
@@ -329,6 +329,8 @@ class MockSolanaRpc {
     this.slot = 1;
     this.fakeSigCounter = 0;
     this.onStep = null;
+    this.onSend = null;
+    this.sendAttempts = 0;
     this.failNextSend = null;
     this.txFetchCount = 0;
     this.sigFetchCount = 0;
@@ -477,6 +479,8 @@ class MockSolanaRpc {
   }
 
   async handleSendTransaction(b64, opts) {
+    this.sendAttempts++;
+    if (typeof this.onSend === 'function') await this.onSend({ attempt: this.sendAttempts });
     if (this.failNextSend) {
       const f = this.failNextSend;
       this.failNextSend = null;
@@ -865,8 +869,16 @@ await section('1. status + auth', async () => {
 });
 
 await section('2. free boot claims slot 0 (name required, Tetris-only)', async () => {
+  // 7 boot StepFrames: Tx #1 runs frames 1-2, Tx #2 fast-forwards frames 3-7.
+  // Frames 1-6 leave the LCD off; frame 7 turns the LCD on (ffe1 = 0x25, visible Tetris screen).
   setMainScript([
-    (s) => writeTetrisState(s, { score: [0x99, 0x99, 0x99], lines: [0x9a, 0x00], level: 0x09, hramC0: 0x77, ffe1: 0x01 }),
+    () => {},
+    () => {},
+    () => {},
+    () => {},
+    () => {},
+    () => {},
+    (s) => writeTetrisState(s, { score: [0x99, 0x99, 0x99], lines: [0x9a, 0x00], level: 0x09, hramC0: 0x77, ffe1: 0x25 }),
   ]);
 
   const badJson = await call(bootPost, makeCtx(mainEnv, { method: 'POST', path: '/api/boot', token: TOKEN_A, rawBody: '{not json' }));
@@ -914,6 +926,9 @@ await section('2. free boot claims slot 0 (name required, Tetris-only)', async (
   bootSlot = r.json?.slotPubkey;
   eq(bootSlot, SLOT0, 'boot claims pool slot 0');
   check(typeof bootSig === 'string' && b58decode(bootSig).length === 64, 'boot signature is a 64-byte base58 signature');
+  eq(r.json?.bootSignatures?.length, 2, 'boot returns 2 bootSignatures (init + fast-forward)');
+  eq(r.json?.signature, r.json?.bootSignatures?.[1], 'boot signature = final fast-forward tx signature');
+  check(b58decode(r.json?.bootSignatures?.[0] || '').length === 64, 'bootSignatures[0] is a 64-byte base58 signature');
 
   const stateBytes = fromBase64(r.json?.stateBase64 || '');
   eq(stateBytes.length, COMPACT_STATE_SIZE, 'boot stateBase64 decodes to 8,192 B compact Zero-RLE StateAcct');
@@ -922,7 +937,8 @@ await section('2. free boot claims slot 0 (name required, Tetris-only)', async (
   eq(parsed.compact, true, 'boot StateAcct compact=true');
   eq(parsed.raw.length, STATE_SIZE, 'parseStateAccount unpacks compact state to 22,560 B');
   eq(parsed.initialized, 1, 'boot StateAcct initialized=1');
-  eq(parsed.frameCount, 1, 'boot StateAcct frameCount=1');
+  eq(parsed.frameCount, 7, 'boot StateAcct frameCount=7 (fast-forwarded to visible screen)');
+  eq(parseTetrisMetrics(parsed.raw).ffe1, 0x25, 'boot StateAcct lands on visible Tetris screen (ffe1=0x25)');
   eq(parsed.romPubkey, TETRIS_ROM_PUBKEY, 'boot StateAcct pins TETRIS_ROM_PUBKEY at offset 80');
 
   eq(r.json?.player?.freeState, 1, 'boot player.freeState=1');
@@ -945,24 +961,47 @@ await section('2. free boot claims slot 0 (name required, Tetris-only)', async (
   eq(claim?.ip_hash, sha256Hex(IP_A + 'test-salt'), 'ip_hash = sha256(ip + salt)');
   check(!JSON.stringify(claim).includes(IP_A), 'raw IP absent from ip_free_claims');
 
-  // Verify the exact 3-account ABI of the boot transaction.
-  eq(mainMock.sentTxs.length, 1, 'one boot tx sent');
-  const tx = mainMock.sentTxs[0];
-  eq(tx.header.numRequiredSignatures, 1, 'boot tx requires 1 signature (sponsor deduped)');
-  eq(tx.signatures.length, 1, 'boot tx carries 1 signature');
-  eq(tx.accountKeys[0], sponsorKp.pubkey, 'sponsor is fee payer at account index 0');
-  eq(tx.accountKeys.filter((k) => k === sponsorKp.pubkey).length, 1, 'sponsor appears exactly once in account keys');
-  eq(tx.instructions.length, 3, 'boot tx has 3 instructions');
-  eq(tx.instructions[0].programId, COMPUTE_BUDGET, 'boot ix0 = ComputeBudget');
-  eq(tx.instructions[0].data[0], 2, 'boot ix0 SetComputeUnitLimit discriminator');
-  eq(readU32LE(tx.instructions[0].data, 1), 1_200_000, 'boot cuLimit = 1,200,000');
-  eq(tx.instructions[1].programId, DEFAULT_PROGRAM_ID, 'boot ix1 = gameboy program');
-  deepEq([...tx.instructions[1].data], [0], 'boot ix1 data = [0x00]');
-  deepEq(tx.instructions[1].keys.map((k) => k.pubkey), [TETRIS_ROM_PUBKEY, SLOT0, sponsorKp.pubkey], 'initIx 3 accounts [rom, state, sponsor]');
-  deepEq(tx.instructions[1].keys.map((k) => [k.isSigner, k.isWritable]), [[false, false], [false, true], [true, true]], 'initIx account flags (sponsor signer+writable as fee payer)');
-  eq(tx.instructions[2].programId, DEFAULT_PROGRAM_ID, 'boot ix2 = gameboy program');
-  deepEq([...tx.instructions[2].data], [2, 0, 25000 & 0xff, (25000 >> 8) & 0xff, 1], 'boot StepFrame data [2, bootJoy=0, 25000, renderPpu=1]');
-  deepEq(tx.instructions[2].keys.map((k) => k.pubkey), [TETRIS_ROM_PUBKEY, SLOT0, sponsorKp.pubkey], 'stepFrameIx 3 accounts [rom, state, sponsor]');
+  // Verify the exact 3-account ABI of both boot txs (Tx #1: init + 2 frames; Tx #2: 5 fast-forward frames).
+  eq(mainMock.sentTxs.length, 2, 'two boot txs sent (init + fast-forward)');
+  const tx1 = mainMock.sentTxs[0];
+  const tx2 = mainMock.sentTxs[1];
+  eq(r.json?.bootSignatures?.[0], tx1.signature, 'bootSignatures[0] = Tx #1 signature');
+  eq(r.json?.bootSignatures?.[1], tx2.signature, 'bootSignatures[1] = Tx #2 signature');
+  eq(r.json?.signature, tx2.signature, 'response signature = Tx #2 signature');
+
+  eq(tx1.header.numRequiredSignatures, 1, 'boot Tx #1 requires 1 signature (sponsor deduped)');
+  eq(tx1.signatures.length, 1, 'boot Tx #1 carries 1 signature');
+  eq(tx1.accountKeys[0], sponsorKp.pubkey, 'Tx #1 sponsor is fee payer at account index 0');
+  eq(tx1.accountKeys.filter((k) => k === sponsorKp.pubkey).length, 1, 'Tx #1 sponsor appears exactly once in account keys');
+  eq(tx1.instructions.length, 4, 'boot Tx #1 has 4 instructions (CU + Init + 2 StepFrame)');
+  eq(tx1.instructions[0].programId, COMPUTE_BUDGET, 'boot Tx #1 ix0 = ComputeBudget');
+  eq(tx1.instructions[0].data[0], 2, 'boot Tx #1 ix0 SetComputeUnitLimit discriminator');
+  eq(readU32LE(tx1.instructions[0].data, 1), 1_400_000, 'boot Tx #1 cuLimit = 1,400,000');
+  eq(tx1.instructions[1].programId, DEFAULT_PROGRAM_ID, 'boot Tx #1 ix1 = gameboy program');
+  deepEq([...tx1.instructions[1].data], [0], 'boot Tx #1 ix1 data = [0x00]');
+  deepEq(tx1.instructions[1].keys.map((k) => k.pubkey), [TETRIS_ROM_PUBKEY, SLOT0, sponsorKp.pubkey], 'initIx 3 accounts [rom, state, sponsor]');
+  deepEq(tx1.instructions[1].keys.map((k) => [k.isSigner, k.isWritable]), [[false, false], [false, true], [true, true]], 'initIx account flags (sponsor signer+writable as fee payer)');
+  eq(tx1.instructions[2].programId, DEFAULT_PROGRAM_ID, 'boot Tx #1 ix2 = gameboy program');
+  deepEq([...tx1.instructions[2].data], [2, 0, 25000 & 0xff, (25000 >> 8) & 0xff, 0], 'boot Tx #1 ix2 StepFrame data [2, bootJoy=0, 25000, renderPpu=0]');
+  deepEq([...tx1.instructions[3].data], [2, 0, 25000 & 0xff, (25000 >> 8) & 0xff, 1], 'boot Tx #1 ix3 StepFrame data [2, bootJoy=0, 25000, renderPpu=1]');
+  deepEq(tx1.instructions[2].keys.map((k) => k.pubkey), [TETRIS_ROM_PUBKEY, SLOT0, sponsorKp.pubkey], 'Tx #1 StepFrame 3 accounts [rom, state, sponsor]');
+
+  eq(tx2.header.numRequiredSignatures, 1, 'boot Tx #2 requires 1 signature (sponsor deduped)');
+  eq(tx2.signatures.length, 1, 'boot Tx #2 carries 1 signature');
+  eq(tx2.accountKeys[0], sponsorKp.pubkey, 'Tx #2 sponsor is fee payer at account index 0');
+  eq(tx2.accountKeys.filter((k) => k === sponsorKp.pubkey).length, 1, 'Tx #2 sponsor appears exactly once in account keys');
+  eq(tx2.instructions.length, 6, 'boot Tx #2 has 6 instructions (CU + 5 StepFrame)');
+  eq(tx2.instructions[0].programId, COMPUTE_BUDGET, 'boot Tx #2 ix0 = ComputeBudget');
+  eq(readU32LE(tx2.instructions[0].data, 1), 1_400_000, 'boot Tx #2 cuLimit = 1,400,000');
+  deepEq([...tx2.instructions[1].data], [2, 0, 25000 & 0xff, (25000 >> 8) & 0xff, 0], 'boot Tx #2 ix1 StepFrame data [2, joy=0, 25000, renderPpu=0]');
+  deepEq([...tx2.instructions[2].data], [2, 0, 25000 & 0xff, (25000 >> 8) & 0xff, 0], 'boot Tx #2 ix2 StepFrame data [2, joy=0, 25000, renderPpu=0]');
+  deepEq([...tx2.instructions[3].data], [2, 0, 17000 & 0xff, (17000 >> 8) & 0xff, 0], 'boot Tx #2 ix3 StepFrame data [2, joy=0, 17000, renderPpu=0]');
+  deepEq([...tx2.instructions[4].data], [2, 0, 17000 & 0xff, (17000 >> 8) & 0xff, 0], 'boot Tx #2 ix4 StepFrame data [2, joy=0, 17000, renderPpu=0]');
+  deepEq([...tx2.instructions[5].data], [2, 0, 17000 & 0xff, (17000 >> 8) & 0xff, 1], 'boot Tx #2 ix5 StepFrame data [2, joy=0, 17000, renderPpu=1]');
+  for (let i = 1; i <= 5; i++) {
+    eq(tx2.instructions[i].programId, DEFAULT_PROGRAM_ID, `boot Tx #2 ix${i} = gameboy program`);
+    deepEq(tx2.instructions[i].keys.map((k) => k.pubkey), [TETRIS_ROM_PUBKEY, SLOT0, sponsorKp.pubkey], `boot Tx #2 ix${i} 3 accounts [rom, state, sponsor]`);
+  }
 
   const st = await call(statusGet, makeCtx(mainEnv, { path: '/api/status', token: TOKEN_A, ip: IP_A }));
   eq(st.json?.poolAvailable, 4, 'status poolAvailable=4 after boot');
@@ -1279,6 +1318,8 @@ await section('5. register-wallet, top-up credits, recovery, paid play', async (
   eq(paidBoot.json?.player?.txCredits, 3868, 'paid boot consumes 1 credit -> 3,868');
   eq(paidBoot.json?.player?.freeState, 2, 'paid boot leaves freeState=2');
   eq(paidBoot.json?.player?.freeTxsLeft, 0, 'paid boot leaves freeTxsLeft=0');
+  eq(paidBoot.json?.bootSignatures?.length, 2, 'paid boot returns 2 bootSignatures');
+  eq(parseStateAccount(fromBase64(paidBoot.json?.stateBase64 || '')).frameCount, 7, 'paid boot advances 7 frames for 1 credit');
 
   const paidStep = await call(stepPost, makeCtx(mainEnv, {
     method: 'POST', path: '/api/step', token: TOKEN_C, ip: IP_C,
@@ -1384,6 +1425,8 @@ await section('5. register-wallet, top-up credits, recovery, paid play', async (
   }));
   eq(failedBoot.status, 502, 'RPC failure during boot -> 502');
   eq(failedBoot.json?.ok, false, 'failed boot ok=false');
+  eq(failedBoot.json?.error, 'Solana transaction failed; your game allowance was not charged.', 'failed boot returns human-legible refund message');
+  eq(failedBoot.json?.bootSignatures, undefined, 'failed boot returns no bootSignatures');
   eq(dbPlayer(mainSqlite, TOKEN_C).tx_credits, 4113, 'failed boot refunds credit');
   eq(dbSlot(mainSqlite, 0).leased_by, null, 'failed boot releases slot');
 });
@@ -1413,6 +1456,8 @@ await section('6. leaderboard ordering + tie-break', async () => {
   }));
   eq(bootB.status, 200, 'B paid boot -> 200');
   eq(bootB.json?.player?.txCredits, 1, 'B credit after boot -> 1');
+  eq(bootB.json?.bootSignatures?.length, 2, 'B paid boot fast-forwards in 2 txs');
+  eq(parseStateAccount(fromBase64(bootB.json?.stateBase64 || '')).frameCount, 7, 'B paid boot advances 7 frames for 1 credit');
   const slotB = bootB.json?.slotPubkey;
   const stepB = await call(stepPost, makeCtx(mainEnv, {
     method: 'POST', path: '/api/step', token: TOKEN_B, ip: IP_B,
@@ -1465,6 +1510,7 @@ await section('6. leaderboard ordering + tie-break', async () => {
   eq(midRun402.status, 402, 'mid-run out of credits -> 402');
   eq(midRun402.json?.ok, false, '402 ok=false');
   eq(midRun402.json?.code, 'NEED_TOPUP', 'mid-run 402 code=NEED_TOPUP');
+  eq(midRun402.json?.error, 'Out of games. Send SOL to Compete… and click Check Deposit to add more games.', 'mid-run 402 exact out-of-games message');
   eq(mainMock.sentTxs.length, txCountBefore402, '402 sends no tx');
   eq(midRun402.json?.poolAvailable, 5, '402 response carries live poolAvailable=5 (cabinet released)');
   eq(midRun402.json?.player?.activeSlotPubkey, null, '402 response player has no active cabinet');
@@ -1772,7 +1818,7 @@ await section('8b. full 22,560 B StateAcct pool account', async () => {
   eq(F.mock.accounts.get(slot0)?.data.length, STATE_SIZE, 'on-chain slot0 account is 22,560 B full');
   const bootParsed = parseStateAccount(bootBytes);
   eq(bootParsed.compact, false, 'full parseStateAccount compact=false');
-  eq(bootParsed.frameCount, 1, 'full boot StateAcct frameCount=1');
+  eq(bootParsed.frameCount, 7, 'full boot StateAcct frameCount=7');
   eq(bootParsed.romPubkey, TETRIS_ROM_PUBKEY, 'full boot StateAcct romPubkey');
 
   const step = await call(stepPost, makeCtx(F.env, {
@@ -1784,7 +1830,7 @@ await section('8b. full 22,560 B StateAcct pool account', async () => {
   eq(step.json?.poolAvailable, 0, 'full-account step poolAvailable=0 (single slot leased)');
   const stepBytes = fromBase64(step.json?.stateBase64 || '');
   eq(stepBytes.length, STATE_SIZE, 'full step stateBase64 decodes to 22,560 bytes');
-  eq(parseStateAccount(stepBytes).frameCount, 2, 'full step StateAcct frameCount=2');
+  eq(parseStateAccount(stepBytes).frameCount, 8, 'full step StateAcct frameCount=8');
 });
 
 // ===========================================================================
@@ -2194,6 +2240,175 @@ await section('10. multi-RPC failover + v1 tx + release + paid Game Over', async
   eq(overP2.json?.player?.bestTxSig, overP2.json?.signature, 'bestTxSig = Game Over signature');
   eq(overP2.json?.poolAvailable, 5, 'second paid Game Over returns cabinet to pool');
   eq(dbSlot(EP.sqlite, 0).leased_by, null, 'second paid Game Over releases slot0');
+});
+
+// ===========================================================================
+// 11. Fast-forward boot: 1 charge for 7 frames, graceful Tx #2 fallback
+// ===========================================================================
+await section('11. fast-forward boot charge + fallback', async () => {
+  // 11a. Free boot: 2 txs advance 7 frames and burn exactly 1 free move.
+  const A = freshEnv({ poolSize: 2 });
+  A.mock.onStep = () => {};
+  const tokenFree = 'g'.repeat(64);
+  const freeBoot = await call(bootPost, makeCtx(A.env, {
+    method: 'POST', path: '/api/boot', token: tokenFree, ip: IP_A, body: { displayName: 'freefast' },
+  }));
+  eq(freeBoot.status, 200, '11a free fast-forward boot -> 200');
+  eq(freeBoot.json?.bootSignatures?.length, 2, '11a free boot returns 2 bootSignatures');
+  eq(A.mock.sentTxs.length, 2, '11a free boot sends exactly 2 txs');
+  eq(A.mock.sentTxs[0].instructions.length, 4, '11a Tx #1 = CU + Init + 2 StepFrames');
+  eq(A.mock.sentTxs[1].instructions.length, 6, '11a Tx #2 = CU + 5 StepFrames');
+  eq(readU32LE(A.mock.sentTxs[0].instructions[0].data, 1), 1_400_000, '11a Tx #1 cuLimit = 1,400,000');
+  eq(readU32LE(A.mock.sentTxs[1].instructions[0].data, 1), 1_400_000, '11a Tx #2 cuLimit = 1,400,000');
+  deepEq(freeBoot.json?.bootSignatures, [A.mock.sentTxs[0].signature, A.mock.sentTxs[1].signature], '11a bootSignatures = [sig1, sig2]');
+  eq(freeBoot.json?.signature, A.mock.sentTxs[1].signature, '11a response signature = Tx #2');
+  eq(parseStateAccount(fromBase64(freeBoot.json?.stateBase64 || '')).frameCount, 7, '11a free boot advances 7 frames');
+  eq(freeBoot.json?.player?.freeTxsLeft, 179, '11a freeTxsLeft=179 (only 1 free tx burned)');
+  const freeRow = dbPlayer(A.sqlite, tokenFree);
+  eq(freeRow.free_state, 1, '11a freeState=1');
+  eq(freeRow.free_txs_used, 1, '11a 7 frames cost exactly 1 free tx');
+  eq(freeRow.tx_credits, 0, '11a free boot consumes no paid credits');
+  eq(dbSlot(A.sqlite, 0).leased_by, sha256Hex(tokenFree), '11a slot stays leased');
+  eq(dbSlot(A.sqlite, 0).last_tx_sig, A.mock.sentTxs[1].signature, '11a last_tx_sig = final boot signature');
+
+  // 11a-paid. Paid boot: 7 frames across 2 txs costs exactly 1 credit.
+  const releaseFree = await call(releasePost, makeCtx(A.env, {
+    method: 'POST', path: '/api/release', token: tokenFree, ip: IP_A, body: {},
+  }));
+  eq(releaseFree.status, 200, '11a release free slot -> 200');
+  const tokenPaid = 'h'.repeat(64);
+  const regPaid = await call(registerWalletPost, makeCtx(A.env, {
+    method: 'POST', path: '/api/register-wallet', token: tokenPaid, ip: IP_B,
+    body: { senderWallet: senderA.pubkey, displayName: 'paidfast' },
+  }));
+  eq(regPaid.status, 200, '11a paid player register -> 200');
+  await A.mock.addDeposit(senderA, 15_000, { blockTime: Math.floor(Date.now() / 1000), label: 'fast-paid' });
+  const topPaid = await call(checkTopupPost, makeCtx(A.env, { method: 'POST', path: '/api/check-topup', token: tokenPaid, body: {} }));
+  eq(topPaid.json?.player?.txCredits, 3, '11a paid player has 3 credits');
+  const sentBeforePaid = A.mock.sentTxs.length;
+  const paidBoot = await call(bootPost, makeCtx(A.env, {
+    method: 'POST', path: '/api/boot', token: tokenPaid, ip: IP_B, body: { cartId: 'tetris' },
+  }));
+  eq(paidBoot.status, 200, '11a paid fast-forward boot -> 200');
+  eq(paidBoot.json?.bootSignatures?.length, 2, '11a paid boot returns 2 bootSignatures');
+  eq(A.mock.sentTxs.length - sentBeforePaid, 2, '11a paid boot sends exactly 2 txs');
+  eq(paidBoot.json?.player?.txCredits, 2, '11a paid boot charges exactly 1 credit for 7 frames');
+  eq(parseStateAccount(fromBase64(paidBoot.json?.stateBase64 || '')).frameCount, 7, '11a paid boot frameCount=7');
+  eq(dbSlot(A.sqlite, 0).leased_by, sha256Hex(tokenPaid), '11a paid boot leases slot0');
+
+  // 11b. Paid Tx #2 failure: graceful fallback keeps 1 credit charged and slot leased.
+  const paidAttemptBase = A.mock.sendAttempts;
+  const paidSentBeforeFb = A.mock.sentTxs.length;
+  A.mock.onSend = ({ attempt }) => {
+    if (attempt === paidAttemptBase + 2) {
+      A.mock.failNextSend = { code: -32002, message: 'Transaction simulation failed: Error processing Instruction 1' };
+    }
+  };
+  const paidFb = await call(bootPost, makeCtx(A.env, {
+    method: 'POST', path: '/api/boot', token: tokenPaid, ip: IP_B, body: { cartId: 'tetris' },
+  }));
+  A.mock.onSend = null;
+  eq(paidFb.status, 200, '11b paid Tx #2 failure still returns 200');
+  eq(paidFb.json?.ok, true, '11b paid fallback ok=true');
+  eq(paidFb.json?.bootSignatures?.length, 1, '11b paid fallback bootSignatures=[sig1]');
+  eq(A.mock.sentTxs.length - paidSentBeforeFb, 1, '11b paid fallback lands only Tx #1');
+  deepEq(paidFb.json?.bootSignatures, [A.mock.sentTxs[paidSentBeforeFb].signature], '11b paid fallback exactly [sig1]');
+  eq(paidFb.json?.signature, A.mock.sentTxs[paidSentBeforeFb].signature, '11b paid fallback signature = Tx #1');
+  eq(paidFb.json?.player?.txCredits, 1, '11b paid fallback keeps 1 credit charged (not 2)');
+  eq(parseStateAccount(fromBase64(paidFb.json?.stateBase64 || '')).frameCount, 2, '11b paid fallback frameCount=2');
+  eq(dbSlot(A.sqlite, 0).leased_by, sha256Hex(tokenPaid), '11b paid fallback keeps slot leased');
+  eq(dbSlot(A.sqlite, 0).last_tx_sig, A.mock.sentTxs[paidSentBeforeFb].signature, '11b paid fallback last_tx_sig = sig1');
+
+  // 11b-free. Free Tx #2 failure: 200 OK, bootSignatures=[sig1], frameCount=2, 1 free tx kept, slot leased.
+  const B = freshEnv({ poolSize: 2 });
+  B.mock.onStep = () => {};
+  const tokenFb = 'i'.repeat(64);
+  let armedOnAttempt = null;
+  B.mock.onSend = ({ attempt }) => {
+    if (attempt === 2) {
+      armedOnAttempt = attempt;
+      B.mock.failNextSend = { code: -32002, message: 'Transaction simulation failed: Error processing Instruction 1' };
+    }
+  };
+  const fb = await call(bootPost, makeCtx(B.env, {
+    method: 'POST', path: '/api/boot', token: tokenFb, ip: IP_A, body: { displayName: 'fallback' },
+  }));
+  eq(armedOnAttempt, 2, '11b-free Tx #2 failure armed after Tx #1 succeeded');
+  eq(fb.status, 200, '11b-free Tx #2 failure still returns 200');
+  eq(fb.json?.ok, true, '11b-free fallback ok=true');
+  eq(fb.json?.bootSignatures?.length, 1, '11b-free fallback bootSignatures=[sig1]');
+  deepEq(fb.json?.bootSignatures, [B.mock.sentTxs[0].signature], '11b-free fallback exactly [sig1]');
+  eq(fb.json?.signature, B.mock.sentTxs[0].signature, '11b-free fallback signature = Tx #1');
+  eq(B.mock.sentTxs.length, 1, '11b-free only Tx #1 landed');
+  eq(B.mock.sendAttempts, 2, '11b-free Tx #2 attempted once');
+  eq(parseStateAccount(fromBase64(fb.json?.stateBase64 || '')).frameCount, 2, '11b-free fallback frameCount=2');
+  const fbRow = dbPlayer(B.sqlite, tokenFb);
+  eq(fbRow.free_state, 1, '11b-free fallback keeps freeState=1');
+  eq(fbRow.free_txs_used, 1, '11b-free fallback keeps the single 1 free charge');
+  eq(dbSlot(B.sqlite, 0).leased_by, sha256Hex(tokenFb), '11b-free fallback keeps slot leased');
+  eq(dbSlot(B.sqlite, 0).last_tx_sig, B.mock.sentTxs[0].signature, '11b-free fallback last_tx_sig = sig1');
+
+  // 11c. fastForward:false skips Tx #2 and boots only 2 frames.
+  const C = freshEnv({ poolSize: 1 });
+  C.mock.onStep = () => {};
+  const tokenNoFf = 'j'.repeat(64);
+  const noFf = await call(bootPost, makeCtx(C.env, {
+    method: 'POST', path: '/api/boot', token: tokenNoFf, ip: IP_A, body: { displayName: 'nofast', fastForward: false },
+  }));
+  eq(noFf.status, 200, '11c fastForward:false boot -> 200');
+  eq(noFf.json?.bootSignatures?.length, 1, '11c fastForward:false returns 1 bootSignatures');
+  eq(C.mock.sentTxs.length, 1, '11c fastForward:false sends only Tx #1');
+  eq(parseStateAccount(fromBase64(noFf.json?.stateBase64 || '')).frameCount, 2, '11c fastForward:false frameCount=2');
+  eq(dbPlayer(C.sqlite, tokenNoFf).free_txs_used, 1, '11c fastForward:false still charges 1 free tx');
+
+  // 11d. Tx #1 failure: 502, refunds the 1 charge, releases the slot, never attempts Tx #2.
+  const D = freshEnv({ poolSize: 1 });
+  D.mock.onStep = () => {};
+  const tokenT1 = 'k'.repeat(64);
+  D.mock.failNextSend = { code: -32002, message: 'Transaction simulation failed: Error processing Instruction 1' };
+  const fail1 = await call(bootPost, makeCtx(D.env, {
+    method: 'POST', path: '/api/boot', token: tokenT1, ip: IP_A, body: { displayName: 'failtx1' },
+  }));
+  eq(fail1.status, 502, '11d Tx #1 failure -> 502');
+  eq(fail1.json?.ok, false, '11d Tx #1 failure ok=false');
+  eq(fail1.json?.error, 'Solana transaction failed; your game allowance was not charged.', '11d human-legible refund message');
+  eq(fail1.json?.bootSignatures, undefined, '11d failed boot returns no bootSignatures');
+  eq(D.mock.sentTxs.length, 0, '11d no boot tx landed');
+  eq(D.mock.sendAttempts, 1, '11d Tx #2 never attempted after Tx #1 failure');
+  const failRow = dbPlayer(D.sqlite, tokenT1);
+  eq(failRow.free_state, 1, '11d freeState stays 1 after refund');
+  eq(failRow.free_txs_used, 0, '11d Tx #1 failure refunds the 1 free charge');
+  eq(dbSlot(D.sqlite, 0).leased_by, null, '11d Tx #1 failure releases slot');
+});
+
+// ===========================================================================
+// 12. Human-legible copy + zero banned copy anywhere in functions/
+// ===========================================================================
+await section('12. human-legible copy hygiene', async () => {
+  eq(FREE_CLAIMED_IP_ERROR, 'Free game already used on this connection. Add SOL to Compete… to keep playing.', 'FREE_CLAIMED_IP_ERROR exact human copy');
+  eq(FREE_ATTEMPT_OVER_ERROR, 'Free game complete! Save your sending wallet and add SOL to Compete… to keep playing.', 'FREE_ATTEMPT_OVER_ERROR exact human copy');
+  eq(POOL_BUSY_ERROR, 'All 5 arcade cabinets are currently in active games. Try again in a moment.', 'POOL_BUSY_ERROR exact human copy');
+  eq(NAME_REQUIRED_ERROR, 'Enter your name (1–16 characters) for the leaderboard before starting.', 'NAME_REQUIRED_ERROR exact human copy');
+  check(!FREE_CLAIMED_IP_ERROR.includes('Competes…') && !FREE_ATTEMPT_OVER_ERROR.includes('Competes…'), 'Compete… shorthand preserved (never Competes…)');
+
+  const functionsDir = path.resolve(HERE, '../functions');
+  const files = [];
+  const walk = (dir) => {
+    for (const ent of readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) walk(full);
+      else files.push(full);
+    }
+  };
+  walk(functionsDir);
+  check(files.length > 0, 'functions/ contains files to scan');
+  const banned = ['play forever', 'tx credits', '2,000 txs'];
+  for (const file of files) {
+    const text = readFileSync(file, 'utf8').toLowerCase();
+    for (const phrase of banned) {
+      check(!text.includes(phrase), `${path.relative(functionsDir, file)} has no "${phrase}"`);
+    }
+  }
 });
 
 // ---------------------------------------------------------------------------

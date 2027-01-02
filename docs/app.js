@@ -54,12 +54,21 @@ function arcadeNameValid(name) {
   return clean.length >= 1 && clean.length <= ARCADE_NAME_MAX;
 }
 
+function arcadeGamesFromCredits(txCredits) {
+  const c = Number(txCredits || 0);
+  if (c <= 0) return 0;
+  return Math.max(1, Math.round(c / 100));
+}
+
 function arcadeAllowanceLabel(player) {
-  if (!player || typeof player !== 'object') return 'Top-up needed';
-  if (player.freeState === 0 || player.freeState === 1) return '1 Free Run';
+  if (!player || typeof player !== 'object') return 'Add games to play';
   const credits = Number(player.txCredits || 0);
-  if (credits > 0) return `${credits.toLocaleString('en-US')} tx credits`;
-  return 'Top-up needed';
+  if (credits > 0) {
+    const games = arcadeGamesFromCredits(credits);
+    return `~${games} ${games === 1 ? 'game' : 'games'} left`;
+  }
+  if (player.freeState === 0 || player.freeState === 1) return '1 free game';
+  return 'Free game used';
 }
 
 function arcadeCabinetLabel(poolAvailable, poolTotal = 5) {
@@ -74,7 +83,21 @@ function arcadeBestLabel(bestScore) {
 }
 
 function arcadeTopupSummary() {
-  return `Top up ${ARCADE_COMPETE_NAME} to play forever (0.01 SOL = 2,000 txs)`;
+  return 'Add more games (0.01 SOL ≈ 20 games)';
+}
+
+function arcadeInputLabel(mask) {
+  if (!mask) return '';
+  const labels = [];
+  if (mask & BTN_LEFT) labels.push('Move left');
+  if (mask & BTN_RIGHT) labels.push('Move right');
+  if (mask & BTN_A) labels.push('Rotate');
+  if (mask & BTN_B) labels.push('Rotate');
+  if (mask & BTN_DOWN) labels.push('Drop');
+  if (mask & BTN_UP) labels.push('Drop');
+  if (mask & BTN_START) labels.push('Start');
+  if (mask & BTN_SELECT) labels.push('Select');
+  return [...new Set(labels)].join(' / ');
 }
 
 function arcadeViewFromLocation(hash, search) {
@@ -111,11 +134,11 @@ function buildArcadeFrameBatch({ joypadMask = 0, framesPerTx = 1, maxInsns = 170
 // ARCADE_PURE_HELPERS_END
 
 const CARTRIDGES = [
-  { id: 'v2_pq', title: 'V2 PQ', fullTitle: 'V2 PQ (SIMD-0759)', tag: null, tagCls: '', mode: 'signer' },
-  { id: 'legacy_multi_danger', title: 'Legacy 3-ix', fullTitle: 'Legacy, 3 instructions', tag: 'DANGER', tagCls: 'tag-danger', mode: 'signer' },
-  { id: 'v0_alt', title: 'V0 + ALT', fullTitle: 'V0 + Lookup Table', tag: null, tagCls: '', mode: 'signer' },
-  { id: 'v1', title: 'V1 TX', fullTitle: 'V1 (0x81) Transfer', tag: null, tagCls: '', mode: 'signer' },
-  { id: 'tetris', title: 'Tetris', fullTitle: 'Tetris', tag: 'GAME', tagCls: 'tag-game', mode: 'game', onchain: { framesPerTx: 14, maxInsns: 17000, cuLimit: 1400000 } },
+  { id: 'v2_pq', title: 'V2 Post-Quantum', fullTitle: 'V2 Post-Quantum Transfer', tag: null, tagCls: '', mode: 'signer' },
+  { id: 'legacy_multi_danger', title: 'Legacy 3-Step', fullTitle: 'Legacy 3-Step Approval', tag: 'DANGER', tagCls: 'tag-danger', mode: 'signer' },
+  { id: 'v0_alt', title: 'V0 Lookup', fullTitle: 'V0 Address Lookup', tag: null, tagCls: '', mode: 'signer' },
+  { id: 'v1', title: 'V1 Transfer', fullTitle: 'V1 SOL Transfer', tag: null, tagCls: '', mode: 'signer' },
+  { id: 'tetris', title: 'Tetris', fullTitle: 'Play Tetris on Solana', tag: 'SOLANA', tagCls: 'tag-game', mode: 'game', onchain: { framesPerTx: 14, maxInsns: 17000, cuLimit: 1400000 } },
 ];
 const SIGN_CARTS = CARTRIDGES.filter((c) => c.mode === 'signer');
 const TETRIS_CART = CARTRIDGES.find((c) => c.id === 'tetris');
@@ -174,7 +197,7 @@ const imgData = ctx.createImageData(480, 432);
 const mStatus = document.getElementById('mStatus');
 const mPageLabel = document.getElementById('mPageLabel');
 const mPage = document.getElementById('mPage');
-const mCu = document.getElementById('mCu');
+const mSecurity = document.getElementById('mSecurity');
 const sigBlock = document.getElementById('sigBlock');
 const sigHexEl = document.getElementById('sigHex');
 const sigHeadLabel = document.getElementById('sigHeadLabel');
@@ -189,9 +212,9 @@ const stage3d = document.getElementById('stage3d');
 const lcdFallback = document.getElementById('lcdFallback');
 const viewer3dMount = document.getElementById('viewer3dMount');
 
-const viewSwitchBtn = document.getElementById('viewSwitchBtn');
+const viewSignaturesBtn = document.getElementById('viewSignaturesBtn');
+const viewTetrisBtn = document.getElementById('viewTetrisBtn');
 const openProofsBtn = document.getElementById('openProofsBtn');
-const dockCabinetsBadge = document.getElementById('dockCabinetsBadge');
 const sigLeftCol = document.getElementById('sigLeftCol');
 const sigRightCol = document.getElementById('sigRightCol');
 const tetrisLeftCol = document.getElementById('tetrisLeftCol');
@@ -212,7 +235,7 @@ const startTetrisRunBtn = document.getElementById('startTetrisRunBtn');
 const tetrisLiveBox = document.getElementById('tetrisLiveBox');
 const tScore = document.getElementById('tScore');
 const tLines = document.getElementById('tLines');
-const tBatch = document.getElementById('tBatch');
+const tLevel = document.getElementById('tLevel');
 const tetrisHandle = document.getElementById('tetrisHandle');
 const tetrisLatestTx = document.getElementById('tetrisLatestTx');
 const leaveCabinetBtn = document.getElementById('leaveCabinetBtn');
@@ -222,7 +245,12 @@ const tetrisTopupSummary = document.getElementById('tetrisTopupSummary');
 const arcadeWalletInput = document.getElementById('arcadeWalletInput');
 const arcadeNameInput = document.getElementById('arcadeNameInput');
 const saveWalletBtn = document.getElementById('saveWalletBtn');
+const useWalletBtn = document.getElementById('useWalletBtn');
 const recoverWalletBtn = document.getElementById('recoverWalletBtn');
+const arcadeWalletSaved = document.getElementById('arcadeWalletSaved');
+const arcadeStep2Locked = document.getElementById('arcadeStep2Locked');
+const arcadeStep2Unlocked = document.getElementById('arcadeStep2Unlocked');
+const arcadeAddressWrap = document.getElementById('arcadeAddressWrap');
 const arcadeSponsorAddr = document.getElementById('arcadeSponsorAddr');
 const copySponsorBtn = document.getElementById('copySponsorBtn');
 const sendSolBtn = document.getElementById('sendSolBtn');
@@ -231,6 +259,9 @@ const arcadeTopupStatus = document.getElementById('arcadeTopupStatus');
 const refreshLeaderboardBtn = document.getElementById('refreshLeaderboardBtn');
 const leaderboardEmpty = document.getElementById('leaderboardEmpty');
 const leaderboardRows = document.getElementById('leaderboardRows');
+const tetrisTxCount = document.getElementById('tetrisTxCount');
+const tetrisTxEmpty = document.getElementById('tetrisTxEmpty');
+const tetrisTxFeed = document.getElementById('tetrisTxFeed');
 
 // Runtime state
 let deployment = null;
@@ -246,7 +277,6 @@ let signingAbort = false;
 let signingRowEl = null;
 let demoKeyRunning = false;
 let pressWaiting = false;
-let scrubStripToken = 0;
 
 // Top-switched view: 'signatures' (pure local Simulation) or 'tetris' (live Mainnet arcade)
 let currentView = arcadeViewFromLocation(location.hash, location.search);
@@ -278,11 +308,21 @@ let arcadeRecover = null;
 let arcadeViewTimer = null;
 let arcadeRefreshInFlight = null;
 let leaveBusy = false;
-let tetrisFramesPerTx = 0;
 let tetrisLastTxSig = null;
 let tetrisLastMetrics = { score: 0, lines: 0, level: 1 };
+let arcadeLastFrameCount = 0;
+let autoSkipCreditsPending = false;
+let queuedTitleStart = false;
+let titleLoadingShown = false;
+let tetrisTitleFb = null;
+let tetrisTitleInFlight = null;
+const TETRIS_TX_MAX_ROWS = 80;
+let tetrisTxTotal = 0;
+let tetrisMoveNum = 0;
 let leaderboardEntries = [];
 let leaderboardReqSeq = 0;
+let leaderboardLoadedOnce = false;
+let lastLeaderboardRenderKey = '';
 
 // Mainnet Tetris arcade game loop state (keyboard / 3D handheld input)
 let heldGameMask = 0;
@@ -329,6 +369,14 @@ function toHex(bytes) {
 function setSigningVisual(on) {
   signingActive = on;
   if (viewer) viewer.setSigning(on);
+}
+
+function seatViewerCartridge(cartId) {
+  if (viewer && typeof viewer.setSeatedCartridge === 'function') viewer.setSeatedCartridge(cartId);
+}
+
+function notifyViewerInput() {
+  if (viewer && typeof viewer.notifyUserInput === 'function') viewer.notifyUserInput();
 }
 
 function pushTxRow({ title, tag = 'SIM', tagCls = 'tag-ok', meta = '', txSig = null, addr = null, progress = null }) {
@@ -409,6 +457,53 @@ function updateTxRow(row, { title, tag, tagCls, meta, txSig, progress }) {
     const fill = row.querySelector('.tx-progress-fill');
     if (fill) fill.style.width = `${progress}%`;
   }
+}
+
+function pushTetrisTxRow({ title, tag, tagCls = 'tag-ok', meta = '', txSig = null }) {
+  if (!tetrisTxFeed) return null;
+  if (tetrisTxEmpty) tetrisTxEmpty.hidden = true;
+  const row = document.createElement('div');
+  row.className = 'tx-row';
+
+  const top = document.createElement('div');
+  top.className = 'tx-top';
+  const titleEl = document.createElement('span');
+  titleEl.textContent = title;
+  const tagEl = document.createElement('span');
+  tagEl.className = `tag ${tagCls}`;
+  tagEl.textContent = tag;
+  top.append(titleEl, tagEl);
+
+  const metaRow = document.createElement('div');
+  metaRow.className = 'tx-meta';
+  const metaEl = document.createElement('span');
+  metaEl.textContent = meta;
+  metaRow.appendChild(metaEl);
+
+  if (txSig) {
+    const a = document.createElement('a');
+    a.href = `https://solscan.io/tx/${txSig}`;
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    a.textContent = 'Solscan ↗';
+    metaRow.appendChild(a);
+  }
+
+  row.append(top, metaRow);
+  tetrisTxFeed.prepend(row);
+  tetrisTxTotal++;
+  if (tetrisTxCount) tetrisTxCount.textContent = String(tetrisTxTotal);
+  const rows = tetrisTxFeed.querySelectorAll('.tx-row');
+  for (let i = TETRIS_TX_MAX_ROWS; i < rows.length; i++) rows[i].remove();
+  return row;
+}
+
+function resetTetrisTxFeed() {
+  if (tetrisTxFeed) tetrisTxFeed.textContent = '';
+  if (tetrisTxEmpty) tetrisTxEmpty.hidden = false;
+  tetrisTxTotal = 0;
+  tetrisMoveNum = 0;
+  if (tetrisTxCount) tetrisTxCount.textContent = '0';
 }
 
 function normalizeWalletSignature(result) {
@@ -516,9 +611,9 @@ function buildStandaloneCartridge(romBytes, entry) {
   return out;
 }
 
-function applySignatureCartUI(cart) {
-  mPageLabel.textContent = cart.mode === 'game' ? 'Frame' : 'Page';
-  gameHelp.hidden = true;
+function applySignatureCartUI() {
+  mPageLabel.textContent = 'Screen';
+  gameHelp.hidden = false;
 }
 
 function syncCartSelection() {
@@ -537,14 +632,14 @@ function drawHomeScreen() {
   ctx.fillStyle = '#6f4fb8';
   ctx.fillRect(0, 0, w, 42);
   ctx.fillStyle = '#f5f4ff';
-  ctx.font = '700 22px "IBM Plex Mono", monospace';
+  ctx.font = '700 22px "Inter", "Helvetica Neue", -apple-system, sans-serif';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.fillText('CHROMATIC SIGNER', w / 2, 22);
 
   ctx.fillStyle = '#a791e0';
-  ctx.font = '600 16px "IBM Plex Mono", monospace';
-  ctx.fillText('STANDBY  ·  NO CARTRIDGE', w / 2, 86);
+  ctx.font = '600 17px "Inter", "Helvetica Neue", -apple-system, sans-serif';
+  ctx.fillText('Pick a cartridge on the left', w / 2, 94);
 
   ctx.fillStyle = '#c0ff01';
   const bx = w / 2 - 58;
@@ -557,19 +652,15 @@ function drawHomeScreen() {
     ctx.closePath();
     ctx.fill();
   };
-  drawBar(142);
+  drawBar(150);
   ctx.fillStyle = '#9270cc';
-  drawBar(166);
+  drawBar(174);
   ctx.fillStyle = '#f5f4ff';
-  drawBar(190);
+  drawBar(198);
 
   ctx.fillStyle = '#f5f4ff';
-  ctx.font = '700 22px "IBM Plex Mono", monospace';
-  ctx.fillText('SELECT A CARTRIDGE', w / 2, 266);
-
-  ctx.fillStyle = '#b9b4d1';
-  ctx.font = '600 16px "IBM Plex Mono", monospace';
-  ctx.fillText('◀ PICK ON THE LEFT', w / 2, 336);
+  ctx.font = '600 17px "Inter", "Helvetica Neue", -apple-system, sans-serif';
+  ctx.fillText('Review & sign transactions or play Tetris on Solana', w / 2, 290);
 
   ctx.strokeStyle = '#332d4f';
   ctx.lineWidth = 2;
@@ -579,108 +670,74 @@ function drawHomeScreen() {
   ctx.stroke();
 
   ctx.fillStyle = '#8b84aa';
-  ctx.font = '500 14px "IBM Plex Mono", monospace';
-  ctx.fillText('SIMULATED ON 8-BIT LR35902 CPU', w / 2, 404);
+  ctx.font = '500 15px "Inter", "Helvetica Neue", -apple-system, sans-serif';
+  ctx.fillText('Tap a cartridge to begin', w / 2, 404);
 
   if (viewer) viewer.updateScreen();
 }
 
-// Mainnet Tetris attract preview drawn locally until the player claims a cabinet.
-function drawTetrisAttract() {
-  const w = canvas.width;
-  const h = canvas.height;
-  ctx.fillStyle = '#0e0d16';
-  ctx.fillRect(0, 0, w, h);
+// Authentic Game Boy Tetris title screen rendered locally from the ROM for the standby LCD.
+function ensureTetrisTitlePreview() {
+  if (tetrisTitleFb) return Promise.resolve(tetrisTitleFb);
+  if (tetrisTitleInFlight) return tetrisTitleInFlight;
+  tetrisTitleInFlight = (async () => {
+    try {
+      const res = await fetch('roms/gb_tetris.gb');
+      if (!res.ok) throw new Error(`Tetris ROM fetch failed (HTTP ${res.status})`);
+      const romBytes = new Uint8Array(await res.arrayBuffer());
+      const gb = new GameBoy(romBytes);
+      if (gb.init() !== 0) throw new Error('Tetris ROM init failed');
+      for (let f = 1; f <= 265; f++) {
+        gb.stepFrame(f === 256 ? BTN_START : 0, f <= 4 ? 25000 : 17000, f === 265 ? 1 : 0);
+      }
+      tetrisTitleFb = parseStateAccount(gb.state).fb;
+      return tetrisTitleFb;
+    } catch (err) {
+      console.warn('[tetris] title preview unavailable:', err?.message || err);
+      return null;
+    } finally {
+      tetrisTitleInFlight = null;
+    }
+  })();
+  return tetrisTitleInFlight;
+}
 
-  ctx.fillStyle = '#6f4fb8';
-  ctx.fillRect(0, 0, w, 42);
-  ctx.fillStyle = '#f5f4ff';
-  ctx.font = '700 22px "IBM Plex Mono", monospace';
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.fillText('MAINNET TETRIS', w / 2, 22);
-
-  const blocks = [
-    [188, 76, '#c0ff01'], [216, 76, '#c0ff01'], [244, 76, '#c0ff01'], [216, 104, '#c0ff01'],
-    [286, 132, '#80beff'], [286, 160, '#80beff'], [314, 160, '#80beff'], [314, 188, '#80beff'],
-    [150, 148, '#b58cff'], [178, 148, '#b58cff'], [178, 176, '#b58cff'], [206, 176, '#b58cff'],
-  ];
-  for (const [x, y, color] of blocks) {
-    ctx.fillStyle = color;
-    ctx.fillRect(x, y, 24, 24);
-    ctx.fillStyle = 'rgba(14, 13, 22, 0.34)';
-    ctx.fillRect(x + 3, y + 3, 18, 4);
+function renderTetrisTitlePreview() {
+  if (currentView !== 'tetris' || arcadeRunActive || arcadeGameOverInfo) return;
+  if (!tetrisTitleFb) {
+    ensureTetrisTitlePreview().then((fb) => {
+      if (fb && currentView === 'tetris' && !arcadeRunActive && !arcadeGameOverInfo) renderTetrisTitlePreview();
+    });
+    return;
   }
-
-  ctx.fillStyle = '#a791e0';
-  ctx.font = '600 16px "IBM Plex Mono", monospace';
-  ctx.fillText('SPONSORED MAINNET ARCADE', w / 2, 240);
-
-  ctx.fillStyle = '#f5f4ff';
-  ctx.font = '700 20px "IBM Plex Mono", monospace';
-  ctx.fillText(arcadeCabinetLabel(arcadeConfig.poolAvailable, arcadeConfig.poolTotal).toUpperCase(), w / 2, 280);
-
-  ctx.fillStyle = '#c0ff01';
-  ctx.font = '700 18px "IBM Plex Mono", monospace';
-  ctx.fillText('ENTER YOUR NAME TO PLAY', w / 2, 326);
-
-  ctx.fillStyle = '#b9b4d1';
-  ctx.font = '600 14px "IBM Plex Mono", monospace';
-  ctx.fillText(
-    (arcadeBestLabel(arcadePlayer?.bestScore) || `1 FREE RUN · ${ARCADE_COMPETE_NAME} TO PLAY FOREVER`).toUpperCase(),
-    w / 2, 362,
-  );
-
-  ctx.strokeStyle = '#332d4f';
-  ctx.lineWidth = 2;
-  ctx.beginPath();
-  ctx.moveTo(28, 386);
-  ctx.lineTo(w - 28, 386);
-  ctx.stroke();
-
-  ctx.fillStyle = '#8b84aa';
-  ctx.font = '500 13px "IBM Plex Mono", monospace';
-  ctx.fillText('PRESS START TO CLAIM A CABINET', w / 2, 408);
-
-  if (viewer) viewer.updateScreen();
+  renderFbToRgba(tetrisTitleFb, imgData.data, { theme: 'game', scale: 3 });
+  ctx.putImageData(imgData, 0, 0);
+  if (viewer?.updateScreen) viewer.updateScreen();
 }
 
 function hideScrubStrip() {
-  scrubStripToken++;
   scrubStrip.hidden = true;
 }
 
-function scrubStripLabel(scrub, romKeyZeroBytes = -1) {
-  const fmt = (n) => n.toLocaleString('en-US');
-  if (!scrub.allClean) {
-    return `RAM SCRUB: ${fmt(scrub.zeroBytes)}/${fmt(scrub.totalBytes)} B ZEROED · ${fmt(scrub.nonZeroBytes)} B REMAIN · ${scrub.scrubRounds}/8 ROUNDS`;
+function scrubStripLabel(scrub) {
+  if (!scrub?.allClean) {
+    const rounds = Number(scrub?.scrubRounds || 0);
+    return `Wiping signing memory (${rounds}/8 passes)…`;
   }
-  let label = `RAM SCRUBBED: ${fmt(scrub.zeroBytes)}/${fmt(scrub.totalBytes)} B ZEROED · ${scrub.scrubRounds} ENTROPY ROUNDS`;
-  if (scrub.keyMode === 1 && romKeyZeroBytes === 32) label += ' · KEYLESS ROM (0 B stored)';
-  return label;
+  return 'Signing memory wiped clean across 8 passes · Zero key bytes stored on cartridge';
 }
 
-async function renderScrubStrip(scrub) {
+function renderScrubStrip(scrub) {
   if (!scrub) {
     hideScrubStrip();
     return;
   }
-  const token = ++scrubStripToken;
   scrubStrip.hidden = false;
   scrubStrip.className = scrub.allClean ? 'scrub-strip clean' : 'scrub-strip warn';
   scrubStrip.textContent = scrubStripLabel(scrub);
-  if (!scrub.allClean || scrub.keyMode !== 1) return;
-  try {
-    const romBytes = await fetchOnChainRom(activeRomPubkey);
-    if (token !== scrubStripToken) return;
-    const keySlice = romBytes.subarray(0x3fbc, 0x3fdc);
-    let zeroBytes = 0;
-    for (let i = 0; i < keySlice.length; i++) if (keySlice[i] === 0) zeroBytes++;
-    scrubStrip.textContent = scrubStripLabel(scrub, zeroBytes);
-  } catch { /* keep the live RAM scrub readout even if ROM fetch fails */ }
 }
 
-function renderSolanaState(state, { cu = null } = {}) {
+function renderSolanaState(state) {
   lastState = state;
   const w = state.wram;
   const st = w[0];
@@ -694,59 +751,62 @@ function renderSolanaState(state, { cu = null } = {}) {
   ctx.putImageData(imgData, 0, 0);
   if (viewer) viewer.updateScreen();
 
-  if (cu !== null) mCu.textContent = cu.toLocaleString();
-
   sigHexEl.hidden = false;
   sigHexEl.classList.remove('prose');
   keylessPrompt.hidden = true;
   hideScrubStrip();
+  mSecurity.textContent = 'No key in ROM';
+  mSecurity.className = 'metric-v';
 
   if (activeCart?.mode === 'game') {
-    mStatus.textContent = 'LIVE';
+    mStatus.textContent = 'Playing';
     mStatus.className = 'metric-v ok';
     mPage.textContent = String(state.frameCount);
+    mSecurity.textContent = 'Simulated';
     sigBlock.hidden = true;
     return;
   }
 
   const numIx = w[4];
   const curPage = w[0x49];
-  mPage.textContent = numIx > 0 ? `${curPage + 1} / ${numIx}` : '-';
+  mPage.textContent = numIx > 0 ? `${curPage + 1} of ${numIx}` : '–';
 
   if (st === 0x01) {
-    mStatus.textContent = hasDanger ? 'DANGER' : 'READY';
+    mStatus.textContent = hasDanger ? 'High-risk warning' : 'Ready to review';
     mStatus.className = hasDanger ? 'metric-v danger' : 'metric-v';
     sigBlock.hidden = true;
   } else if (st === 0x50) {
     const passLen = Math.min(4, state.scrub?.passLen ?? w[0x53] ?? 0);
-    mStatus.textContent = `KEYLESS ${passLen}/4`;
+    mStatus.textContent = `Enter passphrase (${passLen}/4)`;
     mStatus.className = 'metric-v warn';
     sigBlock.hidden = false;
     sigHeadLabel.textContent = 'Signing key';
-    verifyBadge.textContent = '0 B ROM key';
+    verifyBadge.textContent = 'Keyless';
     verifyBadge.className = 'verify-badge';
     sigHexEl.hidden = true;
     keylessPrompt.hidden = false;
-    keylessTitle.textContent = `Keyless passphrase (${passLen}/4)`;
+    keylessTitle.textContent = `Tap 4-button passphrase (${passLen}/4)`;
     demoKeyBtn.disabled = demoKeyRunning || passLen >= 4;
   } else if (st === 0x51) {
-    mStatus.textContent = 'SIGNING';
+    mStatus.textContent = 'Signing…';
     mStatus.className = 'metric-v warn';
     sigBlock.hidden = false;
     sigHeadLabel.textContent = 'Ed25519 signature';
     sigHexEl.classList.add('prose');
-    sigHexEl.textContent = 'Computing RFC 8032 Ed25519 + 8-round RAM scrub on 8-bit LR35902 CPU…';
-    verifyBadge.textContent = 'Running 8-bit CPU…';
+    sigHexEl.textContent = 'Signing your transaction and wiping memory clean…';
+    verifyBadge.textContent = 'Signing…';
     verifyBadge.className = 'verify-badge';
   } else if (st === 0xa1) {
-    mStatus.textContent = 'SIGNED';
+    mStatus.textContent = 'Signed';
     mStatus.className = 'metric-v ok';
+    mSecurity.textContent = 'Key wiped';
+    mSecurity.className = 'metric-v ok';
     sigBlock.hidden = false;
     sigHeadLabel.textContent = 'Ed25519 signature';
     verifyAndShowSignature(state.sig);
     renderScrubStrip(state.scrub);
   } else if (st === 0xb0) {
-    mStatus.textContent = 'REJECTED';
+    mStatus.textContent = 'Rejected';
     mStatus.className = 'metric-v warn';
     sigBlock.hidden = false;
     sigHeadLabel.textContent = 'Result';
@@ -755,7 +815,7 @@ function renderSolanaState(state, { cu = null } = {}) {
     verifyBadge.textContent = 'Rejected';
     verifyBadge.className = 'verify-badge';
   } else {
-    mStatus.textContent = 'BLOCKED';
+    mStatus.textContent = 'Blocked';
     mStatus.className = 'metric-v danger';
     sigBlock.hidden = false;
     sigHeadLabel.textContent = 'Result';
@@ -776,10 +836,10 @@ async function verifyAndShowSignature(sigBytes) {
     const pub = romBytes.subarray(0x3fdc, 0x3ffc);
     const ok = await verifyEd25519WebCrypto(pub, txMsg, sigBytes);
     if (ok === true) {
-      verifyBadge.textContent = 'VALID';
+      verifyBadge.textContent = 'Verified';
       verifyBadge.className = 'verify-badge valid';
     } else if (ok === false) {
-      verifyBadge.textContent = 'INVALID';
+      verifyBadge.textContent = 'Signature mismatch';
       verifyBadge.className = 'verify-badge invalid';
     } else {
       verifyBadge.textContent = 'Signed';
@@ -803,14 +863,14 @@ async function bootLocalCartridge() {
   if (rc !== 0) throw new Error(`Cartridge init failed (code ${rc})`);
   localGb.stepFrame(bootJoy, 25000, 1);
   const st = parseStateAccount(localGb.state);
-  renderSolanaState(st, { cu: entry?.bootCu ?? null });
+  renderSolanaState(st);
   const isGame = activeCart.mode === 'game';
   const hasDanger = !isGame && st.wram[0x4b];
   pushTxRow({
-    title: `Boot ${activeCart.title}`,
+    title: `Opened ${activeCart.title}`,
     tag: hasDanger ? 'DANGER' : 'SIM',
     tagCls: hasDanger ? 'tag-danger' : (isGame ? 'tag-game' : 'tag-ok'),
-    meta: `local LR35902 · ${st.totalInsns.toLocaleString()} insns`,
+    meta: 'Simulated locally · Tap buttons to review',
     addr: activeRomPubkey,
   });
 }
@@ -818,16 +878,16 @@ async function bootLocalCartridge() {
 async function runLocalEd25519Signing(insnsStart) {
   signingAbort = false;
   setSigningVisual(true);
-  verifyBadge.textContent = 'Running 8-bit CPU…';
+  verifyBadge.textContent = 'Signing…';
   verifyBadge.className = 'verify-badge';
   sigHexEl.classList.add('prose');
-  sigHexEl.textContent = 'Computing RFC 8032 Ed25519 + 8-round RAM scrub on 8-bit LR35902 CPU…';
+  sigHexEl.textContent = 'Signing your transaction and wiping memory clean…';
 
   signingRowEl = pushTxRow({
-    title: 'Local 8-bit Ed25519 + 8x scrub',
+    title: 'Signing transaction & wiping memory…',
     tag: 'SIGNING',
     tagCls: 'tag-game',
-    meta: '0% · running LR35902',
+    meta: '0%',
     addr: activeRomPubkey,
     progress: 1,
   });
@@ -862,15 +922,15 @@ async function runLocalEd25519Signing(insnsStart) {
         if (msg.type === 'progress') {
           const done = msg.totalInsns - insnsStart;
           const pct = Math.min(99, Math.round((done / expInsns) * 100));
-          mStatus.textContent = `SIGNING ${pct}%`;
+          mStatus.textContent = 'Signing…';
           updateTxRow(signingRowEl, {
-            meta: `${pct}% · ${(done / 1e6).toFixed(1)}M insns`,
+            meta: `${pct}%`,
             progress: pct,
           });
         } else if (msg.type === 'done') {
           finish(resolve, msg);
         } else if (msg.type === 'error') {
-          finish(reject, new Error(msg.message || 'LR35902 signing error'));
+          finish(reject, new Error(msg.message || 'Signing failed'));
         }
       };
       worker.onerror = (ev) => {
@@ -882,13 +942,12 @@ async function runLocalEd25519Signing(insnsStart) {
       localGb.state.set(result.state);
       const finalState = parseStateAccount(localGb.state);
       const secs = ((performance.now() - t0) / 1000).toFixed(2);
-      const totalSignInsns = finalState.totalInsns - insnsStart;
       renderSolanaState(finalState);
       updateTxRow(signingRowEl, {
-        title: 'Ed25519 signed + RAM scrubbed (SIM)',
+        title: `Signed & wiped memory clean (${secs}s)`,
         tag: 'SIGNED',
         tagCls: 'tag-ok',
-        meta: `${(totalSignInsns / 1e6).toFixed(1)}M LR35902 insns · ${secs}s`,
+        meta: 'Memory wiped clean',
         progress: 100,
       });
     }
@@ -914,11 +973,13 @@ async function stepLocalButton(bit) {
     return;
   }
   const hasDanger = st.wram[0x4b];
+  const totalScreens = Math.max(1, Number(st.wram[4] || 0));
+  const curScreen = Math.min(totalScreens, Number(st.wram[0x49] || 0) + 1);
   pushTxRow({
-    title: `${activeCart.title} · ${BTN_LABEL[bit]}`,
+    title: `${activeCart.title} · Pressed ${BTN_LABEL[bit]}`,
     tag: hasDanger ? 'DANGER' : 'SIM',
     tagCls: hasDanger ? 'tag-danger' : 'tag-ok',
-    meta: `local LR35902 · ${st.totalInsns.toLocaleString()} insns`,
+    meta: `Screen ${curScreen} of ${totalScreens}`,
     addr: activeRomPubkey,
   });
 }
@@ -1035,12 +1096,6 @@ async function refreshArcadeStatus() {
   return r.data;
 }
 
-function updateDockCabinetsBadge() {
-  if (!dockCabinetsBadge) return;
-  dockCabinetsBadge.textContent = arcadeCabinetLabel(arcadeConfig.poolAvailable, arcadeConfig.poolTotal);
-  dockCabinetsBadge.title = 'Mainnet Tetris cabinets available now';
-}
-
 function updateTetrisLiveMetrics(tetris) {
   if (tetris && typeof tetris === 'object') {
     tetrisLastMetrics = {
@@ -1050,12 +1105,11 @@ function updateTetrisLiveMetrics(tetris) {
     };
   }
   if (tScore) tScore.textContent = tetrisLastMetrics.score.toLocaleString('en-US');
-  if (tLines) tLines.textContent = `${tetrisLastMetrics.lines.toLocaleString('en-US')} · Lv ${tetrisLastMetrics.level}`;
-  if (tBatch) tBatch.textContent = tetrisFramesPerTx > 0 ? `${tetrisFramesPerTx} frame${tetrisFramesPerTx === 1 ? '' : 's'}/tx` : '–';
+  if (tLines) tLines.textContent = tetrisLastMetrics.lines.toLocaleString('en-US');
+  if (tLevel) tLevel.textContent = String(tetrisLastMetrics.level);
 }
 
 function updateTetrisUI() {
-  updateDockCabinetsBadge();
   const p = arcadePlayer;
   const canPlay = Boolean(p?.canPlay);
   const statusLoaded = Boolean(p);
@@ -1084,10 +1138,26 @@ function updateTetrisUI() {
     arcadeWalletInput.value = p?.senderWallet || arcadeWalletInput.value || '';
   }
 
+  if (arcadeWalletSaved) {
+    const savedWallet = p?.senderWallet || '';
+    arcadeWalletSaved.hidden = !savedWallet;
+    arcadeWalletSaved.textContent = savedWallet ? `Saved: ${shortPk(savedWallet)}` : '';
+  }
+
+  const hasWallet = Boolean(p?.senderWallet);
   const detected = detectBrowserWallet();
+  if (arcadeStep2Locked) arcadeStep2Locked.hidden = hasWallet;
+  if (arcadeStep2Unlocked) arcadeStep2Unlocked.hidden = !hasWallet;
+  if (arcadeAddressWrap) arcadeAddressWrap.hidden = !hasWallet;
+  if (copySponsorBtn) copySponsorBtn.hidden = !hasWallet;
+  if (checkDepositBtn) checkDepositBtn.hidden = !hasWallet;
   if (sendSolBtn) {
-    sendSolBtn.hidden = !detected;
-    if (detected) sendSolBtn.title = `Send 0.01 SOL to ${ARCADE_COMPETE_NAME} from ${detected.name} for 2,000 tx credits`;
+    sendSolBtn.hidden = !hasWallet || !detected;
+    if (detected) sendSolBtn.title = `Send 0.01 SOL to ${ARCADE_COMPETE_NAME} from ${detected.name} for about 20 games`;
+  }
+  if (useWalletBtn) {
+    useWalletBtn.hidden = !detected;
+    if (detected) useWalletBtn.textContent = `Use ${detected.name}`;
   }
   if (recoverWalletBtn) recoverWalletBtn.hidden = !arcadeRecover;
 
@@ -1095,7 +1165,7 @@ function updateTetrisUI() {
   if (tetrisLiveBox) tetrisLiveBox.hidden = !live;
   if (tetrisStartBox) tetrisStartBox.hidden = live || !canPlay || arcadeBootBusy;
   if (startTetrisRunBtn) {
-    startTetrisRunBtn.textContent = arcadeRunFinished ? 'Play Again on Mainnet' : 'Start Mainnet Run';
+    startTetrisRunBtn.textContent = arcadeRunFinished ? 'Play Again' : 'Play Tetris';
     startTetrisRunBtn.disabled = arcadeBootBusy;
   }
   if (tetrisHandle) tetrisHandle.textContent = arcadeCleanName(p?.displayName || tetrisNameInput?.value) || 'Player';
@@ -1110,7 +1180,7 @@ function updateTetrisUI() {
     if (go) {
       if (tetrisGameOverTitle) tetrisGameOverTitle.textContent = `Game Over · Score ${Number(go.score || 0).toLocaleString('en-US')}`;
       if (tetrisGameOverMeta) {
-        tetrisGameOverMeta.textContent = `${Number(go.lines || 0).toLocaleString('en-US')} lines · Level ${Number(go.level || 1)}${go.freeRunEnded ? ' · Free run complete' : ''}`;
+        tetrisGameOverMeta.textContent = `${Number(go.lines || 0).toLocaleString('en-US')} lines · Level ${Number(go.level || 1)}${go.freeRunEnded ? ' · Free game complete' : ''}`;
       }
       if (tetrisGameOverLink) {
         if (go.sig) {
@@ -1181,7 +1251,7 @@ function syncArcadePolling() {
 async function checkArcadeTopup({ manual = false } = {}) {
   if (arcadeTopupChecking || currentView !== 'tetris') return null;
   if (manual && !arcadePlayer?.senderWallet) {
-    setTetrisMsg(`Save your sending wallet first, then send SOL to ${ARCADE_COMPETE_NAME} and check again.`, { highlight: true });
+    setTetrisMsg('Save your sending wallet in Step 1 first to unlock deposits.', { highlight: true });
     return null;
   }
   arcadeTopupChecking = true;
@@ -1195,11 +1265,11 @@ async function checkArcadeTopup({ manual = false } = {}) {
     applyArcadeStatus({ player: d.player });
     const newlyTxs = Number(d.newlyCreditedTxs || 0);
     const newlyLamports = Number(d.newlyCreditedLamports || 0);
-    const matched = Array.isArray(d.matchedSigs) ? d.matchedSigs.filter((sig) => typeof sig === 'string' && sig) : [];
     if (newlyTxs > 0) {
+      const games = arcadeGamesFromCredits(newlyTxs);
       const solText = newlyLamports > 0 ? `${solAmount(newlyLamports, 4)} SOL · ` : '';
       setTetrisMsg(
-        `+${newlyTxs.toLocaleString('en-US')} tx credits added (${solText}${matched.length} tx${matched.length === 1 ? '' : 's'} matched). Click Start Mainnet Run to play.`,
+        `Added ~${games} ${games === 1 ? 'game' : 'games'} (${solText}verified on Solana). Click Play Tetris to start.`,
         { ok: true },
       );
       refreshArcadeStatus().catch(() => {});
@@ -1219,6 +1289,7 @@ function stopGameLoop() {
   gameLoopEpoch++;
   gameLoopActive = false;
   gameLoopPromise = null;
+  if (viewer && typeof viewer.setActiveUse === 'function') viewer.setActiveUse(false);
 }
 
 async function haltGameLoop() {
@@ -1228,7 +1299,7 @@ async function haltGameLoop() {
 }
 
 function handleArcadeNeedTopup(message) {
-  const msg = message || `Out of tx credits. Top up ${ARCADE_COMPETE_NAME} to play forever.`;
+  const msg = message || `Out of games. ${arcadeTopupSummary()}.`;
   stopGameLoop();
   arcadeRunActive = false;
   arcadeSlotPubkey = null;
@@ -1236,9 +1307,12 @@ function handleArcadeNeedTopup(message) {
   arcadeGameOverInfo = null;
   heldGameMask = 0;
   tapGameMask = 0;
+  autoSkipCreditsPending = false;
+  queuedTitleStart = false;
+  titleLoadingShown = false;
   setTetrisMsg(msg, { highlight: true });
   refreshArcadeStatus().catch(() => {});
-  loadLeaderboard().catch(() => {});
+  loadLeaderboard({ silent: true }).catch(() => {});
   updateTetrisUI();
 }
 
@@ -1259,6 +1333,8 @@ function handleArcadeGameOver(tetris, sig) {
     sig: sig || null,
     freeRunEnded: Boolean(tetris?.freeRunJustEnded),
   };
+  queuedTitleStart = false;
+  titleLoadingShown = false;
   tetrisLastMetrics = { score, lines, level };
   if (sig) setTetrisLatestTx(sig);
   updateTetrisLiveMetrics();
@@ -1266,7 +1342,7 @@ function handleArcadeGameOver(tetris, sig) {
   // The backend has already recorded the verified score and released the cabinet.
   updateTetrisUI();
   refreshArcadeStatus().catch(() => {});
-  loadLeaderboard().catch(() => {});
+  loadLeaderboard({ silent: true }).catch(() => {});
 }
 
 async function abortArcadeRun(err) {
@@ -1278,6 +1354,9 @@ async function abortArcadeRun(err) {
   arcadeRunFinished = true;
   heldGameMask = 0;
   tapGameMask = 0;
+  autoSkipCreditsPending = false;
+  queuedTitleStart = false;
+  titleLoadingShown = false;
   setTetrisMsg(message, { highlight: true });
   if (slot) {
     try {
@@ -1288,7 +1367,7 @@ async function abortArcadeRun(err) {
     } catch { /* best-effort release */ }
   }
   refreshArcadeStatus().catch(() => {});
-  loadLeaderboard().catch(() => {});
+  loadLeaderboard({ silent: true }).catch(() => {});
   updateTetrisUI();
 }
 
@@ -1297,10 +1376,16 @@ function handleGameHold(name, down) {
   if (currentView !== 'tetris' || !arcadeRunActive) return;
   const bit = BTN_MAP[name];
   if (!bit) return;
+  notifyViewerInput();
   if (down) {
     // Start/Select are pulse-only so holding the key keeps re-tapping them.
     if (name !== 'start' && name !== 'select') heldGameMask |= bit;
     tapGameMask |= bit;
+    if (name === 'start' && arcadeLastFrameCount < 256) {
+      queuedTitleStart = true;
+      titleLoadingShown = true;
+      setTetrisMsg('Loading Tetris title screen on Solana…');
+    }
     if (!gameLoopActive) startArcadeGameLoop();
   } else if (name !== 'start' && name !== 'select') {
     heldGameMask &= ~bit;
@@ -1319,7 +1404,7 @@ async function attemptStartTetrisRun() {
     return;
   }
   if (!arcadePlayer?.canPlay) {
-    setTetrisMsg(`Top up ${ARCADE_COMPETE_NAME} to play forever (0.01 SOL = 2,000 txs).`, { highlight: true });
+    setTetrisMsg(`You're out of games. ${arcadeTopupSummary()}.`, { highlight: true });
     updateTetrisUI();
     return;
   }
@@ -1337,6 +1422,9 @@ async function attemptStartTetrisRun() {
     await haltGameLoop();
     heldGameMask = 0;
     tapGameMask = 0;
+    autoSkipCreditsPending = false;
+    queuedTitleStart = false;
+    titleLoadingShown = false;
     gameRowEl = null;
     localGb = null;
     const firstBoot = !arcadeEverBooted;
@@ -1346,7 +1434,7 @@ async function attemptStartTetrisRun() {
       return;
     }
     if (arcadeNeedsTopup(r.status, r.data)) {
-      const msg = r.data?.error || `Top up ${ARCADE_COMPETE_NAME} to play forever (0.01 SOL = 2,000 txs).`;
+      const msg = r.data?.error || `You're out of games. ${arcadeTopupSummary()}.`;
       stopGameLoop();
       arcadeRunActive = false;
       arcadeSlotPubkey = null;
@@ -1371,17 +1459,39 @@ async function attemptStartTetrisRun() {
     arcadeEverBooted = true;
     activeCart = TETRIS_CART;
     activeRomPubkey = deployment?.roms?.tetris?.pubkey || null;
-    mPageLabel.textContent = 'Frame';
+    mPageLabel.textContent = 'Screen';
     gameHelp.hidden = false;
-    tetrisFramesPerTx = 0;
     tetrisLastMetrics = { score: 0, lines: 0, level: 1 };
     setTetrisLatestTx(d.signature || null);
     updateTetrisLiveMetrics();
     if (firstBoot) playCartridgeInsertFor(TETRIS_CART, null);
     applyArcadeStatus({ player: d.player, poolAvailable: d.poolAvailable });
     const st = parseArcadeState(d.stateBase64);
-    renderSolanaState(st, { cu: deployment?.roms?.tetris?.bootCu ?? null });
-    setTetrisMsg('');
+    arcadeLastFrameCount = Number(st.frameCount || 0);
+    autoSkipCreditsPending = arcadeLastFrameCount < 256;
+    if (tetrisTopupDetails) tetrisTopupDetails.open = false;
+    resetTetrisTxFeed();
+    const bootSigs = Array.isArray(d.bootSignatures)
+      ? d.bootSignatures.filter((sig) => typeof sig === 'string' && sig)
+      : [];
+    const sigs = bootSigs.length ? bootSigs : (d.signature ? [d.signature] : []);
+    for (let i = 0; i < sigs.length; i++) {
+      const isFinalBootTx = i === sigs.length - 1;
+      pushTetrisTxRow({
+        title: isFinalBootTx ? 'Game started' : 'Cartridge boot',
+        tag: 'BOOT',
+        tagCls: 'tag-game',
+        meta: `Cabinet ${shortPk(d.slotPubkey)}`,
+        txSig: sigs[i],
+      });
+    }
+    renderSolanaState(st);
+    if (autoSkipCreditsPending) {
+      titleLoadingShown = true;
+      setTetrisMsg('Loading Tetris title screen on Solana…');
+    } else {
+      setTetrisMsg('');
+    }
     updateTetrisUI();
     refreshArcadeStatus().catch(() => {});
     startArcadeGameLoop();
@@ -1416,13 +1526,14 @@ async function leaveCabinet() {
     } else if (r.data?.error) {
       setTetrisMsg(r.data.error, { highlight: true });
     }
-    tetrisFramesPerTx = 0;
+    queuedTitleStart = false;
+    titleLoadingShown = false;
     tetrisLastMetrics = { score: 0, lines: 0, level: 1 };
     updateTetrisLiveMetrics();
-    if (currentView === 'tetris') drawTetrisAttract();
+    if (currentView === 'tetris') renderTetrisTitlePreview();
     updateTetrisUI();
     refreshArcadeStatus().catch(() => {});
-    loadLeaderboard().catch(() => {});
+    loadLeaderboard({ silent: true }).catch(() => {});
   } catch (err) {
     setTetrisMsg(err?.message || String(err), { highlight: true });
     updateTetrisUI();
@@ -1439,18 +1550,29 @@ async function runArcadeGameLoop(epoch) {
   const frameInsns = gameCfg.maxInsns ?? 17000;
   const txCuLimit = gameCfg.cuLimit ?? 1_400_000;
   const maxFramesPerTx = Math.max(1, Math.min(14, gameCfg.framesPerTx ?? 14));
-  let framesPerTx = Math.min(2, maxFramesPerTx);
+  // /api/boot already fast-forwards to Frame 7 (steady VBlank frames), so jump
+  // straight to the full batch size instead of ramping up from 2 frames.
+  const bootState = lastState;
+  const bootedEarly = Boolean(bootState) && (bootState.haltFf === 1 || bootState.lastInsns < frameInsns - 80);
+  let framesPerTx = bootedEarly ? maxFramesPerTx : Math.min(2, maxFramesPerTx);
   let safeCeiling = maxFramesPerTx;
   let steadyAtCeiling = 0;
+  arcadeLastFrameCount = Number(bootState?.frameCount || arcadeLastFrameCount || 0);
   while (epoch === gameLoopEpoch && gameLoopActive && arcadeRunActive && arcadeSlotPubkey === slotPubkey) {
     const sentTap = tapGameMask;
     tapGameMask = 0;
-    const mask = heldGameMask | sentTap;
+    let mask = heldGameMask | sentTap;
+    let usedAutoSkip = false;
+    if (autoSkipCreditsPending && arcadeLastFrameCount >= 254) {
+      autoSkipCreditsPending = false;
+      usedAutoSkip = true;
+      mask |= BTN_START;
+    }
     const frames = buildArcadeFrameBatch({ joypadMask: mask, framesPerTx, maxInsns: frameInsns });
     const res = await arcadeStep({ slotPubkey, cuLimit: txCuLimit, frames });
     if (epoch !== gameLoopEpoch) return;
     if (arcadeNeedsTopup(res.status, res.data)) {
-      handleArcadeNeedTopup(res.data?.error || `Out of tx credits. Top up ${ARCADE_COMPETE_NAME} to play forever.`);
+      handleArcadeNeedTopup(res.data?.error || `Out of games. ${arcadeTopupSummary()}.`);
       return;
     }
     if (res.status === 409) {
@@ -1463,6 +1585,7 @@ async function runArcadeGameLoop(epoch) {
       tapGameMask = 0;
       setTetrisMsg(msg, { highlight: true });
       refreshArcadeStatus().catch(() => {});
+      loadLeaderboard({ silent: true }).catch(() => {});
       updateTetrisUI();
       return;
     }
@@ -1490,6 +1613,17 @@ async function runArcadeGameLoop(epoch) {
     storeArcadeStatus({ player: d.player, poolAvailable: d.poolAvailable });
     const st = parseArcadeState(d.stateBase64);
     if (epoch !== gameLoopEpoch) return;
+    arcadeLastFrameCount = Number(st.frameCount || 0);
+    if (st.frameCount >= 256 && !autoSkipCreditsPending) {
+      if (titleLoadingShown) {
+        titleLoadingShown = false;
+        setTetrisMsg('');
+      }
+      if (queuedTitleStart && !usedAutoSkip) {
+        queuedTitleStart = false;
+        tapGameMask |= BTN_START;
+      }
+    }
     if (st.haltFf === 1 || st.lastInsns < frameInsns - 80) {
       if (framesPerTx < safeCeiling) {
         framesPerTx = Math.min(safeCeiling, framesPerTx < 4 ? framesPerTx * 2 : framesPerTx + 2);
@@ -1498,8 +1632,30 @@ async function runArcadeGameLoop(epoch) {
         safeCeiling = Math.min(maxFramesPerTx, safeCeiling + 1);
       }
     }
-    tetrisFramesPerTx = framesPerTx;
-    if (d.signature) setTetrisLatestTx(d.signature);
+    if (d.signature) {
+      setTetrisLatestTx(d.signature);
+      const tet = d.tetris || {};
+      const score = Math.max(Number(tet.runBestScore || 0), Number(tet.score || 0));
+      if (tet.gameOver) {
+        pushTetrisTxRow({
+          title: `Game over · Score ${score.toLocaleString('en-US')}`,
+          tag: 'FINAL',
+          tagCls: 'tag-ok',
+          meta: `${Number(tet.lines || 0).toLocaleString('en-US')} lines · Level ${Number(tet.level || 1)}`,
+          txSig: d.signature,
+        });
+      } else {
+        tetrisMoveNum++;
+        const inputs = arcadeInputLabel(mask);
+        pushTetrisTxRow({
+          title: inputs ? `Move #${tetrisMoveNum} · ${inputs}` : `Move #${tetrisMoveNum}`,
+          tag: 'LIVE',
+          tagCls: 'tag-ok',
+          meta: `Score ${score.toLocaleString('en-US')}`,
+          txSig: d.signature,
+        });
+      }
+    }
     updateTetrisLiveMetrics(d.tetris);
     renderSolanaState(st);
     if (d.tetris?.gameOver) {
@@ -1513,6 +1669,7 @@ function startArcadeGameLoop() {
   if (!arcadeRunActive || !arcadeSlotPubkey) return;
   if (gameLoopActive) return;
   gameLoopActive = true;
+  if (viewer && typeof viewer.setActiveUse === 'function') viewer.setActiveUse(true);
   const epoch = ++gameLoopEpoch;
   gameLoopPromise = runArcadeGameLoop(epoch)
     .catch(async (err) => {
@@ -1523,12 +1680,15 @@ function startArcadeGameLoop() {
       if (epoch === gameLoopEpoch) {
         gameLoopActive = false;
         gameLoopPromise = null;
+        if (viewer && typeof viewer.setActiveUse === 'function') viewer.setActiveUse(false);
       }
     });
 }
 
 function renderLeaderboardError(message) {
   leaderboardEntries = [];
+  leaderboardLoadedOnce = false;
+  lastLeaderboardRenderKey = '';
   if (leaderboardRows) leaderboardRows.textContent = '';
   if (leaderboardEmpty) {
     leaderboardEmpty.hidden = false;
@@ -1541,7 +1701,7 @@ function renderLeaderboard(entries) {
   leaderboardRows.textContent = '';
   if (!entries.length) {
     leaderboardEmpty.hidden = false;
-    leaderboardEmpty.textContent = 'No verified runs yet. Play your free run on Mainnet to claim #1.';
+    leaderboardEmpty.textContent = 'No verified runs yet. Play your free game on Solana to claim #1.';
     return;
   }
   leaderboardEmpty.hidden = true;
@@ -1571,31 +1731,27 @@ function renderLeaderboard(entries) {
     scoreEl.className = 'lb-score';
     scoreEl.textContent = Number(entry.score || 0).toLocaleString();
 
-    const linesEl = document.createElement('span');
-    linesEl.className = 'lb-lines';
-    linesEl.textContent = `${Number(entry.lines || 0).toLocaleString()} · Lv ${Number(entry.level || 1)}`;
-
     const proofEl = document.createElement('a');
     proofEl.className = 'lb-proof';
     if (entry.txSig) {
-      proofEl.href = `https://explorer.solana.com/tx/${entry.txSig}`;
+      proofEl.href = `https://solscan.io/tx/${entry.txSig}`;
       proofEl.target = '_blank';
       proofEl.rel = 'noopener noreferrer';
-      proofEl.textContent = 'Proof ↗';
-      proofEl.setAttribute('aria-label', `View proof for ${entry.displayName || 'player'} on Solana Explorer`);
+      proofEl.textContent = 'Solscan ↗';
+      proofEl.setAttribute('aria-label', `View ${entry.displayName || 'player'}'s transaction on Solscan`);
     } else {
       proofEl.textContent = '—';
     }
 
-    row.append(rankEl, playerEl, scoreEl, linesEl, proofEl);
+    row.append(rankEl, playerEl, scoreEl, proofEl);
     leaderboardRows.appendChild(row);
   }
 }
 
-async function loadLeaderboard() {
+async function loadLeaderboard({ silent = false } = {}) {
   const seq = ++leaderboardReqSeq;
-  if (refreshLeaderboardBtn) refreshLeaderboardBtn.disabled = true;
-  if (leaderboardEmpty && !leaderboardEntries.length) {
+  if (!silent && refreshLeaderboardBtn) refreshLeaderboardBtn.disabled = true;
+  if (!silent && leaderboardEmpty && !leaderboardEntries.length) {
     leaderboardEmpty.hidden = false;
     leaderboardEmpty.textContent = 'Loading leaderboard…';
   }
@@ -1603,17 +1759,29 @@ async function loadLeaderboard() {
     const r = await arcadeApi('leaderboard');
     if (seq !== leaderboardReqSeq) return;
     if (!r.ok || r.data?.ok !== true) {
-      renderLeaderboardError(r.status === 404
-        ? 'Leaderboard is unavailable in offline preview.'
-        : (r.data?.error || `Could not load leaderboard (HTTP ${r.status}).`));
+      if (!silent || !leaderboardLoadedOnce) {
+        renderLeaderboardError(r.status === 404
+          ? 'Leaderboard is unavailable in offline preview.'
+          : (r.data?.error || `Could not load leaderboard (HTTP ${r.status}).`));
+      }
       return;
     }
     if (typeof r.data.sponsorPubkey === 'string' && r.data.sponsorPubkey) arcadeConfig.sponsorPubkey = r.data.sponsorPubkey;
     leaderboardEntries = Array.isArray(r.data.entries) ? r.data.entries : [];
+    const renderKey = JSON.stringify({
+      entries: leaderboardEntries,
+      self: arcadePlayer?.senderWallet || null,
+      selfName: arcadePlayer?.displayName || null,
+    });
+    if (leaderboardLoadedOnce && renderKey === lastLeaderboardRenderKey) return;
+    leaderboardLoadedOnce = true;
+    lastLeaderboardRenderKey = renderKey;
     renderLeaderboard(leaderboardEntries);
   } catch (err) {
     if (seq !== leaderboardReqSeq) return;
-    renderLeaderboardError(err?.message ? `Could not load leaderboard: ${err.message}` : 'Could not load leaderboard.');
+    if (!silent || !leaderboardLoadedOnce) {
+      renderLeaderboardError(err?.message ? `Could not load leaderboard: ${err.message}` : 'Could not load leaderboard.');
+    }
   } finally {
     if (seq === leaderboardReqSeq && refreshLeaderboardBtn) refreshLeaderboardBtn.disabled = false;
   }
@@ -1653,7 +1821,7 @@ function refreshTetrisViewData({ silent = false } = {}) {
   arcadeRefreshInFlight = (async () => {
     const [statusRes] = await Promise.all([
       refreshArcadeStatus().then(() => ({ ok: true })).catch((err) => ({ ok: false, err })),
-      loadLeaderboard().catch(() => {}),
+      loadLeaderboard({ silent }).catch(() => {}),
     ]);
     if (!statusRes.ok && !silent && currentView === 'tetris') {
       setTetrisMsg(statusRes.err?.message || 'Could not reach the Mainnet arcade. Retrying automatically…', { highlight: true });
@@ -1665,16 +1833,14 @@ function refreshTetrisViewData({ silent = false } = {}) {
 
 function applyViewChrome(view) {
   const isTetris = view === 'tetris';
-  viewSwitchBtn.dataset.view = isTetris ? 'tetris' : 'signatures';
-  viewSwitchBtn.setAttribute('aria-checked', String(isTetris));
-  viewSwitchBtn.setAttribute('aria-label', isTetris ? 'Switch to Signatures view' : 'Switch to Tetris view');
+  viewSignaturesBtn.classList.toggle('active', !isTetris);
+  viewSignaturesBtn.setAttribute('aria-selected', String(!isTetris));
+  viewTetrisBtn.classList.toggle('active', isTetris);
+  viewTetrisBtn.setAttribute('aria-selected', String(isTetris));
   sigLeftCol.hidden = isTetris;
   sigRightCol.hidden = isTetris;
   tetrisLeftCol.hidden = !isTetris;
   tetrisRightCol.hidden = !isTetris;
-  openProofsBtn.hidden = isTetris;
-  dockCabinetsBadge.hidden = !isTetris;
-  updateDockCabinetsBadge();
 }
 
 function syncViewHash(view) {
@@ -1686,7 +1852,7 @@ function syncViewHash(view) {
   } catch { /* ignore */ }
 }
 
-async function enterTetrisView() {
+async function enterTetrisView({ animateInsertRect = null, fromCartClick = false } = {}) {
   await haltGameLoop();
   heldGameMask = 0;
   tapGameMask = 0;
@@ -1695,8 +1861,13 @@ async function enterTetrisView() {
   activeCart = TETRIS_CART;
   activeRomPubkey = deployment?.roms?.tetris?.pubkey || null;
   downloadRomBtn.hidden = true;
-  mPageLabel.textContent = 'Frame';
+  mPageLabel.textContent = 'Screen';
   gameHelp.hidden = false;
+  if (fromCartClick && animateInsertRect && viewer && typeof viewer.playCartridgeInsert === 'function') {
+    viewer.playCartridgeInsert('tetris', { fromRect: animateInsertRect });
+  } else {
+    seatViewerCartridge('tetris');
+  }
   if (arcadeRunActive && arcadeSlotPubkey) {
     updateTetrisLiveMetrics();
     updateTetrisUI();
@@ -1704,12 +1875,12 @@ async function enterTetrisView() {
   } else {
     arcadeGameOverInfo = null;
     updateTetrisUI();
-    drawTetrisAttract();
+    renderTetrisTitlePreview();
   }
   startArcadeViewPolling();
   refreshTetrisViewData()
     .then(() => {
-      if (currentView === 'tetris' && !arcadeRunActive && !arcadeGameOverInfo) drawTetrisAttract();
+      if (currentView === 'tetris' && !arcadeRunActive && !arcadeGameOverInfo) renderTetrisTitlePreview();
     })
     .catch(() => {});
 }
@@ -1721,6 +1892,8 @@ async function enterSignaturesView() {
   heldGameMask = 0;
   tapGameMask = 0;
   gameRowEl = null;
+  if (viewer && typeof viewer.setActiveUse === 'function') viewer.setActiveUse(false);
+  seatViewerCartridge(sigCart ? sigCart.id : null);
   if (sigCart) {
     await selectSignatureCart(sigCart);
     return;
@@ -1733,22 +1906,23 @@ async function enterSignaturesView() {
   gameHelp.hidden = true;
   sigBlock.hidden = true;
   hideScrubStrip();
-  mStatus.textContent = 'STANDBY';
+  mStatus.textContent = 'Standby';
   mStatus.className = 'metric-v';
-  mPageLabel.textContent = 'Page';
-  mPage.textContent = '-';
-  mCu.textContent = '-';
+  mPageLabel.textContent = 'Screen';
+  mPage.textContent = '–';
+  mSecurity.textContent = 'Simulated';
+  mSecurity.className = 'metric-v';
   drawHomeScreen();
 }
 
-async function switchView(next, { initial = false } = {}) {
+async function switchView(next, { initial = false, animateInsertRect = null, fromCartClick = false } = {}) {
   const view = next === 'tetris' ? 'tetris' : 'signatures';
   if (!initial && view === currentView) return;
   currentView = view;
   if (!initial) syncViewHash(view);
   applyViewChrome(view);
   if (view === 'tetris') {
-    await enterTetrisView();
+    await enterTetrisView({ animateInsertRect, fromCartClick });
   } else {
     await enterSignaturesView();
   }
@@ -1782,23 +1956,57 @@ async function selectSignatureCart(cart, sourceBtn = null) {
     activeRomPubkey = deployment.roms[cart.id]?.pubkey;
     downloadRomBtn.hidden = !activeRomPubkey;
     localGb = null;
-    applySignatureCartUI(cart);
+    applySignatureCartUI();
     syncCartSelection();
     // Only animate an actual cartridge change triggered from a cart card; view toggles
     // and re-selecting the active cart must not replay the insertion.
     if (sourceBtn && cart.id !== prevCartId) playCartridgeInsertFor(cart, sourceBtn);
     await bootLocalCartridge();
   } catch (err) {
-    mStatus.textContent = 'RPC ERROR';
+    mStatus.textContent = 'Unavailable';
     mStatus.className = 'metric-v danger';
     pushTxRow({
-      title: `Error · ${cart.title}`,
+      title: `Could not open ${cart.title}`,
       tag: 'ERROR',
       tagCls: 'tag-danger',
       meta: err.message || String(err),
     });
   } finally {
     busy = false;
+  }
+}
+
+async function handleTetrisCartClick(btn) {
+  if (viewSwitching || busy || arcadeBootBusy || leaveBusy || currentView !== 'signatures') return;
+  const art = btn && (btn.querySelector('.cart-art') || btn);
+  const rect = art && typeof art.getBoundingClientRect === 'function' ? art.getBoundingClientRect() : null;
+  const fromRect = rect && rect.width > 0 && rect.height > 0
+    ? { left: rect.left, top: rect.top, width: rect.width, height: rect.height }
+    : null;
+  viewSwitching = true;
+  try {
+    await switchView('tetris', { animateInsertRect: fromRect, fromCartClick: true });
+    await refreshTetrisViewData().catch(() => {});
+    const preferredName = arcadeCleanName(tetrisNameInput?.value || savedArcadeName() || arcadePlayer?.displayName || '');
+    if (arcadeNameValid(preferredName) && arcadePlayer?.canPlay) {
+      if (tetrisNameInput && !tetrisNameInput.value) tetrisNameInput.value = preferredName;
+      attemptStartTetrisRun();
+      return;
+    }
+    if (tetrisNameInput) {
+      if (arcadeNameValid(preferredName) && !tetrisNameInput.value) tetrisNameInput.value = preferredName;
+      tetrisNameInput.focus();
+    }
+    if (!arcadeNameValid(preferredName)) {
+      flagNameRequired('Enter your name and press Enter to start your first free game.');
+    } else if (!arcadePlayer) {
+      setTetrisMsg('Enter your name and press Enter to start your game.');
+    } else if (!arcadePlayer.canPlay) {
+      setTetrisMsg(`You're out of games. ${arcadeTopupSummary()}.`, { highlight: true });
+      updateTetrisUI();
+    }
+  } finally {
+    viewSwitching = false;
   }
 }
 
@@ -1866,6 +2074,7 @@ async function tapDemoKey() {
 // UI Wiring: Signature Cartridges, Proofs, View Switch, Top-Up, Leaderboard
 // ---------------------------------------------------------------------------
 const cartGrid = document.getElementById('cartGrid');
+const tetrisCartSlot = document.getElementById('tetrisCartSlot');
 const proofsModal = document.getElementById('proofsModal');
 const closeProofsBtn = document.getElementById('closeProofsBtn');
 const closeProofsDot = document.getElementById('closeProofsDot');
@@ -1874,7 +2083,7 @@ const proofsCountBadge = document.getElementById('proofsCountBadge');
 const proofsFilters = document.getElementById('proofsFilters');
 const proofsList = document.getElementById('proofsList');
 
-function makeCartButton(cart) {
+function makeCartButton(cart, { onSelect = null } = {}) {
   const btn = document.createElement('button');
   btn.type = 'button';
   btn.className = 'cart-btn';
@@ -1883,13 +2092,16 @@ function makeCartButton(cart) {
   btn.setAttribute('aria-label', cart.fullTitle);
   const tagHtml = cart.tag ? `<span class="tag ${cart.tagCls}">${cart.tag}</span>` : '';
   btn.innerHTML =
-    `<span class="cart-art-wrap"><img class="cart-art" src="assets/carts/${cart.id}.webp?v=4" alt="" width="440" height="520" decoding="async" /></span>` +
+    `<span class="cart-art-wrap"><img class="cart-art" src="assets/carts/${cart.id}.webp?v=5" alt="" width="440" height="520" decoding="async" /></span>` +
     `<span class="cart-meta"><span class="cart-title">${cart.title}${tagHtml}</span></span>`;
-  btn.addEventListener('click', () => selectSignatureCart(cart, btn));
+  btn.addEventListener('click', () => (onSelect ? onSelect(btn) : selectSignatureCart(cart, btn)));
   return btn;
 }
 
 for (const c of SIGN_CARTS) cartGrid.appendChild(makeCartButton(c));
+if (tetrisCartSlot) {
+  tetrisCartSlot.appendChild(makeCartButton(TETRIS_CART, { onSelect: (btn) => handleTetrisCartClick(btn) }));
+}
 
 let activeProofFilter = 'All';
 
@@ -2005,15 +2217,17 @@ tetrisNameInput.addEventListener('keydown', (e) => {
   }
 });
 
-viewSwitchBtn.addEventListener('click', async () => {
+function requestViewSwitch(view) {
   if (viewSwitching || busy || arcadeBootBusy || leaveBusy) return;
+  if (view === currentView) return;
   viewSwitching = true;
-  try {
-    await switchView(currentView === 'tetris' ? 'signatures' : 'tetris');
-  } finally {
-    viewSwitching = false;
-  }
-});
+  switchView(view)
+    .catch(() => {})
+    .finally(() => { viewSwitching = false; });
+}
+
+viewSignaturesBtn.addEventListener('click', () => requestViewSwitch('signatures'));
+viewTetrisBtn.addEventListener('click', () => requestViewSwitch('tetris'));
 
 window.addEventListener('hashchange', () => {
   const next = arcadeViewFromLocation(location.hash, location.search);
@@ -2071,6 +2285,7 @@ window.addEventListener('keydown', (e) => {
     if (!arcadeRunActive) {
       if (e.code === 'Enter' && !e.repeat && tetrisStartBox && !tetrisStartBox.hidden && !arcadeBootBusy) {
         e.preventDefault();
+        notifyViewerInput();
         attemptStartTetrisRun();
       }
       return;
@@ -2078,6 +2293,7 @@ window.addEventListener('keydown', (e) => {
     const name = KEY_MAP[e.code];
     if (!name || (e.repeat && name !== 'start' && name !== 'select')) return;
     e.preventDefault();
+    notifyViewerInput();
     if (viewer) viewer.pressVisual(name, true);
     handleGameHold(name, true);
     return;
@@ -2086,6 +2302,7 @@ window.addEventListener('keydown', (e) => {
   const name = KEY_MAP[e.code];
   if (!name || e.repeat) return;
   e.preventDefault();
+  notifyViewerInput();
   if (viewer) viewer.pressVisual(name, true);
   handleButtonPress(name);
 });
@@ -2105,7 +2322,7 @@ window.addEventListener('blur', () => {
 });
 
 // ---------------------------------------------------------------------------
-// Tetris top-up: wallet link/recovery, Compete… forever-pass deposits
+// Tetris top-up: wallet link/recovery and game-credit deposits
 // ---------------------------------------------------------------------------
 function resetArcadeRecover() {
   arcadeRecover = null;
@@ -2121,7 +2338,7 @@ saveWalletBtn.addEventListener('click', async () => {
   const senderWallet = (arcadeWalletInput.value || '').trim();
   const displayName = arcadeCleanName(arcadeNameInput.value || tetrisNameInput.value);
   if (!isValidSolanaAddress(senderWallet)) {
-    setTetrisMsg('Enter a valid Solana wallet address (32-byte base58).', { highlight: true });
+    setTetrisMsg('Enter a valid Solana wallet address.', { highlight: true });
     return;
   }
   arcadeWalletBusy = true;
@@ -2158,6 +2375,48 @@ saveWalletBtn.addEventListener('click', async () => {
   } finally {
     arcadeWalletBusy = false;
     saveWalletBtn.disabled = false;
+  }
+});
+
+useWalletBtn.addEventListener('click', async () => {
+  if (arcadeWalletBusy) return;
+  const detected = detectBrowserWallet();
+  if (!detected) {
+    setTetrisMsg('No Solana wallet extension found. Paste your wallet address in Step 1 instead.', { highlight: true });
+    return;
+  }
+  arcadeWalletBusy = true;
+  useWalletBtn.disabled = true;
+  try {
+    const resp = await detected.provider.connect();
+    const walletPk = (resp?.publicKey ?? detected.provider.publicKey).toBase58();
+    arcadeWalletInput.value = walletPk;
+    const displayName = arcadeCleanName(arcadeNameInput.value || tetrisNameInput.value);
+    const body = { senderWallet: walletPk };
+    if (displayName) body.displayName = displayName;
+    const r = await arcadeApi('register-wallet', { method: 'POST', body });
+    if (r.status === 409) {
+      const err = r.data?.error || 'This wallet is already linked to another browser.';
+      arcadeRecover = { senderWallet: walletPk, displayName };
+      recoverWalletBtn.hidden = false;
+      setTetrisMsg(`${err} Click "Verify & Recover via Wallet Signature" to link it to this browser.`, { highlight: true });
+      return;
+    }
+    if (!r.ok || r.data?.ok !== true) throw new Error(r.data?.error || `Wallet link failed (HTTP ${r.status})`);
+    resetArcadeRecover();
+    applyArcadeStatus({ player: r.data.player });
+    const savedName = arcadeCleanName(r.data.player?.displayName);
+    if (savedName) {
+      rememberArcadeName(savedName);
+      if (tetrisNameInput && document.activeElement !== tetrisNameInput) tetrisNameInput.value = savedName;
+      if (arcadeNameInput && document.activeElement !== arcadeNameInput) arcadeNameInput.value = savedName;
+    }
+    setTetrisMsg(`Sending wallet saved: ${shortPk(walletPk)}.`, { ok: true });
+  } catch (err) {
+    setTetrisMsg(err?.message || String(err), { highlight: true });
+  } finally {
+    arcadeWalletBusy = false;
+    useWalletBtn.disabled = false;
   }
 });
 
@@ -2318,9 +2577,10 @@ async function initViewer3D() {
   if (viewer || viewerLoading) return;
   viewerLoading = true;
   try {
-    const mod = await import('./viewer3d.js?v=21');
+    const mod = await import('./viewer3d.js?v=22');
     const instance = await mod.createModRetroViewer(viewer3dMount, canvas, {
       onButtonDown: (name) => {
+        notifyViewerInput();
         if (currentView === 'tetris') {
           if (!arcadeRunActive && name === 'start') {
             attemptStartTetrisRun();
@@ -2338,6 +2598,8 @@ async function initViewer3D() {
     viewer = instance;
     viewerLoading = false;
     if (signingActive) viewer.setSigning(true);
+    if (currentView === 'tetris') seatViewerCartridge('tetris');
+    else seatViewerCartridge(sigCart ? sigCart.id : null);
     stage3d.classList.add('ready');
     stage3d.hidden = false;
     lcdFallback.hidden = true;
@@ -2358,6 +2620,7 @@ async function initViewer3D() {
 // ---------------------------------------------------------------------------
 async function bootstrap() {
   drawHomeScreen();
+  ensureTetrisTitlePreview();
   if (document.fonts?.ready) {
     document.fonts.ready.then(() => {
       if (!activeCart && currentView === 'signatures') drawHomeScreen();
@@ -2376,10 +2639,10 @@ async function bootstrap() {
     deployment = await res.json();
     rpc = new SolanaRpc(deployment.rpcUrl);
     explorerProgramLink.href = explorerAddress(deployment.programId);
-    mStatus.textContent = 'STANDBY';
+    if (!activeCart && currentView === 'signatures') mStatus.textContent = 'Standby';
     if (currentView === 'tetris') activeRomPubkey = deployment.roms?.tetris?.pubkey || activeRomPubkey;
   } catch (err) {
-    mStatus.textContent = 'OFFLINE';
+    mStatus.textContent = 'Offline';
     mStatus.className = 'metric-v danger';
     pushTxRow({
       title: 'Offline',

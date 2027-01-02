@@ -197,7 +197,7 @@ try {
   assert(start !== -1 && end > start, 'arcade pure helper markers present in docs/app.js');
   const block = appSource.slice(appSource.indexOf('\n', start) + 1, end);
   const helpers = new Function(
-    `${block}\nreturn { ARCADE_STORAGE_TOKEN_KEY, ARCADE_SPONSOR_PUBKEY, ARCADE_NAME_STORAGE_KEY, ARCADE_NAME_MAX, ARCADE_NAME_REQUIRED_MSG, ARCADE_COMPETE_NAME, arcadeTokenFromStorage, arcadeApiHeaders, arcadeCleanName, arcadeNameValid, arcadeAllowanceLabel, arcadeCabinetLabel, arcadeBestLabel, arcadeTopupSummary, arcadeViewFromLocation, arcadeRecoverMessage, arcadeTopupLamports, arcadeNeedsTopup, buildArcadeFrameBatch };`,
+    `${block}\nreturn { ARCADE_STORAGE_TOKEN_KEY, ARCADE_SPONSOR_PUBKEY, ARCADE_NAME_STORAGE_KEY, ARCADE_NAME_MAX, ARCADE_NAME_REQUIRED_MSG, ARCADE_COMPETE_NAME, arcadeTokenFromStorage, arcadeApiHeaders, arcadeCleanName, arcadeNameValid, arcadeGamesFromCredits, arcadeAllowanceLabel, arcadeCabinetLabel, arcadeBestLabel, arcadeTopupSummary, arcadeViewFromLocation, arcadeRecoverMessage, arcadeTopupLamports, arcadeNeedsTopup, buildArcadeFrameBatch };`,
   )();
   assert(helpers.ARCADE_STORAGE_TOKEN_KEY === 'leangb_arcade_token_v1', 'arcade token storage key');
   assert(helpers.ARCADE_SPONSOR_PUBKEY === 'Competes2zprAMzXTGK5m8UG7pC9Cx5pGUJTfHgUNhcA', 'sponsor pubkey');
@@ -225,12 +225,18 @@ try {
   assert(helpers.arcadeNameValid(`${sixteen}xyz`) === true, 'over-long name trims to 16 and is valid');
   assert(helpers.arcadeCleanName('a\u0007b') === 'ab', 'control chars stripped from name');
 
-  // Allowance pill: 1 Free Run for freeState 0/1, tx credits when paid, else Top-up needed.
-  assert(helpers.arcadeAllowanceLabel({ freeState: 0, txCredits: 0 }) === '1 Free Run', 'allowance free unused');
-  assert(helpers.arcadeAllowanceLabel({ freeState: 1, txCredits: 0 }) === '1 Free Run', 'allowance free active');
-  assert(helpers.arcadeAllowanceLabel({ freeState: 2, txCredits: 2000 }) === '2,000 tx credits', 'allowance paid credits');
-  assert(helpers.arcadeAllowanceLabel({ freeState: 2, txCredits: 0 }) === 'Top-up needed', 'allowance exhausted');
-  assert(helpers.arcadeAllowanceLabel(null) === 'Top-up needed', 'allowance missing player');
+  // Human game units: 100 credits ≈ 1 game, 0.01 SOL (2,000 credits) ≈ 20 games.
+  assert(helpers.arcadeGamesFromCredits(0) === 0, 'zero credits -> 0 games');
+  assert(helpers.arcadeGamesFromCredits(50) === 1, 'partial credits round up to 1 game');
+  assert(helpers.arcadeGamesFromCredits(100) === 1, '100 credits -> 1 game');
+  assert(helpers.arcadeGamesFromCredits(2000) === 20, '2,000 credits -> 20 games');
+  assert(helpers.arcadeGamesFromCredits(undefined) === 0, 'missing credits -> 0 games');
+  assert(helpers.arcadeAllowanceLabel({ freeState: 0, txCredits: 0 }) === '1 free game', 'allowance free unused');
+  assert(helpers.arcadeAllowanceLabel({ freeState: 1, txCredits: 0 }) === '1 free game', 'allowance free active');
+  assert(helpers.arcadeAllowanceLabel({ freeState: 2, txCredits: 2000 }) === '~20 games left', 'allowance paid credits');
+  assert(helpers.arcadeAllowanceLabel({ freeState: 2, txCredits: 100 }) === '~1 game left', 'allowance one paid game');
+  assert(helpers.arcadeAllowanceLabel({ freeState: 2, txCredits: 0 }) === 'Free game used', 'allowance exhausted');
+  assert(helpers.arcadeAllowanceLabel(null) === 'Add games to play', 'allowance missing player');
 
   // Cabinet availability + personal best labels.
   assert(helpers.arcadeCabinetLabel(5, 5) === '5 / 5 cabinets open', 'cabinets all open');
@@ -240,8 +246,8 @@ try {
   assert(helpers.arcadeBestLabel(1240) === 'Best: 1,240', 'best score label');
   assert(helpers.arcadeBestLabel(0) === '', 'best score hidden at zero');
 
-  // Compete… top-up copy.
-  assert(helpers.arcadeTopupSummary() === 'Top up Compete… to play forever (0.01 SOL = 2,000 txs)', 'top-up summary copy');
+  // Human top-up copy (games, never raw tx counts).
+  assert(helpers.arcadeTopupSummary() === 'Add more games (0.01 SOL ≈ 20 games)', 'top-up summary copy');
 
   // playerToken: 64-char hex from crypto.getRandomValues, persisted and reused.
   const store = new Map();
@@ -269,7 +275,7 @@ try {
   assert(headers.Authorization === `Bearer ${token}`, 'Authorization Bearer header');
   assert(headers['Content-Type'] === 'application/json', 'Content-Type json header');
 
-  // Recovery message, top-up amount (0.01 SOL = 2,000 txs), NEED_TOPUP detection.
+  // Recovery message, top-up amount (0.01 SOL), NEED_TOPUP detection.
   assert(helpers.arcadeRecoverMessage('WalletA', 1700000000) === 'gameboy.hrmt.cc recover WalletA 1700000000', 'recovery message format');
   assert(helpers.arcadeTopupLamports(5000) === 10_000_000, '0.01 SOL = 5000 lamports/credit * 2000');
   assert(helpers.arcadeTopupLamports(undefined) === 10_000_000, 'default top-up lamports');
@@ -293,22 +299,102 @@ try {
   const badShort = `Competes${String.fromCharCode(0x2026)}`;
 
   assert(html.includes('data-view="signatures"') && html.includes('data-view="tetris"'), 'view switch offers Signatures and Tetris');
-  assert(html.includes('id="viewSwitchBtn"'), 'view switch button present');
+  // Two-button dock: blue GitHub link (left), recessed Signatures/Tetris tabs (center), blue Lean proofs (right).
+  assert(html.includes('id="viewSignaturesBtn"') && html.includes('id="viewTetrisBtn"'), 'two segmented dock view buttons present');
+  assert(html.includes('id="dockGithubLink"') && html.includes('href="https://github.com/socialitehermit/gameboy"'), 'blue GitHub dock button present');
+  assert(html.includes('id="openProofsBtn"') && html.includes('id="proofsCountBadge"'), 'Lean proofs dock button present');
+  assert(!html.includes('id="viewSwitchBtn"') && !app.includes('viewSwitchBtn'), 'old toggle switch removed');
+  assert(!app.includes('openProofsBtn.hidden') && !app.includes('dockGithubLink.hidden'), 'dock buttons stay visible on both views');
+  assert(css.includes('.dock-nav') && css.includes('.dock-nav-btn.active'), 'segmented dock nav styled');
+  assert(!css.includes('.mode-switch') && !css.includes('.ms-track') && !css.includes('.ms-thumb') && !css.includes('.ms-opt'), 'old mode-switch CSS deleted');
+
   assert(html.includes('id="sigLeftCol"') && html.includes('id="sigRightCol"'), 'signatures columns present');
   assert(html.includes('id="tetrisLeftCol"') && html.includes('id="tetrisRightCol"'), 'tetris columns present');
   assert(html.includes('id="tetrisStartBox"') && html.includes('id="tetrisLiveBox"') && html.includes('id="tetrisTopupDetails"'), 'tetris start/live/topup boxes present');
   assert(html.includes('id="tetrisNameInput"') && html.includes('maxlength="16"') && html.includes('placeholder="Enter your name (1–16 chars)"'), 'required leaderboard name input present');
   assert(html.includes('id="startTetrisRunBtn"') && html.includes('id="leaveCabinetBtn"'), 'start and leave cabinet buttons present');
-  assert(html.includes('id="dockCabinetsBadge"') && html.includes('id="leaderboardRows"') && html.includes('id="refreshLeaderboardBtn"'), 'dock cabinet badge and integrated leaderboard present');
-  assert(html.includes('style.css?v=30') && html.includes('app.js?v=53'), 'cache busters bumped');
+  assert(html.includes('id="leaderboardRows"') && html.includes('id="refreshLeaderboardBtn"'), 'integrated leaderboard present');
+  assert(!html.includes('id="dockCabinetsBadge"') && !app.includes('dockCabinetsBadge'), 'dock cabinet badge removed');
+  assert(html.includes('style.css?v=31') && html.includes('app.js?v=54') && html.includes('viewer3d.js?v=22'), 'cache busters bumped');
+  assert(app.includes("import('./viewer3d.js?v=22')"), 'viewer3d dynamic import cache buster bumped');
   assert(html.includes('Competes2zprAMzXTGK5m8UG7pC9Cx5pGUJTfHgUNhcA'), 'full 44-char sponsor address preserved');
   assert(html.includes('Compete…') && !html.includes(badShort), 'index.html uses Compete… shorthand only');
 
-  for (const removed of ['modeSwitchBtn', 'sessionDrawer', 'legacyPane', 'openLeaderboardBtn', 'leaderboardModal', 'tetrisSlot', 'exportTxnsBtn', 'gameControls']) {
+  // Restored Tetris cartridge slot on Signatures + real title screen + seated cartridge API.
+  assert(html.includes('id="tetrisCartSlot"'), 'Tetris cartridge slot present under #cartGrid');
+  assert(html.includes('id="cartGrid"') && html.indexOf('id="cartGrid"') < html.indexOf('id="tetrisCartSlot"'), 'Tetris cartridge slot follows #cartGrid');
+  assert(html.includes('assets/carts/tetris.webp?v=5') && html.includes('Live on Solana · 5 arcade cabinets'), 'Tetris cartridge header strip present');
+  assert(app.includes('assets/carts/${cart.id}.webp') && app.includes('TETRIS_CART'), 'Tetris cartridge card rendered from shared cart button');
+  assert(app.includes('setSeatedCartridge') && app.includes('playCartridgeInsert') && app.includes('setActiveUse') && app.includes('notifyUserInput'), 'viewer3d instance API wired with feature checks');
+  assert(app.includes('ensureTetrisTitlePreview') && app.includes('tetrisTitleFb') && app.includes("roms/gb_tetris.gb"), 'authentic Game Boy Tetris title preview helper present');
+  assert(!app.includes('drawTetrisAttract'), 'fake purple attract poster deleted');
+  assert(app.includes('Loading Tetris title screen on Solana…') && app.includes('queuedTitleStart'), 'queued Start during copyright countdown handled');
+  assert(app.includes('bootedEarly ? maxFramesPerTx'), 'boot jumps straight to full 14-frame batches');
+
+  // Spatial controls deck under the Chromatic.
+  assert(html.includes('id="gameHelp"') && html.includes('help-cluster'), 'game help control deck present');
+  assert(html.includes('help-dpad') && html.includes('key-up') && html.includes('key-left') && html.includes('key-down') && html.includes('key-right'), 'inverted-T D-pad clusters present');
+  assert(html.includes('>W<') && html.includes('>A<') && html.includes('>S<') && html.includes('>D<'), 'WASD keypad present');
+  assert(html.includes('>Move<') && html.includes('>Actions<') && html.includes('>System<'), 'control clusters labelled');
+  assert(html.includes('>Select<') && html.includes('>Start<') && html.includes('Or click the buttons directly on the Game Boy'), 'system keys and hint present');
+  assert(app.includes('applySignatureCartUI()') && app.includes('gameHelp.hidden = false'), 'controls shown for signature cartridges and Tetris');
+
+  // Clean 4-column leaderboard + human telemetry + glitch-free polling.
+  assert(html.includes('id="tScore"') && html.includes('id="tLines"') && html.includes('id="tLevel"') && !html.includes('id="tBatch"'), 'Score / Lines / Level telemetry');
+  assert(!html.includes('Lines &middot; Lv') && !html.includes('Lines · Lv') && !html.includes('LINES'), 'no Lines · Lv label slop');
+  assert(!html.includes('lb-lines') && !app.includes('lb-lines') && !css.includes('.lb-lines'), 'lb-lines column deleted');
+  assert(html.includes('<span>#</span>') && html.includes('<span>Player</span>') && html.includes('<span class="lb-proof-h">Tx</span>'), '4-column leaderboard headers');
+  assert(css.includes('grid-template-columns: 28px minmax(0, 1fr) 72px 76px'), '4-column aligned leaderboard grid');
+  assert(app.includes('leaderboardLoadedOnce') && app.includes('lastLeaderboardRenderKey') && app.includes('if (leaderboardLoadedOnce && renderKey === lastLeaderboardRenderKey) return;'), 'leaderboard render keyed to skip unchanged DOM rebuilds');
+  assert(app.includes('async function loadLeaderboard({ silent = false } = {})'), 'silent leaderboard poll supported');
+  assert(app.includes('https://solscan.io/tx/'), 'Solscan transaction links used');
+
+  // Human game units + wallet gate + connected dropdown + live mainnet tx feed.
+  assert(html.includes('Add more games (0.01 SOL ≈ 20 games)') && app.includes("'Add more games (0.01 SOL ≈ 20 games)'"), 'human top-up summary copy');
+  assert(html.includes('0.01 SOL ≈ 20 games') && html.includes('Send 0.01 SOL (~20 games)'), 'human game rate copy in Step 2');
+  assert(html.includes('id="arcadeStep2Locked"') && html.includes('id="arcadeStep2Unlocked"') && html.includes('id="arcadeAddressWrap"'), 'Step 1 -> Step 2 wallet gate elements present');
+  assert(html.includes('Save your sending wallet in Step 1 first to unlock the deposit address'), 'locked Step 2 copy present');
+  assert(html.includes('id="arcadeWalletSaved"') && html.includes('id="useWalletBtn"'), 'saved wallet badge and Use Wallet button present');
+  assert(app.includes('arcadeStep2Locked.hidden = hasWallet') && app.includes('arcadeStep2Unlocked.hidden = !hasWallet'), 'wallet gate toggled in JS');
+  assert(css.includes('.topup-details[open] > summary { border-bottom: 1px solid var(--hairline); }'), 'connected accordion header border');
+  assert(html.includes('id="tetrisTxSection"') && html.includes('id="tetrisTxCount"') && html.includes('id="tetrisTxEmpty"') && html.includes('id="tetrisTxFeed"'), 'live Mainnet transactions section present');
+  assert(app.includes('pushTetrisTxRow') && app.includes('resetTetrisTxFeed') && app.includes('Game started') && app.includes('Cartridge boot'), 'boot tx rows wired');
+  assert(app.includes('Game over · Score ${score.toLocaleString') && app.includes("tag: 'FINAL'"), 'game over tx row wired');
+  assert(app.includes('const TETRIS_TX_MAX_ROWS = 80'), 'tx feed capped at 80 rows');
+
+  // Human copywriting on Signatures + Tetris, zero engineering X-ray.
+  assert(html.includes('>Transaction Preview<') && html.includes('>Security<') && html.includes('id="mSecurity"') && !html.includes('id="mCu"'), 'right window human title and Security metric');
+  assert(html.includes('Tap 4-button passphrase (0/4)') && html.includes('Auto-tap demo key (↑ ↓ ← →)'), 'human keyless passphrase copy');
+  assert(html.includes('This cartridge stores no private key.'), 'human keyless note');
+  assert(html.includes('Your Solana Transactions') && html.includes('Live Tetris scores verified on Solana. Your first game is free.'), 'human Tetris copy');
+  assert(html.includes('>Tetris on Solana<') && html.includes('Your name for the leaderboard') && html.includes('>Play Tetris<'), 'Tetris left column copy');
+  for (const xray of ['8-BIT LR35902', 'LR35902', 'RFC 8032', '16,299', 'B ZEROED', 'GameBoyCab', 'STANDBY  ·  NO CARTRIDGE', 'SELECT A CARTRIDGE', 'MAINNET TETRIS']) {
+    assert(!html.includes(xray), `index.html must not contain X-ray copy ${xray}`);
+  }
+  for (const xray of ['8-BIT LR35902', 'RFC 8032', '16,299', 'B ZEROED', 'GameBoyCab', 'STANDBY  ·  NO CARTRIDGE', 'SELECT A CARTRIDGE', 'MAINNET TETRIS']) {
+    assert(!app.includes(xray), `app.js must not contain X-ray copy ${xray}`);
+  }
+  assert(app.includes('Signing memory wiped clean across 8 passes · Zero key bytes stored on cartridge'), 'human scrub strip clean copy');
+  assert(app.includes('Wiping signing memory (${rounds}/8 passes)…'), 'human scrub strip in-progress copy');
+  assert(app.includes('Signed & wiped memory clean (${secs}s)'), 'human signing row copy');
+  assert(app.includes('Opened ${activeCart.title}') && app.includes('Simulated locally · Tap buttons to review'), 'human boot row copy');
+
+  // Fonts: zero monospace anywhere in frontend sources.
+  const fontsCss = readFileSync(resolve(here, '../docs/vendor/fonts/fonts.css'), 'utf8');
+  assert(!fontsCss.includes('IBM Plex Mono') && !fontsCss.includes('monospace'), 'fonts.css keeps Inter only');
+  for (const [name, src] of [['index.html', html], ['style.css', css], ['app.js', app], ['fonts.css', fontsCss]]) {
+    for (const bad of ['IBM Plex Mono', '--font-mono', 'ui-monospace', 'SFMono', 'Menlo', 'monospace', 'play forever', 'forever', '2,000 txs', '2000 txs', 'tx credits']) {
+      assert(!src.includes(bad), `${name} must not contain ${JSON.stringify(bad)}`);
+    }
+  }
+  assert(css.includes('code, pre, kbd, samp { font-family: var(--font-sans); }'), 'UA monospace reset present');
+  assert(app.includes('"Inter", "Helvetica Neue", -apple-system, sans-serif'), 'canvas text uses Inter sans-serif');
+
+  for (const removed of ['modeSwitchBtn', 'sessionDrawer', 'legacyPane', 'openLeaderboardBtn', 'leaderboardModal', 'tetrisSlot', 'exportTxnsBtn', 'gameControls', 'dockCabinetsBadge']) {
     assert(!html.includes(removed), `index.html must not contain removed ${removed}`);
     assert(!app.includes(removed), `app.js must not contain removed ${removed}`);
   }
-  for (const removedFn of ['ensureOnChainStateAccount', 'activateLiveSession', 'runOnChainEd25519Signing', 'runArcadeEd25519Signing', 'sendOnChainButton', 'sendArcadeButton', 'runOnChainGameLoop', 'openLeaderboardModal', 'closeLeaderboardModal']) {
+  for (const removedFn of ['ensureOnChainStateAccount', 'activateLiveSession', 'runOnChainEd25519Signing', 'runArcadeEd25519Signing', 'sendOnChainButton', 'sendArcadeButton', 'runOnChainGameLoop', 'openLeaderboardModal', 'closeLeaderboardModal', 'drawTetrisAttract', 'updateDockCabinetsBadge']) {
     assert(!app.includes(removedFn), `app.js must not contain removed ${removedFn}`);
   }
   assert(!app.includes(badShort), 'app.js has zero references to removed wallet shorthand');
@@ -317,7 +403,12 @@ try {
   assert(app.includes("navigator.sendBeacon('/api/release'"), 'pagehide release beacon wired');
   assert(app.includes("body: { cartId: 'tetris', displayName: name }"), 'boot posts cartId tetris + displayName');
   assert(app.includes("arcadeApi('release'"), 'Leave Cabinet calls POST /api/release');
-  assert(css.includes('.mode-switch[data-view="tetris"] .ms-thumb'), 'css switch styling keyed on data-view');
+
+  // Every getElementById in app.js must resolve to an element in index.html.
+  const domIds = new Set([...html.matchAll(/\sid="([^"]+)"/g)].map((m) => m[1]));
+  const usedIds = [...new Set([...app.matchAll(/getElementById\('([^']+)'\)/g)].map((m) => m[1]))];
+  assert(usedIds.length > 30, `expected >30 DOM ids referenced, got ${usedIds.length}`);
+  for (const id of usedIds) assert(domIds.has(id), `app.js getElementById('${id}') missing from index.html`);
 }
 
 console.log(`checks passed: ${passed}`);
