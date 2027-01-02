@@ -150,13 +150,34 @@ a:hover { color: var(--aqua-lo); }
 }
 
 .col-left { padding-top: 20px; }
-.col-right { padding-top: 64px; }
+.col-right { padding-top: 52px; }
 @media (min-width: 1041px) {
-  #tetrisLeftCol { padding-top: 64px; }
+  #tetrisLeftCol { padding-top: 52px; }
 }
 
 .col-left[hidden],
 .col-right[hidden] { display: none; }
+
+/* Phone blocker: desktop-only centered white Aqua window */
+.mobile-gate { display: none; }
+
+.mobile-gate-win {
+  width: min(340px, 100%);
+}
+
+.mobile-gate-body {
+  padding: 26px 22px;
+  align-items: center;
+  text-align: center;
+}
+
+.mobile-gate-text {
+  margin: 0;
+  font-size: 0.96rem;
+  font-weight: 600;
+  line-height: 1.45;
+  color: var(--ink);
+}
 
 /* --- Left column: 2x2 signature cartridges --- */
 .cart-grid {
@@ -1516,8 +1537,27 @@ a:hover { color: var(--aqua-lo); }
   background: var(--surface-soft);
 }
 
-/* Live Mainnet transactions for this browser's plays */
+/* Live Mainnet transactions for this browser's plays:
+   expands #tetrisLeftCol > .win down to the bottom of #gameHelp and then scrolls */
+#tetrisLeftCol > .win,
+#tetrisRightCol > .win {
+  max-height: var(--col-max-h, calc(clamp(340px, calc(100vh - 225px), 600px) + 86px));
+}
+
+#tetrisLeftCol > .win > .win-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+#tetrisLeftCol > .win > .win-body > :not(.tetris-tx-section) {
+  flex: 0 0 auto;
+}
+
 .tetris-tx-section {
+  flex: 1 1 auto;
+  min-height: 120px;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -1528,6 +1568,7 @@ a:hover { color: var(--aqua-lo); }
 }
 
 .tetris-tx-head {
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1559,12 +1600,29 @@ a:hover { color: var(--aqua-lo); }
 .tetris-tx-empty[hidden] { display: none; }
 
 .tetris-tx-feed {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
   display: flex;
   flex-direction: column;
   gap: 6px;
-  max-height: 210px;
-  overflow-y: auto;
-  padding-right: 2px;
+  padding-right: 6px;
+}
+.tetris-tx-feed::-webkit-scrollbar {
+  width: 8px;
+}
+.tetris-tx-feed::-webkit-scrollbar-track {
+  background: rgba(17, 19, 14, 0.08);
+  border-radius: 999px;
+}
+.tetris-tx-feed::-webkit-scrollbar-thumb {
+  background: rgba(17, 19, 14, 0.34);
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.6);
+}
+.tetris-tx-feed::-webkit-scrollbar-thumb:hover {
+  background: rgba(17, 19, 14, 0.50);
 }
 .tetris-tx-feed:empty { display: none; }
 .tetris-tx-feed .tx-row { background: #ffffff; }
@@ -1776,51 +1834,28 @@ a:hover { color: var(--aqua-lo); }
   .col-right { order: 3; }
 }
 
-@media (max-width: 520px) {
+@media (max-width: 767px), ((hover: none) and (pointer: coarse) and (max-width: 960px)), ((hover: none) and (pointer: coarse) and (max-height: 520px)) {
   .menubar-icons,
   .menubar-clock { display: none; }
-  .handheld-col { max-width: 360px; }
-  .stage-3d { height: 520px; }
-  .cart-art { width: 104px; }
-  .control-dock {
-    min-width: 0;
-    width: 100%;
-    padding: 6px;
-    flex-wrap: wrap;
-    border-radius: 18px;
-    justify-content: center;
-    row-gap: 6px;
+  .workbench,
+  .proofs-overlay { display: none !important; }
+  .mobile-gate {
+    min-height: calc(100vh - 36px);
+    min-height: calc(100dvh - 36px);
+    display: grid;
+    place-items: center;
+    padding: 24px 18px;
   }
-  .dock-btn { padding: 5px 9px; font-size: 0.74rem; }
-  .dock-nav-btn { padding: 5px 9px; font-size: 0.72rem; }
-  .help-cluster { padding-right: 10px; }
-  .proofs-intro { padding: 14px 14px 12px; }
-  .leaderboard-sub { padding: 9px 11px 8px; font-size: 0.7rem; }
-  .leaderboard-body { padding: 8px 8px 10px; max-height: 60vh; }
-  .lb-row {
-    grid-template-columns: 24px minmax(0, 1fr) 62px 68px;
-    gap: 8px;
-    padding: 7px 8px;
-  }
-  .lb-head { padding: 2px 8px; font-size: 0.64rem; }
-  .lb-rank {
-    min-width: 20px;
-    height: 20px;
-    padding: 0 3px;
-    font-size: 0.62rem;
-  }
-  .lb-name { font-size: 0.74rem; }
-  .lb-wallet { font-size: 0.6rem; }
-  .lb-score { font-size: 0.74rem; }
-  .lb-proof { font-size: 0.62rem; padding: 2px 6px; }
-  .segmented {
-    border-radius: 12px;
-    flex-wrap: wrap;
-  }
-  .seg-btn {
-    flex: 1 1 auto;
-    padding: 5px 8px;
-    font-size: 0.72rem;
-  }
-  .proofs-list { padding: 10px 12px 14px; }
+}
+
+body.is-phone .workbench,
+body.is-phone .proofs-overlay {
+  display: none !important;
+}
+body.is-phone .mobile-gate {
+  min-height: calc(100vh - 36px);
+  min-height: calc(100dvh - 36px);
+  display: grid;
+  place-items: center;
+  padding: 24px 18px;
 }

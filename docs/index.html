@@ -17,7 +17,7 @@
   }
   </script>
   <link rel="stylesheet" href="vendor/fonts/fonts.css?v=2" />
-  <link rel="stylesheet" href="style.css?v=31" />
+  <link rel="stylesheet" href="style.css?v=32" />
   <link rel="preload" href="assets/modretro.glb?v=4" as="fetch" crossorigin />
   <link rel="modulepreload" href="vendor/three/build/three.module.js" />
   <link rel="modulepreload" href="vendor/three/addons/loaders/GLTFLoader.js" />
@@ -55,6 +55,23 @@
       </nav>
     </div>
   </header>
+
+  <section id="mobileGate" class="mobile-gate" aria-label="Desktop browser required">
+    <div class="win mobile-gate-win">
+      <div class="win-bar">
+        <div class="win-dots" aria-hidden="true">
+          <span class="win-dot dot-r"></span>
+          <span class="win-dot dot-y"></span>
+          <span class="win-dot dot-g"></span>
+        </div>
+        <strong class="win-title">gameboy.hrmt.cc</strong>
+        <span class="win-spacer" aria-hidden="true"></span>
+      </div>
+      <div class="win-body mobile-gate-body">
+        <p class="mobile-gate-text">Please open on desktop to try!</p>
+      </div>
+    </div>
+  </section>
 
   <main class="workbench">
     <aside id="sigLeftCol" class="col-left" aria-label="Signature cartridges">
@@ -373,6 +390,6 @@
     </div>
   </div>
 
-  <script type="module" src="app.js?v=54"></script>
+  <script type="module" src="app.js?v=55"></script>
 </body>
 </html>

@@ -262,6 +262,34 @@ const leaderboardRows = document.getElementById('leaderboardRows');
 const tetrisTxCount = document.getElementById('tetrisTxCount');
 const tetrisTxEmpty = document.getElementById('tetrisTxEmpty');
 const tetrisTxFeed = document.getElementById('tetrisTxFeed');
+const handheldCol = document.getElementById('handheldCol');
+const tetrisLeftWin = tetrisLeftCol ? tetrisLeftCol.querySelector('.win') : null;
+const tetrisRightWin = tetrisRightCol ? tetrisRightCol.querySelector('.win') : null;
+
+const PHONE_MEDIA_QUERY = '(max-width: 767px), ((hover: none) and (pointer: coarse) and (max-width: 960px)), ((hover: none) and (pointer: coarse) and (max-height: 520px))';
+
+function isPhoneBlocked() {
+  return Boolean(window.matchMedia && window.matchMedia(PHONE_MEDIA_QUERY).matches);
+}
+
+function scheduleColumnMaxHeightSync() {
+  syncColumnMaxHeight();
+  requestAnimationFrame(syncColumnMaxHeight);
+}
+
+function syncColumnMaxHeight() {
+  if (isPhoneBlocked()) return;
+  const anchor = (!gameHelp.hidden && gameHelp.offsetHeight > 0) ? gameHelp : stage3d;
+  if (!anchor) return;
+  const bottom = anchor.getBoundingClientRect().bottom;
+  if (!(bottom > 0)) return;
+  for (const winEl of [tetrisLeftWin, tetrisRightWin]) {
+    if (!winEl || winEl.offsetParent === null) continue;
+    const top = winEl.getBoundingClientRect().top;
+    const maxH = Math.max(260, Math.floor(bottom - top));
+    winEl.style.setProperty('--col-max-h', `${maxH}px`);
+  }
+}
 
 // Runtime state
 let deployment = null;
@@ -495,6 +523,7 @@ function pushTetrisTxRow({ title, tag, tagCls = 'tag-ok', meta = '', txSig = nul
   if (tetrisTxCount) tetrisTxCount.textContent = String(tetrisTxTotal);
   const rows = tetrisTxFeed.querySelectorAll('.tx-row');
   for (let i = TETRIS_TX_MAX_ROWS; i < rows.length; i++) rows[i].remove();
+  syncColumnMaxHeight();
   return row;
 }
 
@@ -1464,7 +1493,9 @@ async function attemptStartTetrisRun() {
     tetrisLastMetrics = { score: 0, lines: 0, level: 1 };
     setTetrisLatestTx(d.signature || null);
     updateTetrisLiveMetrics();
-    if (firstBoot) playCartridgeInsertFor(TETRIS_CART, null);
+    if (firstBoot && (!viewer || typeof viewer.getSeatedCartridge !== 'function' || viewer.getSeatedCartridge() !== 'tetris')) {
+      playCartridgeInsertFor(TETRIS_CART, null);
+    }
     applyArcadeStatus({ player: d.player, poolAvailable: d.poolAvailable });
     const st = parseArcadeState(d.stateBase64);
     arcadeLastFrameCount = Number(st.frameCount || 0);
@@ -1841,6 +1872,7 @@ function applyViewChrome(view) {
   sigRightCol.hidden = isTetris;
   tetrisLeftCol.hidden = !isTetris;
   tetrisRightCol.hidden = !isTetris;
+  requestAnimationFrame(syncColumnMaxHeight);
 }
 
 function syncViewHash(view) {
@@ -2250,7 +2282,10 @@ window.addEventListener('pagehide', () => {
 startTetrisRunBtn.addEventListener('click', () => { attemptStartTetrisRun(); });
 leaveCabinetBtn.addEventListener('click', () => { leaveCabinet(); });
 refreshLeaderboardBtn.addEventListener('click', () => { loadLeaderboard(); });
-tetrisTopupDetails.addEventListener('toggle', () => syncArcadePolling());
+tetrisTopupDetails.addEventListener('toggle', () => {
+  syncArcadePolling();
+  syncColumnMaxHeight();
+});
 
 // ---------------------------------------------------------------------------
 // Keyboard controls
@@ -2619,6 +2654,26 @@ async function initViewer3D() {
 // Bootstrap
 // ---------------------------------------------------------------------------
 async function bootstrap() {
+  if (typeof ResizeObserver === 'function') {
+    const ro = new ResizeObserver(() => scheduleColumnMaxHeightSync());
+    if (handheldCol) ro.observe(handheldCol);
+    if (stage3d) ro.observe(stage3d);
+    if (gameHelp) ro.observe(gameHelp);
+  }
+  window.addEventListener('resize', () => {
+    const blocked = isPhoneBlocked();
+    document.body.classList.toggle('is-phone', blocked);
+    if (!blocked) {
+      if (!viewer && !viewerLoading) initViewer3D();
+      scheduleColumnMaxHeightSync();
+    }
+  });
+
+  if (isPhoneBlocked()) {
+    document.body.classList.add('is-phone');
+    return;
+  }
+
   drawHomeScreen();
   ensureTetrisTitlePreview();
   if (document.fonts?.ready) {
@@ -2632,6 +2687,7 @@ async function bootstrap() {
   currentView = startView;
   applyViewChrome(startView);
   if (startView === 'tetris') enterTetrisView();
+  syncColumnMaxHeight();
 
   try {
     const res = await fetch('deployment.json', { cache: 'no-cache' });
