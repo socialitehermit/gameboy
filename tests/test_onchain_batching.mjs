@@ -7,7 +7,7 @@ import { SolanaRpc, parseStateAccount, STATE_SIZE } from '../docs/solana_gb.js';
 import {
   GameBoy, COMPACT_STATE_SIZE, OFF_FB, FB_SIZE,
   packCompactState, unpackStateBytes, renderPpuInPlace,
-  BTN_A, BTN_UP, BTN_DOWN, BTN_LEFT, BTN_RIGHT,
+  BTN_A, BTN_UP, BTN_DOWN, BTN_LEFT, BTN_RIGHT, BTN_START,
 } from '../docs/gb.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -197,7 +197,7 @@ try {
   assert(start !== -1 && end > start, 'arcade pure helper markers present in docs/app.js');
   const block = appSource.slice(appSource.indexOf('\n', start) + 1, end);
   const helpers = new Function(
-    `${block}\nreturn { ARCADE_STORAGE_TOKEN_KEY, ARCADE_SPONSOR_PUBKEY, ARCADE_NAME_STORAGE_KEY, ARCADE_NAME_MAX, ARCADE_NAME_REQUIRED_MSG, ARCADE_COMPETE_NAME, MAX_TRANSIENT_STEP_RETRIES, arcadeTokenFromStorage, arcadeApiHeaders, arcadeCleanName, arcadeNameValid, arcadeGamesFromCredits, arcadeAllowanceLabel, arcadeCabinetLabel, arcadeBestLabel, arcadeTopupSummary, arcadeViewFromLocation, arcadeRecoverMessage, arcadeTopupLamports, arcadeNeedsTopup, isTransientArcadeStepStatus, arcadeStepRetryDelayMs, buildArcadeFrameBatch };`,
+    `${block}\nreturn { ARCADE_STORAGE_TOKEN_KEY, ARCADE_SPONSOR_PUBKEY, ARCADE_NAME_STORAGE_KEY, ARCADE_NAME_MAX, ARCADE_NAME_REQUIRED_MSG, ARCADE_COMPETE_NAME, MAX_TRANSIENT_STEP_RETRIES, ARCADE_MAX_BATCHES_PER_STEP, ARCADE_SUBTX_CU_BUDGET, ARCADE_TARGET_FPS, ARCADE_MAX_UNCONFIRMED_FRAMES, arcadeTokenFromStorage, arcadeApiHeaders, arcadeCleanName, arcadeNameValid, arcadeGamesFromCredits, arcadeAllowanceLabel, arcadeCabinetLabel, arcadeBestLabel, arcadeTopupSummary, arcadeViewFromLocation, arcadeRecoverMessage, arcadeTopupLamports, arcadeNeedsTopup, isTransientArcadeStepStatus, arcadeStepRetryDelayMs, buildArcadeFrameBatch, isArcadeStaticMenuFfe1, isArcadeGameOverFfe1, decodeLocalTetrisMetrics, estimateArcadeFrameCu, packArcadeFrameBatches, arcadeStateCoreMatches };`,
   )();
   assert(helpers.ARCADE_STORAGE_TOKEN_KEY === 'leangb_arcade_token_v1', 'arcade token storage key');
   assert(helpers.ARCADE_SPONSOR_PUBKEY === 'Competes2zprAMzXTGK5m8UG7pC9Cx5pGUJTfHgUNhcA', 'sponsor pubkey');
@@ -299,8 +299,15 @@ try {
   assert(appSource.includes("arcadeApi('step'") && appSource.includes('Network error during move.'), 'arcadeStep catches network errors');
   assert(appSource.includes('isTransientArcadeStepStatus(res.status)'), 'game loop classifies transient step status');
   assert(appSource.includes('transientFailures') && appSource.includes('transientFailures = 0;'), 'game loop tracks and resets transient failures');
-  assert(appSource.includes('tapGameMask |= sentTap'), 'transient retry restores queued tap');
-  assert(appSource.includes('if (usedAutoSkip) autoSkipCreditsPending = true;'), 'transient retry restores Frame-255 credits skip');
+  assert(appSource.includes('const sentTap = tapGameMask;') && appSource.includes('tapGameMask = 0;'), 'local ticker consumes queued tap once');
+  assert(appSource.includes('arcadePendingFrames = [...inFlight, ...arcadePendingFrames];'), 'transient and CU retries restore in-flight frames');
+  assert(appSource.includes('autoSkipCreditsPending && arcadeLastFrameCount === 255'), 'Frame-255 credits skip handled in local ticker');
+  assert(appSource.includes('arcadeStep({ slotPubkey, cuLimit: txCuLimit, batches: packed.batches, skipPreflight: true })'), 'multi-batch commit posts batches with skipPreflight');
+  assert(appSource.includes('arcadeLocalGb') && appSource.includes('startArcadeLocalTicker') && appSource.includes('runArcadeCommitLoop'), 'real-time local ticker and commit loop wired');
+  assert(appSource.includes('isArcadeStaticMenuFfe1(curFfe1)') && appSource.includes('ARCADE_MAX_UNCONFIRMED_FRAMES'), 'static-menu idle saver and backpressure guard wired');
+  assert(appSource.includes('Confirming final score on Solana…'), 'final score confirmation message present');
+  assert(appSource.includes('freeMaxTxs: 360'), 'free game allowance default is 360 txs');
+  assert(!appSource.includes('runArcadeGameLoop') && !appSource.includes('bootedEarly'), 'superseded lockstep loop deleted');
 
   // Frame batching: 1..14 frames, renderPpu only on the final frame.
   const batch = helpers.buildArcadeFrameBatch({ joypadMask: 0x15, framesPerTx: 14, maxInsns: 17000 });
@@ -308,6 +315,210 @@ try {
   assert(batch.every((f) => f.joypadMask === 0x15 && f.maxInsns === 17000), 'frame batch preserves mask/maxInsns');
   assert(batch.slice(0, -1).every((f) => f.renderPpu === 0) && batch[13].renderPpu === 1, 'renderPpu only on final frame');
   assert(helpers.buildArcadeFrameBatch({ framesPerTx: 0 }).length === 1, 'minimum 1 frame per request');
+
+  // Real-time 56 FPS constants and static-menu / game-over classifiers.
+  assert(helpers.ARCADE_MAX_BATCHES_PER_STEP === 5, 'max batches per step = 5');
+  assert(helpers.ARCADE_SUBTX_CU_BUDGET === 1_250_000, 'sub-tx CU budget = 1,250,000');
+  assert(helpers.ARCADE_TARGET_FPS === 56, 'target FPS = 56');
+  assert(helpers.ARCADE_MAX_UNCONFIRMED_FRAMES === 105, 'max unconfirmed frames = 105');
+  for (const f of [0x07, 0x35, 0x0e, 0x11]) assert(helpers.isArcadeStaticMenuFfe1(f) === true, `0x${f.toString(16)} is static menu`);
+  for (const f of [0x00, 0x06, 0x08, 0x0a, 0x10, 0x25, 0x04, 0x22]) assert(helpers.isArcadeStaticMenuFfe1(f) === false, `0x${f.toString(16)} is not static menu`);
+  for (const f of [0x04, 0x05, 0x15, 0x16, 0x22]) assert(helpers.isArcadeGameOverFfe1(f) === true, `0x${f.toString(16)} is game over`);
+  for (const f of [0x00, 0x07, 0x25, 0x35]) assert(helpers.isArcadeGameOverFfe1(f) === false, `0x${f.toString(16)} is not game over`);
+
+  // Per-frame CU prediction: heavy VRAM-clear (350k -> 3/sub-tx), copyright (89k -> 14/sub-tx), gameplay (175k -> 7/sub-tx).
+  assert(helpers.estimateArcadeFrameCu({ lastInsns: 17000, haltFf: 0, ffe1: 0, maxInsns: 17000 }) === 350_000, 'heavy VRAM-clear frame 350k CU');
+  assert(helpers.estimateArcadeFrameCu({ lastInsns: 16920, haltFf: 0, ffe1: 0x25, maxInsns: 17000 }) === 350_000, 'heavy frame classification wins');
+  assert(helpers.estimateArcadeFrameCu({ lastInsns: 16608, haltFf: 0, ffe1: 0x25, maxInsns: 17000 }) === 89_000, 'copyright frame 89k CU');
+  assert(helpers.estimateArcadeFrameCu({ lastInsns: 16608, haltFf: 0, ffe1: 0, maxInsns: 17000 }) === 175_000, 'active gameplay frame 175k CU');
+  assert(helpers.estimateArcadeFrameCu({ lastInsns: 17000, haltFf: 1, ffe1: 0x25, maxInsns: 17000 }) === 89_000, 'HALT frame classifies by ffe1');
+  assert(3 * 350_000 <= helpers.ARCADE_SUBTX_CU_BUDGET && 4 * 350_000 > helpers.ARCADE_SUBTX_CU_BUDGET, 'heavy frames max 3 per sub-tx');
+  assert(14 * 89_000 <= helpers.ARCADE_SUBTX_CU_BUDGET && 15 * 89_000 > helpers.ARCADE_SUBTX_CU_BUDGET, 'copyright frames max 14 per sub-tx');
+  assert(7 * 175_000 <= helpers.ARCADE_SUBTX_CU_BUDGET && 8 * 175_000 > helpers.ARCADE_SUBTX_CU_BUDGET, 'gameplay frames max 7 per sub-tx');
+
+  // Multi-batch packer: 35 gameplay frames -> 5 sub-txs of 7, ordered masks, renderPpu on each last frame.
+  const gameplayQueue = [];
+  for (let i = 0; i < 35; i++) {
+    const mask = i % 5 === 0 ? 0x02 : (i % 7 === 0 ? 0x10 : 0x00);
+    gameplayQueue.push({ frameCount: i + 1, joypadMask: mask, maxInsns: 17000, estCu: 175_000 });
+  }
+  const packed35 = helpers.packArcadeFrameBatches(gameplayQueue);
+  assert(packed35.count === 35, `packed35 count ${packed35.count} !== 35`);
+  assert(packed35.batches.length === 5, `packed35 batch count ${packed35.batches.length} !== 5`);
+  assert(packed35.batchMasks.length === 5, `packed35 mask count ${packed35.batchMasks.length} !== 5`);
+  for (let b = 0; b < packed35.batches.length; b++) {
+    const bFrames = packed35.batches[b];
+    assert(bFrames.length === 7, `batch ${b} length ${bFrames.length} !== 7`);
+    assert(bFrames.every((f) => f.maxInsns === 17000 && f.joypadMask === (f.joypadMask & 0xff)), `batch ${b} preserves maxInsns/mask`);
+    assert(bFrames.slice(0, -1).every((f) => f.renderPpu === 0) && bFrames[bFrames.length - 1].renderPpu === 1, `batch ${b} renderPpu boundary`);
+    let expectedMask = 0;
+    for (let i = 0; i < 7; i++) expectedMask |= gameplayQueue[b * 7 + i].joypadMask;
+    assert(packed35.batchMasks[b] === expectedMask, `batch ${b} mask ${packed35.batchMasks[b]} !== ${expectedMask}`);
+    assert(bFrames.length * 175_000 <= helpers.ARCADE_SUBTX_CU_BUDGET, `batch ${b} CU exceeds budget`);
+  }
+  const queue36 = gameplayQueue.concat([{ frameCount: 36, joypadMask: 0x80, maxInsns: 17000, estCu: 175_000 }]);
+  const packed36 = helpers.packArcadeFrameBatches(queue36);
+  assert(packed36.count === 35 && packed36.batches.length === 5, 'packer caps at 5 batches / 35 frames');
+  assert(!packed36.batches.flat().some((f) => f.joypadMask === 0x80), 'frames past the 5-batch cap are left queued');
+
+  // 14 copyright frames fit one sub-tx; maxFramesPerBatch splits when requested.
+  const copyrightQueue = Array.from({ length: 14 }, (_, i) => ({ frameCount: i + 1, joypadMask: 0, maxInsns: 17000, estCu: 89_000 }));
+  const packedCopy = helpers.packArcadeFrameBatches(copyrightQueue);
+  assert(packedCopy.count === 14 && packedCopy.batches.length === 1 && packedCopy.batches[0].length === 14, '14 copyright frames fit one sub-tx');
+  const packedCopySplit = helpers.packArcadeFrameBatches(copyrightQueue, { maxFramesPerBatch: 10 });
+  assert(packedCopySplit.count === 14 && packedCopySplit.batches.length === 2 && packedCopySplit.batches[0].length === 10 && packedCopySplit.batches[1].length === 4, 'maxFramesPerBatch honored');
+
+  // Mixed heavy + light transition frames: greedy packing stays under budget and preserves order.
+  const mixedQueue = [
+    { joypadMask: 0x00, maxInsns: 17000, estCu: 350_000 },
+    { joypadMask: 0x01, maxInsns: 17000, estCu: 350_000 },
+    { joypadMask: 0x02, maxInsns: 17000, estCu: 350_000 },
+    { joypadMask: 0x04, maxInsns: 17000, estCu: 350_000 },
+    { joypadMask: 0x08, maxInsns: 17000, estCu: 175_000 },
+    { joypadMask: 0x10, maxInsns: 17000, estCu: 175_000 },
+    { joypadMask: 0x20, maxInsns: 17000, estCu: 175_000 },
+    { joypadMask: 0x40, maxInsns: 17000, estCu: 175_000 },
+  ];
+  const packedMixed = helpers.packArcadeFrameBatches(mixedQueue);
+  assert(packedMixed.count === mixedQueue.length, 'mixed transition queue fully packed');
+  assert(packedMixed.batches.length === 2 && packedMixed.batches[0].length === 3 && packedMixed.batches[1].length === 5, 'mixed heavy+light packs greedily without overflow');
+  assert(JSON.stringify(packedMixed.batches.flat().map((f) => f.joypadMask)) === JSON.stringify(mixedQueue.map((f) => f.joypadMask)), 'mixed packing preserves strict frame order');
+  let mixedCursor = 0;
+  for (const bFrames of packedMixed.batches) {
+    let sumCu = 0;
+    for (let i = 0; i < bFrames.length; i++) sumCu += mixedQueue[mixedCursor + i].estCu;
+    assert(sumCu <= helpers.ARCADE_SUBTX_CU_BUDGET, `mixed batch CU ${sumCu} exceeds budget`);
+    assert(bFrames.slice(0, -1).every((f) => f.renderPpu === 0) && bFrames[bFrames.length - 1].renderPpu === 1, 'mixed batch renderPpu boundary');
+    mixedCursor += bFrames.length;
+  }
+  const packedOver = helpers.packArcadeFrameBatches([
+    { joypadMask: 0x01, maxInsns: 17000, estCu: 175_000 },
+    { joypadMask: 0x02, maxInsns: 17000, estCu: 2_000_000 },
+    { joypadMask: 0x04, maxInsns: 17000, estCu: 175_000 },
+  ]);
+  assert(packedOver.count === 3 && packedOver.batches.length === 3, 'oversized item gets its own 1-frame sub-tx');
+  assert(packedOver.batches[1].length === 1 && packedOver.batches[1][0].joypadMask === 0x02, 'oversized frame isolated');
+  assert(JSON.stringify(helpers.packArcadeFrameBatches([])) === JSON.stringify({ batches: [], batchMasks: [], count: 0 }), 'empty queue yields no batches');
+  const masked = helpers.packArcadeFrameBatches([{ joypadMask: 0x1ff, maxInsns: 17000, estCu: 1 }]);
+  assert(masked.batches[0][0].joypadMask === 0xff && masked.batchMasks[0] === 0xff, 'joypad masks truncated to 0xff');
+
+  // decodeLocalTetrisMetrics BCD + sentinel + game-over classification.
+  const synth = new Uint8Array(22560);
+  synth[8320 + 0xa0] = 0x34;
+  synth[8320 + 0xa1] = 0x12;
+  synth[8320 + 0xa2] = 0x00;
+  synth[16672 + 0x1e] = 0x56;
+  synth[16672 + 0x1f] = 0x01;
+  synth[16672 + 0x29] = 0x15;
+  synth[16672 + 0x40] = 0x37;
+  synth[16672 + 0x61] = 0x00;
+  let synthMetrics = helpers.decodeLocalTetrisMetrics(synth);
+  assert(synthMetrics.score === 1234, `synth score ${synthMetrics.score} !== 1234`);
+  assert(synthMetrics.lines === 156, `synth lines ${synthMetrics.lines} !== 156`);
+  assert(synthMetrics.level === 15, `synth level ${synthMetrics.level} !== 15`);
+  assert(synthMetrics.hramC0 === 0x37 && synthMetrics.ffe1 === 0x00, 'synth hramC0/ffe1 decoded');
+  assert(synthMetrics.inActiveGameplay === true && synthMetrics.isGameOverScreen === false, 'synth active gameplay classification');
+  synth[16672 + 0x40] = 0x77;
+  synthMetrics = helpers.decodeLocalTetrisMetrics(synth);
+  assert(synthMetrics.lines === 0, 'hramC0 0x77 sentinel disables line decoding');
+  assert(synthMetrics.inActiveGameplay === true, 'hramC0 0x77 still active gameplay when ffe1 is 0');
+  synth[16672 + 0x40] = 0x00;
+  synthMetrics = helpers.decodeLocalTetrisMetrics(synth);
+  assert(synthMetrics.inActiveGameplay === false, 'hramC0 0x00 is not active gameplay');
+  synth[8320 + 0xa1] = 0x1a;
+  synthMetrics = helpers.decodeLocalTetrisMetrics(synth);
+  assert(synthMetrics.score === null, 'invalid BCD score nibble decodes to null');
+  synth[8320 + 0xa1] = 0x12;
+  synth[16672 + 0x29] = 0x1a;
+  synthMetrics = helpers.decodeLocalTetrisMetrics(synth);
+  assert(synthMetrics.level === 0x1a, `non-BCD level raw byte ${synthMetrics.level}`);
+  for (const f of [0x04, 0x05, 0x15, 0x16, 0x22]) {
+    synth[16672 + 0x61] = f;
+    assert(helpers.decodeLocalTetrisMetrics(synth).isGameOverScreen === true, `game-over ffe1 0x${f.toString(16)}`);
+  }
+
+  // Real gb_tetris.gb frames: title metrics, active gameplay metrics, and core match rules.
+  const rtTitleGb = new GameBoy(rom);
+  assert(rtTitleGb.init() === 0, 'realtime tetris title init failed');
+  rtTitleGb.stepFrame(0, 25000, 0);
+  rtTitleGb.stepFrame(0, 25000, 1);
+  for (let i = 3; i <= 7; i++) rtTitleGb.stepFrame(0, i <= 4 ? 25000 : 17000, i === 7 ? 1 : 0);
+  for (let i = 8; i <= 265; i++) rtTitleGb.stepFrame(0, 17000, 0);
+  const rtTitleMetrics = helpers.decodeLocalTetrisMetrics(rtTitleGb.state);
+  assert(rtTitleMetrics.ffe1 === 0x35, `real title ffe1 0x${rtTitleMetrics.ffe1.toString(16)} !== 0x35`);
+  assert(rtTitleMetrics.hramC0 === rtTitleGb.state[16672 + 0x40], 'real title hramC0 decoded');
+  assert(rtTitleMetrics.score === 0 && rtTitleMetrics.lines === 0 && rtTitleMetrics.inActiveGameplay === false, 'real title metrics decoded');
+  assert(helpers.isArcadeStaticMenuFfe1(rtTitleMetrics.ffe1) === true, 'real title screen is static menu');
+
+  const rtPlayGb = new GameBoy(rom);
+  assert(rtPlayGb.init() === 0, 'realtime tetris gameplay init failed');
+  rtPlayGb.stepFrame(0, 25000, 0);
+  rtPlayGb.stepFrame(0, 25000, 1);
+  for (let i = 3; i <= 7; i++) rtPlayGb.stepFrame(0, i <= 4 ? 25000 : 17000, i === 7 ? 1 : 0);
+  for (let i = 8; i <= 265; i++) rtPlayGb.stepFrame(0, 17000, 0);
+  for (let k = 0; k < 4; k++) {
+    rtPlayGb.stepFrame(BTN_START, 17000, 0);
+    for (let i = 0; i < 8; i++) rtPlayGb.stepFrame(0, 17000, 0);
+  }
+  const rtPlayMetrics = helpers.decodeLocalTetrisMetrics(rtPlayGb.state);
+  assert(rtPlayMetrics.ffe1 === 0x00 && rtPlayMetrics.hramC0 !== 0, 'real gameplay ffe1=0 and hramC0!=0');
+  assert(rtPlayMetrics.inActiveGameplay === true && rtPlayMetrics.isGameOverScreen === false, 'real gameplay frame classified active');
+  assert(rtPlayMetrics.score === 0 && rtPlayMetrics.lines === 0, 'fresh real gameplay starts at zero score/lines');
+
+  const rtRaw = rtPlayGb.state.slice();
+  const rtSnap = rtRaw.slice(0, 16800);
+  assert(helpers.arcadeStateCoreMatches(rtSnap, rtRaw) === true, 'core match identical real state');
+  const rtMetaFbDiff = rtRaw.slice();
+  rtMetaFbDiff[80] ^= 0xff;
+  rtMetaFbDiff[112] ^= 0xff;
+  rtMetaFbDiff[16800] ^= 0xff;
+  rtMetaFbDiff[22559] ^= 0xff;
+  assert(helpers.arcadeStateCoreMatches(rtSnap, rtMetaFbDiff) === true, 'core match ignores header metadata and framebuffer');
+  const rtLowDiff = rtRaw.slice();
+  rtLowDiff[0] ^= 0x01;
+  assert(helpers.arcadeStateCoreMatches(rtSnap, rtLowDiff) === false, 'core match detects byte 0 diff');
+  const rtVramDiff = rtRaw.slice();
+  rtVramDiff[128] ^= 0x01;
+  assert(helpers.arcadeStateCoreMatches(rtSnap, rtVramDiff) === false, 'core match detects VRAM diff');
+  const rtLastCoreDiff = rtRaw.slice();
+  rtLastCoreDiff[16799] ^= 0x01;
+  assert(helpers.arcadeStateCoreMatches(rtSnap, rtLastCoreDiff) === false, 'core match detects last core byte diff');
+  assert(helpers.arcadeStateCoreMatches(rtSnap, rtRaw.subarray(0, 16799)) === false, 'core match rejects short on-chain raw');
+
+  // Rollback-replay exactness: modified intermediate on-chain state + 12 pending frames
+  // equals a fresh GameBoy byte-for-byte across all 22,560 bytes.
+  const rollbackMasks = [
+    BTN_LEFT, 0, BTN_RIGHT, BTN_DOWN, 0, BTN_A,
+    BTN_DOWN, BTN_RIGHT, 0, BTN_LEFT, BTN_DOWN, BTN_RIGHT,
+  ];
+  const rollbackInsns = 17000;
+  const rbLocalGb = new GameBoy(rom);
+  rbLocalGb.state.set(rtRaw);
+  for (let i = 0; i < rollbackMasks.length; i++) {
+    assert(rbLocalGb.stepFrame(rollbackMasks[i], rollbackInsns, 1) === 0, `rollback local frame ${i} failed`);
+  }
+  const onchainRaw = rtRaw.slice();
+  onchainRaw[8320 + 0x0123] ^= 0x5a;
+  onchainRaw[16672 + 0x20] ^= 0x33;
+  rbLocalGb.state.set(onchainRaw);
+  for (let i = 0; i < rollbackMasks.length; i++) {
+    assert(rbLocalGb.stepFrame(rollbackMasks[i], rollbackInsns, i === rollbackMasks.length - 1 ? 1 : 0) === 0, `rollback replay frame ${i} failed`);
+  }
+  const rbFreshGb = new GameBoy(rom);
+  rbFreshGb.state.set(onchainRaw);
+  for (let i = 0; i < rollbackMasks.length; i++) {
+    assert(rbFreshGb.stepFrame(rollbackMasks[i], rollbackInsns, i === rollbackMasks.length - 1 ? 1 : 0) === 0, `fresh replay frame ${i} failed`);
+  }
+  let rollbackDiffs = 0;
+  let firstRollbackDiff = -1;
+  for (let i = 0; i < STATE_SIZE; i++) {
+    if (rbLocalGb.state[i] !== rbFreshGb.state[i]) {
+      rollbackDiffs++;
+      if (firstRollbackDiff === -1) firstRollbackDiff = i;
+    }
+  }
+  assert(rollbackDiffs === 0, `rollback replay produced ${rollbackDiffs} byte diffs vs fresh GameBoy (first at ${firstRollbackDiff})`);
+  assert(helpers.arcadeStateCoreMatches(rbLocalGb.state.slice(0, 16800), rbFreshGb.state) === true, 'rollback final core matches fresh state');
 }
 
 // (e) Two-view page structure: Signatures simulation + Tetris Mainnet arcade,
@@ -335,7 +546,7 @@ try {
   assert(html.includes('id="startTetrisRunBtn"') && html.includes('id="leaveCabinetBtn"'), 'start and leave cabinet buttons present');
   assert(html.includes('id="leaderboardRows"') && html.includes('id="refreshLeaderboardBtn"'), 'integrated leaderboard present');
   assert(!html.includes('id="dockCabinetsBadge"') && !app.includes('dockCabinetsBadge'), 'dock cabinet badge removed');
-  assert(html.includes('style.css?v=32') && html.includes('app.js?v=57') && html.includes('viewer3d.js?v=22'), 'cache busters bumped');
+  assert(html.includes('style.css?v=32') && html.includes('app.js?v=59') && html.includes('viewer3d.js?v=22'), 'cache busters bumped');
   assert(html.includes('property="og:image" content="https://gameboy.hrmt.cc/og.png?v=2"') && html.includes('name="twitter:card" content="summary_large_image"'), 'OpenGraph and Twitter large image tags wired');
   assert(html.includes('content="100% on-chain GameBoy!"') && !html.includes('sign it on-chain'), 'human OpenGraph title and updated meta description');
   const ogBytes = readFileSync(resolve(here, '../docs/og.png'));
@@ -355,7 +566,8 @@ try {
   assert(app.includes('ensureTetrisTitlePreview') && app.includes('tetrisTitleFb') && app.includes("roms/gb_tetris.gb"), 'authentic Game Boy Tetris title preview helper present');
   assert(!app.includes('drawTetrisAttract'), 'fake purple attract poster deleted');
   assert(app.includes('Loading Tetris title screen on Solana…') && app.includes('queuedTitleStart'), 'queued Start during copyright countdown handled');
-  assert(app.includes('bootedEarly ? maxFramesPerTx'), 'boot jumps straight to full 14-frame batches');
+  assert(app.includes('packArcadeFrameBatches') && app.includes('estimateArcadeFrameCu') && app.includes('arcadeStateCoreMatches') && app.includes('decodeLocalTetrisMetrics'), 'real-time prediction, multi-batch packing, metrics, and rollback verification wired');
+  assert(!app.includes('bootedEarly ? maxFramesPerTx'), 'old lockstep adaptive frame ramp deleted');
 
   // Spatial controls deck under the Chromatic.
   assert(html.includes('id="gameHelp"') && html.includes('help-cluster'), 'game help control deck present');
@@ -385,7 +597,7 @@ try {
   assert(css.includes('.topup-details[open] > summary { border-bottom: 1px solid var(--hairline); }'), 'connected accordion header border');
   assert(html.includes('id="tetrisTxSection"') && html.includes('id="tetrisTxCount"') && html.includes('id="tetrisTxEmpty"') && html.includes('id="tetrisTxFeed"'), 'live Mainnet transactions section present');
   assert(app.includes('pushTetrisTxRow') && app.includes('resetTetrisTxFeed') && app.includes('Game started') && app.includes('Cartridge boot'), 'boot tx rows wired');
-  assert(app.includes('Game over · Score ${score.toLocaleString') && app.includes("tag: 'FINAL'"), 'game over tx row wired');
+  assert(app.includes("title: 'Game over · Score ' + onchainScore.toLocaleString('en-US')") && app.includes("tag: 'FINAL'"), 'game over tx row wired');
   assert(app.includes('const TETRIS_TX_MAX_ROWS = 80'), 'tx feed capped at 80 rows');
 
   // Human copywriting on Signatures + Tetris, zero engineering X-ray.

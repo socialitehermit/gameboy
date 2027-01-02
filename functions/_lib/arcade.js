@@ -1,7 +1,7 @@
 /**
  * Shared business logic + D1 queries for the Chromatic sponsored Mainnet arcade.
  *
- * Flow: 1 free game per connection (180 move txs) -> sender-wallet 1:1 SOL
+ * Flow: 1 free game per connection (360 move txs) -> sender-wallet 1:1 SOL
  * top-up games (5,000 lamports per game tx, never expires) -> verified on-chain
  * Tetris public leaderboard.
  */
@@ -11,18 +11,30 @@ import {
   FREE_ATTEMPT_MAX_TXS,
   STATE_SIZE,
   COMPACT_STATE_SIZE,
+  OFF_FB,
   OFF_ROM_PUBKEY,
+  OFF_AUTH_16,
+  OFF_INITIALIZED,
+  TETRIS_TITLE_FRAME265_SHA256,
+  JITO_TIP_ACCOUNTS,
   unpackStateBytes,
   SolanaRpc,
   TxTimeoutError,
+  TxFailedError,
   resolveConfig,
   isValidPubkey,
   b58decode,
   b58encode,
   fromBase64,
   bytesToHex,
+  concatBytes,
   initIx,
   stepFrameIx,
+  setComputeUnitLimitIx,
+  signLegacyTx,
+  transferSolIx,
+  sendJitoBundle,
+  nextUniqueCuLimit,
   parseTetrisMetrics,
   verifyEd25519,
   loadSponsorKeypair,
@@ -51,6 +63,7 @@ const TOKEN_RE = /^[0-9a-zA-Z]{32,128}$/;
 const RECOVERY_MAX_SKEW_SEC = 300;
 const RECOVERY_MESSAGE_PREFIX = 'gameboy.hrmt.cc recover ';
 const DEFAULT_IP_SALT = 'chromatic-arcade-v1';
+const PREWARM_PREFIX = '__prewarm__:';
 export const DEAD_TAB_TTL_SEC = 180;
 
 // ---------------------------------------------------------------------------
@@ -121,6 +134,19 @@ export async function sha256Hex(input) {
   const data = typeof input === 'string' ? new TextEncoder().encode(input) : input;
   const digest = await crypto.subtle.digest('SHA-256', data);
   return bytesToHex(new Uint8Array(digest));
+}
+
+/** SHA-256 over canonical StateAcct bytes: header 0..80 + RAM 128..OFF_FB (excludes auth + framebuffer). */
+async function canonicalStateSha256Hex(state22560) {
+  return sha256Hex(concatBytes(state22560.subarray(0, 80), state22560.subarray(128, OFF_FB)));
+}
+
+/** True iff StateAcct's 16-byte authority prefix matches the sponsor pubkey. */
+function sponsorAuthMatches(state22560, sponsorPubBytes) {
+  for (let i = 0; i < 16; i++) {
+    if (state22560[OFF_AUTH_16 + i] !== sponsorPubBytes[i]) return false;
+  }
+  return true;
 }
 
 export function getBearerToken(request) {
@@ -207,7 +233,7 @@ function changesOf(result) {
 
 async function getPoolAvailable(db, now = nowSec()) {
   const row = await db.prepare(
-    'SELECT COUNT(*) AS n FROM pool_slots WHERE leased_by IS NULL OR (lease_expires_at > 0 AND lease_expires_at <= ?)'
+    "SELECT COUNT(*) AS n FROM pool_slots WHERE leased_by IS NULL OR leased_by LIKE '__prewarm__:%' OR (lease_expires_at > 0 AND lease_expires_at <= ?)"
   ).bind(now).first();
   return Number(row ? row.n : 0);
 }
@@ -572,19 +598,30 @@ async function leaseSlot(db, tokenHash, cartId, now = nowSec()) {
   const expiresAt = now + DEAD_TAB_TTL_SEC;
   for (let attempt = 0; attempt < 3; attempt++) {
     const cand = await db.prepare(
-      `SELECT slot_id, state_pubkey FROM pool_slots
-       WHERE leased_by IS NULL OR leased_by = ? OR (lease_expires_at > 0 AND lease_expires_at <= ?)
-       ORDER BY CASE WHEN leased_by = ? THEN 0 WHEN leased_by IS NULL THEN 1 ELSE 2 END,
+      `SELECT slot_id, state_pubkey, leased_by, last_tx_sig FROM pool_slots
+       WHERE leased_by IS NULL OR leased_by = ? OR leased_by LIKE '__prewarm__:%' OR (lease_expires_at > 0 AND lease_expires_at <= ?)
+       ORDER BY CASE WHEN leased_by = ? THEN 0
+                     WHEN leased_by IS NULL THEN 1
+                     WHEN leased_by LIKE '__prewarm__:%' THEN 2
+                     ELSE 3 END,
                 lease_expires_at ASC, slot_id ASC
        LIMIT 1`
     ).bind(tokenHash, now, tokenHash).first();
     if (!cand) return null;
+    const wasPrewarming = typeof cand.leased_by === 'string' && cand.leased_by.startsWith(PREWARM_PREFIX);
     const res = await db.prepare(
       `UPDATE pool_slots SET leased_by = ?, cart_id = ?, lease_expires_at = ?,
          in_game_seen = 0, run_best_score = 0, run_best_lines = 0, run_best_level = 0, last_tx_sig = NULL
-       WHERE slot_id = ? AND (leased_by IS NULL OR leased_by = ? OR (lease_expires_at > 0 AND lease_expires_at <= ?))`
+       WHERE slot_id = ? AND (leased_by IS NULL OR leased_by = ? OR leased_by LIKE '__prewarm__:%' OR (lease_expires_at > 0 AND lease_expires_at <= ?))`
     ).bind(tokenHash, cartId, expiresAt, cand.slot_id, tokenHash, now).run();
-    if (changesOf(res) > 0) return { slot_id: cand.slot_id, state_pubkey: cand.state_pubkey };
+    if (changesOf(res) > 0) {
+      return {
+        slot_id: cand.slot_id,
+        state_pubkey: cand.state_pubkey,
+        wasPrewarming,
+        prewarmPendingSig: wasPrewarming && typeof cand.last_tx_sig === 'string' && cand.last_tx_sig ? cand.last_tx_sig : null,
+      };
+    }
   }
   return null;
 }
@@ -657,6 +694,238 @@ async function fetchStateBase64(rpc, slotPubkey, attempts = 3) {
   return { acct: null, stateBase64: null };
 }
 
+async function sendAndConfirmPreSigned(rpc, signedTx, { skipPreflight = true, timeoutMs = 25000 } = {}) {
+  const okSet = new Set(['processed', 'confirmed', 'finalized']);
+  try {
+    await rpc.sendTransaction(signedTx.b64, { skipPreflight, preflightCommitment: 'processed' });
+  } catch (err) {
+    const msg = String(err && err.message ? err.message : err);
+    if (!/AlreadyProcessed|already been processed/i.test(msg)) throw err;
+  }
+  const sig = signedTx.signature;
+  const start = Date.now();
+  let lastSend = start;
+  while (Date.now() - start < timeoutMs) {
+    const value = await rpc.getSignatureStatuses([sig]);
+    const v = value ? value[0] : null;
+    if (v) {
+      if (v.err) throw new TxFailedError(sig, v.err);
+      if (v.confirmationStatus && okSet.has(v.confirmationStatus)) return sig;
+    }
+    if (Date.now() - lastSend >= 2000) {
+      lastSend = Date.now();
+      rpc.sendTransaction(signedTx.b64, { skipPreflight: true }).catch(() => {});
+    }
+    await sleep(60);
+  }
+  throw new TxTimeoutError(sig);
+}
+
+/**
+ * Execute 1..5 ordered sub-transaction instruction batches.
+ * Fast-path: submit all txs as one atomic Jito bundle (with a 1,000-lamport tip on the last tx),
+ * polling for confirmation; if accepted by Jito (`sent === true`) and unconfirmed after 1,250ms,
+ * falls back by re-sending the IDENTICAL pre-signed wire bytes sequentially via SolanaRpc so a
+ * delayed Jito bundle can never double-execute. If Jito rejects `sendBundle` (`sent === false`),
+ * signs fresh non-tip sequential transactions.
+ */
+async function executeOrderedTxBatches(rpc, sponsorKp, batchIxArrays, {
+  cuLimit = 1_400_000,
+  skipPreflight = true,
+  jitoBundleUrls = [],
+  timeoutMs = 25000,
+  beforeSendSigned = null,
+} = {}) {
+  if (batchIxArrays.length >= 2 && Array.isArray(jitoBundleUrls) && jitoBundleUrls.length > 0) {
+    let bh = null;
+    try {
+      bh = await rpc.getLatestBlockhashCached('confirmed');
+    } catch {
+      bh = null;
+    }
+    if (bh) {
+      const tipAcct = JITO_TIP_ACCOUNTS[crypto.getRandomValues(new Uint8Array(1))[0] % JITO_TIP_ACCOUNTS.length];
+      const k = batchIxArrays.length;
+      const signed = [];
+      for (let idx = 0; idx < k; idx++) {
+        const ixs = [
+          setComputeUnitLimitIx(nextUniqueCuLimit(cuLimit)),
+          ...batchIxArrays[idx],
+          ...(idx === k - 1 ? [transferSolIx(sponsorKp.pubkey, tipAcct, 1000)] : []),
+        ];
+        signed.push(await signLegacyTx(sponsorKp, bh.blockhash, ixs));
+      }
+      const sigs = signed.map((s) => s.signature);
+      if (beforeSendSigned && !(await beforeSendSigned(sigs[sigs.length - 1]))) {
+        return { confirmedSigs: [], aborted: true };
+      }
+      const sent = await sendJitoBundle(jitoBundleUrls, signed.map((s) => s.b64));
+      if (sent) {
+        const okSet = new Set(['processed', 'confirmed', 'finalized']);
+        const pollStart = Date.now();
+        let everSawAny = false;
+        let allDone = false;
+        while (Date.now() - pollStart < 1250) {
+          const statuses = await rpc.getSignatureStatuses(sigs);
+          let all = true;
+          for (let i = 0; i < sigs.length; i++) {
+            const v = statuses ? statuses[i] : null;
+            if (v) everSawAny = true;
+            if (v && v.err) {
+              const e = new TxFailedError(sigs[i], v.err);
+              e.confirmedSigs = [];
+              throw e;
+            }
+            if (!v || !v.confirmationStatus || !okSet.has(v.confirmationStatus)) all = false;
+          }
+          if (all) {
+            allDone = true;
+            break;
+          }
+          await sleep(50);
+        }
+        if (allDone) return { confirmedSigs: sigs };
+        if (everSawAny) {
+          // Some txs already landed: keep polling instead of re-sending conflicting txs.
+          while (Date.now() - pollStart < timeoutMs) {
+            await sleep(50);
+            const statuses = await rpc.getSignatureStatuses(sigs);
+            let all = true;
+            for (let i = 0; i < sigs.length; i++) {
+              const v = statuses ? statuses[i] : null;
+              if (v && v.err) {
+                const e = new TxFailedError(sigs[i], v.err);
+                e.confirmedSigs = [];
+                throw e;
+              }
+              if (!v || !v.confirmationStatus || !okSet.has(v.confirmationStatus)) all = false;
+            }
+            if (all) return { confirmedSigs: sigs };
+          }
+          throw new TxTimeoutError(sigs.join(','));
+        }
+        // Jito accepted sendBundle HTTP 200, but 0 txs landed after 1.25s (e.g. non-Jito leader):
+        // re-send the IDENTICAL signed bytes sequentially so Solana signature dedup prevents 2x execution!
+        const confirmedSigs = [];
+        for (let i = 0; i < signed.length; i++) {
+          try {
+            const sig = await sendAndConfirmPreSigned(rpc, signed[i], { skipPreflight, timeoutMs });
+            confirmedSigs.push(sig);
+          } catch (err) {
+            if (err && typeof err === 'object') err.confirmedSigs = confirmedSigs;
+            throw err;
+          }
+        }
+        return { confirmedSigs };
+      }
+    }
+  }
+
+  if (beforeSendSigned) {
+    const bh = await rpc.getLatestBlockhashCached('confirmed');
+    const signed = [];
+    for (let i = 0; i < batchIxArrays.length; i++) {
+      const ixs = [setComputeUnitLimitIx(nextUniqueCuLimit(cuLimit)), ...batchIxArrays[i]];
+      signed.push(await signLegacyTx(sponsorKp, bh.blockhash, ixs));
+    }
+    if (!(await beforeSendSigned(signed[signed.length - 1].signature))) {
+      return { confirmedSigs: [], aborted: true };
+    }
+    const confirmedSigs = [];
+    for (let i = 0; i < signed.length; i++) {
+      try {
+        const sig = await sendAndConfirmPreSigned(rpc, signed[i], { skipPreflight, timeoutMs });
+        confirmedSigs.push(sig);
+      } catch (err) {
+        if (err && typeof err === 'object') err.confirmedSigs = confirmedSigs;
+        throw err;
+      }
+    }
+    return { confirmedSigs };
+  }
+
+  const confirmedSigs = [];
+  for (let i = 0; i < batchIxArrays.length; i++) {
+    try {
+      const sig = await rpc.sendAndConfirm(sponsorKp, batchIxArrays[i], {
+        cuLimit,
+        commitment: 'processed',
+        skipPreflight,
+        preflightCommitment: 'processed',
+        cacheBlockhash: true,
+        uniqueCuNonce: true,
+        timeoutMs,
+      });
+      confirmedSigs.push(sig);
+    } catch (err) {
+      if (err && typeof err === 'object') err.confirmedSigs = confirmedSigs;
+      throw err;
+    }
+  }
+  return { confirmedSigs };
+}
+
+/**
+ * Best-effort background prewarm: Init + 265 deterministic frames to the Tetris title screen
+ * (Frame 265), leaving the cabinet ready for a 1-tx boot. Claims the slot with a `__prewarm__:`
+ * sentinel so pool availability keeps counting it as free, records each in-flight group's final
+ * tx signature in `last_tx_sig`, and aborts before sending if the slot is taken.
+ */
+export async function prewarmSlotToTitleScreen(env, { slotId, statePubkey }) {
+  try {
+    const config = requireArcadeConfig(env);
+    const cartInfo = romForCart(config, 'tetris');
+    const sponsor = await resolveSponsor(env, { requireSecret: true });
+    const rpc = new SolanaRpc(config.rpcUrl);
+    const sentinel = PREWARM_PREFIX + bytesToHex(crypto.getRandomValues(new Uint8Array(8)));
+    const claim = await env.DB.prepare(
+      'UPDATE pool_slots SET leased_by = ?, cart_id = NULL, lease_expires_at = ?, last_tx_sig = NULL WHERE slot_id = ? AND leased_by IS NULL'
+    ).bind(sentinel, nowSec() + 30, slotId).run();
+    if (changesOf(claim) === 0) return { ok: false, reason: 'busy' };
+    try {
+      const prog = config.programId;
+      const rom = cartInfo.romPubkey;
+      const sp = sponsor.pubkey;
+      const sf = (joy, insns, render) => stepFrameIx(prog, rom, statePubkey, joy, insns, render, sp);
+      const batches = [];
+      batches.push([initIx(prog, rom, statePubkey, sp), sf(0, 25000, 0), sf(0, 25000, 0)]);
+      batches.push([sf(0, 25000, 0), sf(0, 25000, 0), sf(0, 17000, 0), sf(0, 17000, 0), sf(0, 17000, 0)]);
+      for (let f = 8; f <= 255; f += 14) {
+        const chunk = [];
+        for (let k = f; k < f + 14 && k <= 255; k++) chunk.push(sf(0, 17000, 0));
+        batches.push(chunk);
+      }
+      batches.push([sf(0x80, 17000, 0), sf(0, 17000, 0), sf(0, 17000, 0), sf(0, 17000, 0)]);
+      batches.push([
+        sf(0, 17000, 0), sf(0, 17000, 0), sf(0, 17000, 0),
+        sf(0, 17000, 0), sf(0, 17000, 0), sf(0, 17000, 1),
+      ]);
+      for (let i = 0; i < batches.length; i += 5) {
+        const res = await executeOrderedTxBatches(rpc, sponsor.kp, batches.slice(i, i + 5), {
+          cuLimit: 1_400_000,
+          skipPreflight: true,
+          jitoBundleUrls: config.jitoBundleUrls,
+          timeoutMs: 20000,
+          beforeSendSigned: async (lastSig) => {
+            const guard = await env.DB.prepare(
+              'UPDATE pool_slots SET last_tx_sig = ?, lease_expires_at = ? WHERE slot_id = ? AND leased_by = ?'
+            ).bind(lastSig, nowSec() + 30, slotId, sentinel).run();
+            return changesOf(guard) > 0;
+          },
+        });
+        if (res.aborted) return { ok: false, reason: 'preempted' };
+      }
+      return { ok: true };
+    } finally {
+      await env.DB.prepare(
+        'UPDATE pool_slots SET leased_by = NULL, cart_id = NULL, lease_expires_at = 0, last_tx_sig = NULL WHERE slot_id = ? AND leased_by = ?'
+      ).bind(slotId, sentinel).run().catch(() => {});
+    }
+  } catch (err) {
+    console.warn('prewarm failed:', err && err.message ? err.message : err);
+  }
+}
+
 export async function apiBoot(context) {
   const { env, request } = context;
   const now = nowSec();
@@ -712,51 +981,107 @@ export async function apiBoot(context) {
     throw new ApiError(402, overFree ? FREE_ATTEMPT_OVER_ERROR : FREE_CLAIMED_IP_ERROR, { code: 'NEED_TOPUP' });
   }
 
-  // 4. Tx #1: [ComputeBudget, Init, StepFrame(bootJoy, 25000, 0), StepFrame(bootJoy, 25000, 1)].
+  // 4. Fast path: a cabinet pre-warmed at the Tetris title screen (Frame 265) boots with a
+  //    single tx that steps 1..6 title-screen frames. Cold path (exact existing behavior):
+  //    Tx #1: [ComputeBudget, Init, StepFrame(bootJoy, 25000, 0), StepFrame(bootJoy, 25000, 1)].
   //    Tx #2 (best-effort): fast-forward frames 2..7 to the first visible LCD-on Tetris screen
   //    (ffe1 = 0x25), landing on lastInsns ~16,608. Both txs stay inside the single boot charge.
   const rpc = new SolanaRpc(config.rpcUrl);
-  let sig1;
+  let sig1 = null;
   let sig2 = null;
-  let stateBase64;
-  try {
-    sig1 = await rpc.sendAndConfirm(sponsor.kp, [
-      initIx(config.programId, cartInfo.romPubkey, slot.state_pubkey, sponsor.pubkey),
-      stepFrameIx(config.programId, cartInfo.romPubkey, slot.state_pubkey, cartInfo.cart.bootJoy, 25000, 0, sponsor.pubkey),
-      stepFrameIx(config.programId, cartInfo.romPubkey, slot.state_pubkey, cartInfo.cart.bootJoy, 25000, 1, sponsor.pubkey),
-    ], {
-      cuLimit: 1_400_000,
-      commitment: 'processed',
-      preflightCommitment: 'processed',
-      timeoutMs: 25000,
-    });
+  let stateBase64 = null;
+  let prewarmed = false;
 
-    if (body.fastForward !== false) {
-      try {
-        sig2 = await rpc.sendAndConfirm(sponsor.kp, [
-          stepFrameIx(config.programId, cartInfo.romPubkey, slot.state_pubkey, 0, 25000, 0, sponsor.pubkey),
-          stepFrameIx(config.programId, cartInfo.romPubkey, slot.state_pubkey, 0, 25000, 0, sponsor.pubkey),
-          stepFrameIx(config.programId, cartInfo.romPubkey, slot.state_pubkey, 0, 17000, 0, sponsor.pubkey),
-          stepFrameIx(config.programId, cartInfo.romPubkey, slot.state_pubkey, 0, 17000, 0, sponsor.pubkey),
-          stepFrameIx(config.programId, cartInfo.romPubkey, slot.state_pubkey, 0, 17000, 1, sponsor.pubkey),
-        ], {
-          cuLimit: 1_400_000,
-          commitment: 'processed',
-          preflightCommitment: 'processed',
-          timeoutMs: 25000,
-        });
-      } catch (err) {
-        console.warn('boot fast-forward failed:', err && err.message ? err.message : err);
-        sig2 = null;
-      }
+  if (slot.wasPrewarming) {
+    if (slot.prewarmPendingSig) {
+      await rpc.confirmSignatures([slot.prewarmPendingSig], {
+        commitment: 'processed',
+        timeoutMs: 2500,
+        pollMs: 60,
+      }).catch(() => {});
+    } else {
+      await sleep(300);
     }
+  }
 
-    const fetched = await fetchStateBase64(rpc, slot.state_pubkey);
-    if (!fetched.stateBase64) throw new Error('StateAcct missing after boot confirmation');
-    const bytes = fromBase64(fetched.stateBase64);
-    if (bytes.length < COMPACT_STATE_SIZE) throw new Error(`StateAcct too small (${bytes.length} bytes)`);
-    if (bytes.length < STATE_SIZE) unpackStateBytes(bytes); // validate compact Zero-RLE
-    stateBase64 = fetched.stateBase64;
+  let prewarmHit = false;
+  if (body.fastForward !== false) {
+    try {
+      const probe = await fetchStateBase64(rpc, slot.state_pubkey, 1);
+      const probeBytes = probe.stateBase64 ? fromBase64(probe.stateBase64) : null;
+      if (probeBytes && probeBytes.length >= COMPACT_STATE_SIZE && probe.acct?.owner === config.programId) {
+        const full = probeBytes.length >= STATE_SIZE ? probeBytes : unpackStateBytes(probeBytes);
+        if (
+          full[OFF_INITIALIZED] === 1
+          && b58encode(full.subarray(OFF_ROM_PUBKEY, OFF_ROM_PUBKEY + 32)) === cartInfo.romPubkey
+          && sponsorAuthMatches(full, sponsor.kp.pubBytes)
+          && (await canonicalStateSha256Hex(full)) === TETRIS_TITLE_FRAME265_SHA256
+        ) {
+          prewarmHit = true;
+        }
+      }
+    } catch {
+      prewarmHit = false;
+    }
+  }
+
+  try {
+    if (prewarmHit) {
+      const jitter = 1 + (crypto.getRandomValues(new Uint8Array(1))[0] % 6);
+      const ixs = Array.from({ length: jitter }, (_, k) => stepFrameIx(
+        config.programId, cartInfo.romPubkey, slot.state_pubkey, 0, 17000, k === jitter - 1 ? 1 : 0, sponsor.pubkey,
+      ));
+      sig1 = await rpc.sendAndConfirm(sponsor.kp, ixs, {
+        cuLimit: 1_400_000,
+        commitment: 'processed',
+        skipPreflight: true,
+        cacheBlockhash: true,
+        uniqueCuNonce: true,
+        timeoutMs: 25000,
+      });
+      const fetched = await fetchStateBase64(rpc, slot.state_pubkey);
+      if (!fetched.stateBase64) throw new Error('StateAcct missing after boot confirmation');
+      stateBase64 = fetched.stateBase64;
+      prewarmed = true;
+    } else {
+      sig1 = await rpc.sendAndConfirm(sponsor.kp, [
+        initIx(config.programId, cartInfo.romPubkey, slot.state_pubkey, sponsor.pubkey),
+        stepFrameIx(config.programId, cartInfo.romPubkey, slot.state_pubkey, cartInfo.cart.bootJoy, 25000, 0, sponsor.pubkey),
+        stepFrameIx(config.programId, cartInfo.romPubkey, slot.state_pubkey, cartInfo.cart.bootJoy, 25000, 1, sponsor.pubkey),
+      ], {
+        cuLimit: 1_400_000,
+        commitment: 'processed',
+        preflightCommitment: 'processed',
+        timeoutMs: 25000,
+      });
+
+      if (body.fastForward !== false) {
+        try {
+          sig2 = await rpc.sendAndConfirm(sponsor.kp, [
+            stepFrameIx(config.programId, cartInfo.romPubkey, slot.state_pubkey, 0, 25000, 0, sponsor.pubkey),
+            stepFrameIx(config.programId, cartInfo.romPubkey, slot.state_pubkey, 0, 25000, 0, sponsor.pubkey),
+            stepFrameIx(config.programId, cartInfo.romPubkey, slot.state_pubkey, 0, 17000, 0, sponsor.pubkey),
+            stepFrameIx(config.programId, cartInfo.romPubkey, slot.state_pubkey, 0, 17000, 0, sponsor.pubkey),
+            stepFrameIx(config.programId, cartInfo.romPubkey, slot.state_pubkey, 0, 17000, 1, sponsor.pubkey),
+          ], {
+            cuLimit: 1_400_000,
+            commitment: 'processed',
+            preflightCommitment: 'processed',
+            timeoutMs: 25000,
+          });
+        } catch (err) {
+          console.warn('boot fast-forward failed:', err && err.message ? err.message : err);
+          sig2 = null;
+        }
+      }
+
+      const fetched = await fetchStateBase64(rpc, slot.state_pubkey);
+      if (!fetched.stateBase64) throw new Error('StateAcct missing after boot confirmation');
+      const bytes = fromBase64(fetched.stateBase64);
+      if (bytes.length < COMPACT_STATE_SIZE) throw new Error(`StateAcct too small (${bytes.length} bytes)`);
+      if (bytes.length < STATE_SIZE) unpackStateBytes(bytes); // validate compact Zero-RLE
+      stateBase64 = fetched.stateBase64;
+    }
   } catch (err) {
     console.error('boot tx failed:', err && err.message ? err.message : err);
     await refundCharge(env.DB, tokenHash, charge, nowSec());
@@ -774,7 +1099,7 @@ export async function apiBoot(context) {
   await env.DB.prepare('UPDATE pool_slots SET last_tx_sig = ?, lease_expires_at = ? WHERE slot_id = ? AND leased_by = ?')
     .bind(signature, doneNow + DEAD_TAB_TTL_SEC, slot.slot_id, tokenHash).run();
   const fresh = await getPlayer(env.DB, tokenHash);
-  return jsonResponse({
+  const payload = {
     ok: true,
     signature,
     bootSignatures,
@@ -782,7 +1107,9 @@ export async function apiBoot(context) {
     stateBase64,
     poolAvailable: await getPoolAvailable(env.DB, doneNow),
     player: await buildPlayerView(env, fresh, { ipHash, now: doneNow }),
-  });
+  };
+  if (prewarmed) payload.prewarmed = true;
+  return jsonResponse(payload);
 }
 
 // ---------------------------------------------------------------------------
@@ -893,10 +1220,32 @@ export async function apiStep(context) {
     throw new ApiError(409, 'This cabinet is not active on your session. Start a game first.');
   }
 
-  if (!Array.isArray(body.frames) || body.frames.length < 1 || body.frames.length > 16) {
-    throw new ApiError(400, 'frames must contain 1 to 16 moves.');
+  const isMultiBatch = body.batches !== undefined;
+  let rawBatches;
+  if (isMultiBatch) {
+    if (!Array.isArray(body.batches) || body.batches.length < 1 || body.batches.length > 5) {
+      throw new ApiError(400, 'batches must contain 1 to 5 sub-batches.');
+    }
+    let totalFrames = 0;
+    const validatedBatches = [];
+    for (let bi = 0; bi < body.batches.length; bi++) {
+      const batch = body.batches[bi];
+      if (!Array.isArray(batch) || batch.length < 1 || batch.length > 16) {
+        throw new ApiError(400, `batches[${bi}] must contain 1 to 16 moves.`);
+      }
+      totalFrames += batch.length;
+      validatedBatches.push(batch.map((f, i) => validateFrame(f, i)));
+    }
+    if (totalFrames > 75) {
+      throw new ApiError(400, 'batches must contain at most 75 moves in total.');
+    }
+    rawBatches = validatedBatches;
+  } else {
+    if (!Array.isArray(body.frames) || body.frames.length < 1 || body.frames.length > 16) {
+      throw new ApiError(400, 'frames must contain 1 to 16 moves.');
+    }
+    rawBatches = [body.frames.map((f, i) => validateFrame(f, i))];
   }
-  const frames = body.frames.map((f, i) => validateFrame(f, i));
 
   const config = requireArcadeConfig(env);
   const cartInfo = romForCart(config, slot.cart_id);
@@ -911,12 +1260,27 @@ export async function apiStep(context) {
     cuLimit = body.cuLimit;
   }
 
+  // Partial-allowance clamp for multi-batch steps: clamp to the active single bucket
+  // (`chargeTxs` drains `tx_credits` first, then `free_txs_used`, never splitting one call across both).
+  if (rawBatches.length > 1) {
+    const creditsAvail = Math.max(0, Number(player.tx_credits || 0));
+    const freeAvail = player.free_state === 1
+      ? Math.max(0, FREE_ATTEMPT_MAX_TXS - Number(player.free_txs_used || 0))
+      : 0;
+    const bucketAvail = creditsAvail > 0 ? creditsAvail : freeAvail;
+    if (bucketAvail > 0 && bucketAvail < rawBatches.length) {
+      rawBatches = rawBatches.slice(0, bucketAvail);
+    }
+  }
+
+  const txCount = rawBatches.length;
   const ipHash = await getIpHash(env, request);
-  const charge = await chargeTxs(env.DB, tokenHash, 1, now);
+  const charge = await chargeTxs(env.DB, tokenHash, txCount, now);
   if (!charge) {
     if (player.free_state === 1) {
-      await env.DB.prepare('UPDATE players SET free_state = 2, updated_at = ? WHERE token_hash = ? AND free_state = 1')
-        .bind(now, tokenHash).run();
+      await env.DB.prepare(
+        'UPDATE players SET free_state = 2, updated_at = ? WHERE token_hash = ? AND free_state = 1 AND free_txs_used >= ?'
+      ).bind(now, tokenHash, FREE_ATTEMPT_MAX_TXS).run();
     }
     // Out of credits ends the run immediately: vacate the cabinet before returning 402.
     await releaseSlot(env.DB, slot.slot_id, tokenHash);
@@ -931,33 +1295,52 @@ export async function apiStep(context) {
   }
 
   const rpc = new SolanaRpc(config.rpcUrl);
-  const ixs = frames.map((f) => stepFrameIx(
+  const batchIxArrays = rawBatches.map((b) => b.map((f) => stepFrameIx(
     config.programId, cartInfo.romPubkey, slotPubkey, f.joypadMask, f.maxInsns, f.renderPpu, sponsor.pubkey,
-  ));
-  let signature;
+  )));
+  let confirmedSigs;
   try {
-    signature = await rpc.sendAndConfirm(sponsor.kp, ixs, {
-      cuLimit,
-      commitment: 'processed',
-      preflightCommitment: 'processed',
-      timeoutMs: 25000,
-    });
+    if (!isMultiBatch && !body.skipPreflight) {
+      const sig = await rpc.sendAndConfirm(sponsor.kp, batchIxArrays[0], {
+        cuLimit,
+        commitment: 'processed',
+        preflightCommitment: 'processed',
+        timeoutMs: 25000,
+      });
+      confirmedSigs = [sig];
+    } else {
+      const res = await executeOrderedTxBatches(rpc, sponsor.kp, batchIxArrays, {
+        cuLimit,
+        skipPreflight: body.skipPreflight !== undefined ? Boolean(body.skipPreflight) : true,
+        jitoBundleUrls: config.jitoBundleUrls,
+        timeoutMs: 25000,
+      });
+      confirmedSigs = res.confirmedSigs;
+    }
   } catch (err) {
     const errMsg = String(err && err.message ? err.message : err);
     console.error('step tx failed:', errMsg);
     const errNow = nowSec();
-    await refundCharge(env.DB, tokenHash, charge, errNow);
-    await env.DB.prepare('UPDATE pool_slots SET lease_expires_at = ? WHERE slot_id = ? AND leased_by = ?')
-      .bind(errNow + DEAD_TAB_TTL_SEC, slot.slot_id, tokenHash).run();
-    const timedOut = err instanceof TxTimeoutError;
-    const isCuOverflow = /ProgramFailedToComplete|Program failed to complete|exceeded CUs|ComputationalBudgetExceeded/i.test(errMsg);
-    if (isCuOverflow) {
-      throw new ApiError(422, 'That batch of moves was too large to run; your game allowance was not charged.', { code: 'CU_OVERFLOW' });
+    const partialSigs = Array.isArray(err?.confirmedSigs) ? err.confirmedSigs : [];
+    const unspent = txCount - partialSigs.length;
+    await refundCharge(env.DB, tokenHash, { kind: charge.kind, amount: unspent }, errNow);
+    if (partialSigs.length === 0) {
+      await env.DB.prepare('UPDATE pool_slots SET lease_expires_at = ? WHERE slot_id = ? AND leased_by = ?')
+        .bind(errNow + DEAD_TAB_TTL_SEC, slot.slot_id, tokenHash).run();
+      const timedOut = err instanceof TxTimeoutError;
+      const isCuOverflow = /ProgramFailedToComplete|Program failed to complete|exceeded CUs|ComputationalBudgetExceeded/i.test(errMsg);
+      if (isCuOverflow) {
+        throw new ApiError(422, 'That batch of moves was too large to run; your game allowance was not charged.', { code: 'CU_OVERFLOW' });
+      }
+      throw new ApiError(timedOut ? 504 : 502, timedOut
+        ? 'Solana confirmation timed out; your game allowance was not charged.'
+        : 'Solana transaction failed; your game allowance was not charged.');
     }
-    throw new ApiError(timedOut ? 504 : 502, timedOut
-      ? 'Solana confirmation timed out; your game allowance was not charged.'
-      : 'Solana transaction failed; your game allowance was not charged.');
+    // Some leading sub-batches confirmed: keep them and refund only the unexecuted ones.
+    confirmedSigs = partialSigs;
+    rawBatches = rawBatches.slice(0, partialSigs.length);
   }
+  const signature = confirmedSigs[confirmedSigs.length - 1];
 
   let fetched;
   try {
@@ -1001,6 +1384,10 @@ export async function apiStep(context) {
   const outcome = await recordTetrisOutcome(env, {
     slot, player, tokenHash, metrics, signature, now: nowSec(),
   });
+  if (outcome.gameOver && typeof context.waitUntil === 'function' && env.DISABLE_PREWARM !== '1') {
+    context.waitUntil(prewarmSlotToTitleScreen(env, { slotId: slot.slot_id, statePubkey: slot.state_pubkey }));
+  }
+  const framesCommitted = rawBatches.reduce((sum, b) => sum + b.length, 0);
   const tetris = {
     score: metrics.score,
     lines: metrics.lines,
@@ -1014,6 +1401,8 @@ export async function apiStep(context) {
   return jsonResponse({
     ok: true,
     signature,
+    signatures: confirmedSigs,
+    framesCommitted,
     stateBase64: fetched.stateBase64,
     tetris,
     poolAvailable: await getPoolAvailable(env.DB),
@@ -1041,11 +1430,17 @@ export async function apiRelease(context) {
     throw new ApiError(401, 'Your player session is missing or invalid. Reload the page and try again.');
   }
   const tokenHash = await sha256Hex(token);
+  const leasedSlots = await env.DB.prepare('SELECT slot_id, state_pubkey FROM pool_slots WHERE leased_by = ?').bind(tokenHash).all();
   const res = await env.DB.prepare(
     `UPDATE pool_slots SET leased_by = NULL, cart_id = NULL, lease_expires_at = 0,
        in_game_seen = 0, run_best_score = 0, run_best_lines = 0, run_best_level = 0
      WHERE leased_by = ?`
   ).bind(tokenHash).run();
+  if (typeof context.waitUntil === 'function' && env.DISABLE_PREWARM !== '1') {
+    for (const row of leasedSlots.results || []) {
+      context.waitUntil(prewarmSlotToTitleScreen(env, { slotId: row.slot_id, statePubkey: row.state_pubkey }));
+    }
+  }
   let player = await getPlayer(env.DB, tokenHash);
   if (!player) {
     await env.DB

@@ -141,6 +141,107 @@ function buildArcadeFrameBatch({ joypadMask = 0, framesPerTx = 1, maxInsns = 170
   }
   return frames;
 }
+
+const ARCADE_MAX_BATCHES_PER_STEP = 5;
+const ARCADE_SUBTX_CU_BUDGET = 1_250_000;
+const ARCADE_TARGET_FPS = 56;
+const ARCADE_MAX_UNCONFIRMED_FRAMES = 105;
+
+function isArcadeStaticMenuFfe1(ffe1) {
+  return ffe1 === 0x07 || ffe1 === 0x35 || ffe1 === 0x0e || ffe1 === 0x11;
+}
+
+function isArcadeGameOverFfe1(ffe1) {
+  return ffe1 === 0x04 || ffe1 === 0x05 || ffe1 === 0x15 || ffe1 === 0x16 || ffe1 === 0x22;
+}
+
+function decodeLocalTetrisMetrics(state22560) {
+  const OFF_WRAM = 8320;
+  const OFF_HRAM = 16672;
+  const decodeBcdByte = (b) => {
+    const hi = (b >> 4) & 0x0f;
+    const lo = b & 0x0f;
+    if (hi > 9 || lo > 9) return null;
+    return hi * 10 + lo;
+  };
+  const d0 = decodeBcdByte(state22560[OFF_WRAM + 0xa0]);
+  const d1 = decodeBcdByte(state22560[OFF_WRAM + 0xa1]);
+  const d2 = decodeBcdByte(state22560[OFF_WRAM + 0xa2]);
+  const score = d0 === null || d1 === null || d2 === null ? null : d2 * 10000 + d1 * 100 + d0;
+  const hramC0 = state22560[OFF_HRAM + 0x40];
+  let lines = 0;
+  if (hramC0 !== 0x77) {
+    const l0 = decodeBcdByte(state22560[OFF_HRAM + 0x1e]);
+    const l1 = decodeBcdByte(state22560[OFF_HRAM + 0x1f]);
+    lines = l0 === null || l1 === null ? 0 : l1 * 100 + l0;
+  }
+  const lvByte = state22560[OFF_HRAM + 0x29];
+  const lvHi = (lvByte >> 4) & 0x0f;
+  const lvLo = lvByte & 0x0f;
+  const level = lvHi <= 9 && lvLo <= 9 ? lvHi * 10 + lvLo : lvByte;
+  const ffe1 = state22560[OFF_HRAM + 0x61];
+  const inActiveGameplay = ffe1 === 0x00 && hramC0 !== 0x00;
+  const isGameOverScreen = isArcadeGameOverFfe1(ffe1);
+  return { score, lines, level, hramC0, ffe1, inActiveGameplay, isGameOverScreen };
+}
+
+function estimateArcadeFrameCu({ lastInsns = 17000, haltFf = 0, ffe1 = 0, maxInsns = 17000 } = {}) {
+  if (haltFf !== 1 && lastInsns >= maxInsns - 80) return 350_000;
+  if (ffe1 === 0x25) return 89_000;
+  return 175_000;
+}
+
+function packArcadeFrameBatches(queue, {
+  maxBatches = ARCADE_MAX_BATCHES_PER_STEP,
+  maxFramesPerBatch = 14,
+  cuBudget = ARCADE_SUBTX_CU_BUDGET,
+} = {}) {
+  const items = Array.isArray(queue) ? queue : [];
+  const rawBatchLimit = Number(maxBatches);
+  const batchLimit = Number.isFinite(rawBatchLimit) ? Math.max(0, Math.floor(rawBatchLimit)) : ARCADE_MAX_BATCHES_PER_STEP;
+  const rawFrameLimit = Number(maxFramesPerBatch);
+  const frameLimit = Number.isFinite(rawFrameLimit) ? Math.max(1, Math.floor(rawFrameLimit)) : 14;
+  const rawBudget = Number(cuBudget);
+  const budget = Number.isFinite(rawBudget) ? rawBudget : ARCADE_SUBTX_CU_BUDGET;
+  const batches = [];
+  const batchMasks = [];
+  let idx = 0;
+  while (idx < items.length && batches.length < batchLimit) {
+    const frames = [];
+    let usedCu = 0;
+    let maskOr = 0;
+    while (idx < items.length && frames.length < frameLimit) {
+      const item = items[idx] || {};
+      const estCu = Math.max(0, Number(item.estCu) || 0);
+      if (frames.length > 0 && usedCu + estCu > budget) break;
+      const joypadMask = (Number(item.joypadMask) || 0) & 0xff;
+      frames.push({ joypadMask, maxInsns: item.maxInsns, renderPpu: 0 });
+      maskOr |= joypadMask;
+      usedCu += estCu;
+      idx++;
+      if (estCu > budget) break;
+    }
+    if (!frames.length) break;
+    frames[frames.length - 1].renderPpu = 1;
+    batches.push(frames);
+    batchMasks.push(maskOr);
+  }
+  let count = 0;
+  for (const batch of batches) count += batch.length;
+  return { batches, batchMasks, count };
+}
+
+function arcadeStateCoreMatches(localSnap16800, onchainRaw22560) {
+  if (!localSnap16800 || !onchainRaw22560) return false;
+  if (localSnap16800.length < 16800 || onchainRaw22560.length < 16800) return false;
+  for (let i = 0; i < 80; i++) {
+    if (localSnap16800[i] !== onchainRaw22560[i]) return false;
+  }
+  for (let i = 128; i < 16800; i++) {
+    if (localSnap16800[i] !== onchainRaw22560[i]) return false;
+  }
+  return true;
+}
 // ARCADE_PURE_HELPERS_END
 
 const CARTRIDGES = [
@@ -326,7 +427,7 @@ const ARCADE_POOL_TOTAL_FALLBACK = 5;
 let arcadeConfig = {
   sponsorPubkey: ARCADE_SPONSOR_PUBKEY,
   lamportsPerCredit: ARCADE_DEFAULT_LAMPORTS_PER_CREDIT,
-  freeMaxTxs: 180,
+  freeMaxTxs: 360,
   poolTotal: ARCADE_POOL_TOTAL_FALLBACK,
   poolAvailable: ARCADE_POOL_TOTAL_FALLBACK,
 };
@@ -354,6 +455,7 @@ let queuedTitleStart = false;
 let titleLoadingShown = false;
 let tetrisTitleFb = null;
 let tetrisTitleInFlight = null;
+let tetrisRomBytesCache = null;
 const TETRIS_TX_MAX_ROWS = 80;
 let tetrisTxTotal = 0;
 let tetrisMoveNum = 0;
@@ -369,6 +471,33 @@ let gameLoopActive = false;
 let gameLoopEpoch = 0;
 let gameLoopPromise = null;
 let gameRowEl = null;
+let arcadeLocalGb = null;
+let arcadePendingFrames = [];
+let arcadeInFlightCount = 0;
+let arcadeSnapshots = new Map();
+let arcadeInGameSeen = false;
+let arcadeLocalGameOver = false;
+let arcadeRunPeakScore = 0;
+let arcadeMenuIdleSettle = 0;
+let arcadeRafId = 0;
+let arcadeRafIsTimeout = false;
+let arcadeCommitWake = null;
+
+function cancelArcadeTickerTimer() {
+  if (!arcadeRafId) return;
+  if (arcadeRafIsTimeout) clearTimeout(arcadeRafId);
+  else cancelAnimationFrame(arcadeRafId);
+  arcadeRafId = 0;
+  arcadeRafIsTimeout = false;
+}
+
+function wakeArcadeCommit() {
+  if (arcadeCommitWake) {
+    const fn = arcadeCommitWake;
+    arcadeCommitWake = null;
+    fn();
+  }
+}
 
 const GAME_HOLD_KEYS = new Set(['left', 'right', 'up', 'down', 'a', 'start']);
 
@@ -716,14 +845,44 @@ function drawHomeScreen() {
 }
 
 // Authentic Game Boy Tetris title screen rendered locally from the ROM for the standby LCD.
+async function tetrisRomBytesValid(bytes) {
+  if (!bytes || bytes.length < 2048) return false;
+  const expected = deployment?.roms?.tetris?.sha256;
+  if (!expected) return true;
+  if (!globalThis.crypto?.subtle) return false;
+  const digest = await sha256HexBytes(bytes);
+  return digest.toLowerCase() === String(expected).toLowerCase();
+}
+
+async function loadTetrisRomBytes() {
+  if (tetrisRomBytesCache) {
+    if (await tetrisRomBytesValid(tetrisRomBytesCache)) return tetrisRomBytesCache;
+    tetrisRomBytesCache = null;
+  }
+  try {
+    const res = await fetch('roms/gb_tetris.gb');
+    if (res.ok) {
+      const romBytes = new Uint8Array(await res.arrayBuffer());
+      if (await tetrisRomBytesValid(romBytes)) {
+        tetrisRomBytesCache = romBytes;
+        return romBytes;
+      }
+    }
+  } catch { /* fall through to the on-chain ROM */ }
+  activeRomPubkey = deployment?.roms?.tetris?.pubkey || activeRomPubkey;
+  if (!activeRomPubkey) throw new Error('Tetris ROM is unavailable.');
+  const romBytes = await fetchOnChainRom(activeRomPubkey, 'gb_tetris.gb');
+  if (!(await tetrisRomBytesValid(romBytes))) throw new Error('Tetris ROM sha256 mismatch');
+  tetrisRomBytesCache = romBytes;
+  return romBytes;
+}
+
 function ensureTetrisTitlePreview() {
   if (tetrisTitleFb) return Promise.resolve(tetrisTitleFb);
   if (tetrisTitleInFlight) return tetrisTitleInFlight;
   tetrisTitleInFlight = (async () => {
     try {
-      const res = await fetch('roms/gb_tetris.gb');
-      if (!res.ok) throw new Error(`Tetris ROM fetch failed (HTTP ${res.status})`);
-      const romBytes = new Uint8Array(await res.arrayBuffer());
+      const romBytes = await loadTetrisRomBytes();
       const gb = new GameBoy(romBytes);
       if (gb.init() !== 0) throw new Error('Tetris ROM init failed');
       for (let f = 1; f <= 265; f++) {
@@ -1334,6 +1493,16 @@ function stopGameLoop() {
   gameLoopEpoch++;
   gameLoopActive = false;
   gameLoopPromise = null;
+  cancelArcadeTickerTimer();
+  wakeArcadeCommit();
+  arcadeInFlightCount = 0;
+  arcadePendingFrames = [];
+  arcadeSnapshots.clear();
+  arcadeLocalGb = null;
+  arcadeInGameSeen = false;
+  arcadeLocalGameOver = false;
+  arcadeRunPeakScore = 0;
+  arcadeMenuIdleSettle = 0;
   if (viewer && typeof viewer.setActiveUse === 'function') viewer.setActiveUse(false);
 }
 
@@ -1426,6 +1595,7 @@ function handleGameHold(name, down) {
     // Start/Select are pulse-only so holding the key keeps re-tapping them.
     if (name !== 'start' && name !== 'select') heldGameMask |= bit;
     tapGameMask |= bit;
+    arcadeMenuIdleSettle = 10;
     if (name === 'start' && arcadeLastFrameCount < 256) {
       queuedTitleStart = true;
       titleLoadingShown = true;
@@ -1460,6 +1630,7 @@ async function attemptStartTetrisRun() {
   if (tetrisNameInput) {
     tetrisNameInput.value = name;
     tetrisNameInput.classList.remove('attention');
+    tetrisNameInput.blur();
   }
   if (arcadeNameInput) arcadeNameInput.value = name;
   rememberArcadeName(name);
@@ -1477,6 +1648,7 @@ async function attemptStartTetrisRun() {
     gameRowEl = null;
     localGb = null;
     const firstBoot = !arcadeEverBooted;
+    const tetrisRomBytes = await loadTetrisRomBytes();
     const r = await arcadeApi('boot', { method: 'POST', body: { cartId: 'tetris', displayName: name } });
     if (r.status === 400 || r.data?.code === 'NAME_REQUIRED') {
       flagNameRequired(r.data?.error || ARCADE_NAME_REQUIRED_MSG);
@@ -1518,7 +1690,17 @@ async function attemptStartTetrisRun() {
     }
     applyArcadeStatus({ player: d.player, poolAvailable: d.poolAvailable });
     const st = parseArcadeState(d.stateBase64);
+    arcadeLocalGb = new GameBoy(tetrisRomBytes);
+    arcadeLocalGb.state.set(st.raw);
     arcadeLastFrameCount = Number(st.frameCount || 0);
+    const initMetrics = decodeLocalTetrisMetrics(arcadeLocalGb.state);
+    arcadeInGameSeen = Boolean(initMetrics.inActiveGameplay);
+    arcadeLocalGameOver = false;
+    arcadeRunPeakScore = 0;
+    arcadePendingFrames = [];
+    arcadeInFlightCount = 0;
+    arcadeSnapshots = new Map([[arcadeLastFrameCount, arcadeLocalGb.state.slice(0, 16800)]]);
+    arcadeMenuIdleSettle = 6;
     autoSkipCreditsPending = arcadeLastFrameCount < 256;
     if (tetrisTopupDetails) tetrisTopupDetails.open = false;
     resetTetrisTxFeed();
@@ -1541,6 +1723,7 @@ async function attemptStartTetrisRun() {
       titleLoadingShown = true;
       setTetrisMsg('Loading Tetris title screen on Solana…');
     } else {
+      titleLoadingShown = false;
       setTetrisMsg('');
     }
     updateTetrisUI();
@@ -1594,34 +1777,168 @@ async function leaveCabinet() {
   }
 }
 
-async function runArcadeGameLoop(epoch) {
+function startArcadeLocalTicker(epoch) {
+  const frameInsns = TETRIS_CART?.onchain?.maxInsns ?? 17000;
+  const STEP_MS = 1000 / ARCADE_TARGET_FPS;
+  let lastTickTs = performance.now();
+  let acc = 0;
+
+  function scheduleNext() {
+    if (epoch !== gameLoopEpoch || !gameLoopActive || !arcadeRunActive || !arcadeLocalGb || arcadeLocalGameOver) {
+      arcadeRafId = 0;
+      arcadeRafIsTimeout = false;
+      return;
+    }
+    arcadeRafIsTimeout = true;
+    arcadeRafId = setTimeout(() => tick(performance.now()), 16);
+  }
+
+  function tick(now) {
+    if (epoch !== gameLoopEpoch || !gameLoopActive || !arcadeRunActive || !arcadeLocalGb) {
+      arcadeRafId = 0;
+      arcadeRafIsTimeout = false;
+      return;
+    }
+    let dt = now - lastTickTs;
+    if (!Number.isFinite(dt) || dt < 0) dt = 0;
+    lastTickTs = now;
+    acc += Math.min(200, dt);
+
+    let steps = 0;
+    let lastSteppedSt = null;
+    let lastSteppedMetrics = null;
+    while (acc >= STEP_MS && steps < 12) {
+      if (epoch !== gameLoopEpoch || !gameLoopActive || !arcadeRunActive || !arcadeLocalGb || arcadeLocalGameOver) {
+        acc = 0;
+        break;
+      }
+      if (arcadeInFlightCount + arcadePendingFrames.length >= ARCADE_MAX_UNCONFIRMED_FRAMES) {
+        acc = 0;
+        break;
+      }
+      const curFfe1 = arcadeLocalGb.state[16769];
+      if (!arcadeInGameSeen && !autoSkipCreditsPending && arcadeLastFrameCount >= 256 && isArcadeStaticMenuFfe1(curFfe1)) {
+        if ((heldGameMask | tapGameMask) !== 0) {
+          arcadeMenuIdleSettle = 10;
+        } else if (arcadeMenuIdleSettle > 0) {
+          arcadeMenuIdleSettle--;
+        } else {
+          acc = 0;
+          break;
+        }
+      }
+      const sentTap = tapGameMask;
+      tapGameMask = 0;
+      let mask = (heldGameMask | sentTap) & 0xff;
+      if (autoSkipCreditsPending && arcadeLastFrameCount === 255) {
+        autoSkipCreditsPending = false;
+        mask |= BTN_START;
+      }
+      if (!autoSkipCreditsPending && arcadeLastFrameCount >= 256 && queuedTitleStart) {
+        queuedTitleStart = false;
+        mask |= BTN_START;
+      }
+      arcadeLocalGb.stepFrame(mask, frameInsns, 1);
+      const st = parseStateAccount(arcadeLocalGb.state);
+      arcadeLastFrameCount = st.frameCount;
+      if (arcadeLastFrameCount >= 256 && titleLoadingShown) {
+        titleLoadingShown = false;
+        setTetrisMsg('');
+      }
+      const m = decodeLocalTetrisMetrics(arcadeLocalGb.state);
+      if (m.inActiveGameplay) arcadeInGameSeen = true;
+      if (arcadeInGameSeen && m.score !== null && m.score > arcadeRunPeakScore) {
+        arcadeRunPeakScore = m.score;
+      }
+      lastSteppedSt = st;
+      lastSteppedMetrics = m;
+      arcadeSnapshots.set(st.frameCount, arcadeLocalGb.state.slice(0, 16800));
+      if (arcadeSnapshots.size > 180) {
+        const oldestKey = arcadeSnapshots.keys().next().value;
+        if (oldestKey !== undefined) arcadeSnapshots.delete(oldestKey);
+      }
+      const estCu = estimateArcadeFrameCu({
+        lastInsns: st.lastInsns,
+        haltFf: st.haltFf,
+        ffe1: m.ffe1,
+        maxInsns: frameInsns,
+      });
+      arcadePendingFrames.push({
+        frameCount: st.frameCount,
+        joypadMask: mask,
+        maxInsns: frameInsns,
+        estCu,
+      });
+      if (arcadeInGameSeen && m.isGameOverScreen) {
+        arcadeLocalGameOver = true;
+        setTetrisMsg('Confirming final score on Solana…');
+        wakeArcadeCommit();
+        break;
+      }
+      wakeArcadeCommit();
+      acc -= STEP_MS;
+      steps++;
+    }
+    if (lastSteppedMetrics) {
+      updateTetrisLiveMetrics({
+        score: lastSteppedMetrics.score || 0,
+        runBestScore: arcadeRunPeakScore,
+        lines: lastSteppedMetrics.lines,
+        level: lastSteppedMetrics.level,
+      });
+    }
+    if (lastSteppedSt) {
+      renderSolanaState(lastSteppedSt);
+    }
+    scheduleNext();
+  }
+
+  scheduleNext();
+}
+
+async function runArcadeCommitLoop(epoch) {
   const slotPubkey = arcadeSlotPubkey;
   if (!slotPubkey) throw new Error('No active Mainnet cabinet.');
   const gameCfg = TETRIS_CART?.onchain || {};
-  const frameInsns = gameCfg.maxInsns ?? 17000;
   const txCuLimit = gameCfg.cuLimit ?? 1_400_000;
-  const maxFramesPerTx = Math.max(1, Math.min(14, gameCfg.framesPerTx ?? 14));
-  // /api/boot already fast-forwards to Frame 7 (steady VBlank frames), so jump
-  // straight to the full batch size instead of ramping up from 2 frames.
-  const bootState = lastState;
-  const bootedEarly = Boolean(bootState) && (bootState.haltFf === 1 || bootState.lastInsns < frameInsns - 80);
-  let framesPerTx = bootedEarly ? maxFramesPerTx : Math.min(2, maxFramesPerTx);
-  let safeCeiling = maxFramesPerTx;
-  let steadyAtCeiling = 0;
-  arcadeLastFrameCount = Number(bootState?.frameCount || arcadeLastFrameCount || 0);
   let transientFailures = 0;
+  let cuBudgetOverride = null;
+
   while (epoch === gameLoopEpoch && gameLoopActive && arcadeRunActive && arcadeSlotPubkey === slotPubkey) {
-    const sentTap = tapGameMask;
-    tapGameMask = 0;
-    let mask = heldGameMask | sentTap;
-    let usedAutoSkip = false;
-    if (autoSkipCreditsPending && arcadeLastFrameCount >= 254) {
-      autoSkipCreditsPending = false;
-      usedAutoSkip = true;
-      mask |= BTN_START;
+    if (arcadePendingFrames.length === 0) {
+      if (arcadeLocalGameOver) break;
+      await new Promise((resolve) => {
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          if (arcadeCommitWake === finish) arcadeCommitWake = null;
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(finish, 80);
+        arcadeCommitWake = finish;
+      });
+      if (epoch !== gameLoopEpoch || !gameLoopActive || !arcadeRunActive || arcadeSlotPubkey !== slotPubkey) return;
+      continue;
     }
-    const frames = buildArcadeFrameBatch({ joypadMask: mask, framesPerTx, maxInsns: frameInsns });
-    const res = await arcadeStep({ slotPubkey, cuLimit: txCuLimit, frames });
+
+    if (!arcadeLocalGameOver && arcadePendingFrames.length < 14) {
+      const coalesceDeadline = performance.now() + 95;
+      while (epoch === gameLoopEpoch && gameLoopActive && arcadeRunActive && arcadeSlotPubkey === slotPubkey
+        && !arcadeLocalGameOver && arcadePendingFrames.length < 21 && performance.now() < coalesceDeadline) {
+        await new Promise((resolve) => setTimeout(resolve, 6));
+      }
+      if (epoch !== gameLoopEpoch || !gameLoopActive || !arcadeRunActive || arcadeSlotPubkey !== slotPubkey) return;
+    }
+
+    let activeCuBudget = cuBudgetOverride || ARCADE_SUBTX_CU_BUDGET;
+    const packed = packArcadeFrameBatches(arcadePendingFrames, { cuBudget: activeCuBudget });
+    if (!packed.count) continue;
+    const inFlight = arcadePendingFrames.splice(0, packed.count);
+    arcadeInFlightCount = inFlight.length;
+    const res = await arcadeStep({ slotPubkey, cuLimit: txCuLimit, batches: packed.batches, skipPreflight: true });
+    arcadeInFlightCount = 0;
     if (epoch !== gameLoopEpoch) return;
     if (arcadeNeedsTopup(res.status, res.data)) {
       handleArcadeNeedTopup(res.data?.error || `Out of games. ${arcadeTopupSummary()}.`);
@@ -1642,24 +1959,17 @@ async function runArcadeGameLoop(epoch) {
       return;
     }
     const errMsg = res.data?.error || '';
-    const isCuOverflow = res.data?.code === 'CU_OVERFLOW'
-      || errMsg.includes('ProgramFailedToComplete')
-      || errMsg.includes('Program failed to complete')
-      || errMsg.includes('exceeded CUs')
-      || errMsg.includes('ComputationalBudgetExceeded');
-    if (framesPerTx > 1 && isCuOverflow) {
-      safeCeiling = Math.max(1, framesPerTx - 1);
-      framesPerTx = Math.max(1, framesPerTx - 2);
-      steadyAtCeiling = 0;
-      tapGameMask |= sentTap;
+    const isCuOverflow = res.status === 422 || res.data?.code === 'CU_OVERFLOW';
+    if (isCuOverflow) {
+      arcadePendingFrames = [...inFlight, ...arcadePendingFrames];
+      cuBudgetOverride = Math.max(360_000, Math.floor(activeCuBudget * 0.72));
       continue;
     }
     if (isTransientArcadeStepStatus(res.status)) {
+      arcadePendingFrames = [...inFlight, ...arcadePendingFrames];
       if (transientFailures < MAX_TRANSIENT_STEP_RETRIES) {
         transientFailures++;
-        tapGameMask |= sentTap;
-        if (usedAutoSkip) autoSkipCreditsPending = true;
-        await new Promise((r) => setTimeout(r, arcadeStepRetryDelayMs(transientFailures)));
+        await new Promise((resolve) => setTimeout(resolve, arcadeStepRetryDelayMs(transientFailures)));
         if (epoch !== gameLoopEpoch || !gameLoopActive || !arcadeRunActive || arcadeSlotPubkey !== slotPubkey) return;
         continue;
       }
@@ -1669,57 +1979,64 @@ async function runArcadeGameLoop(epoch) {
       throw new Error(errMsg || `Mainnet step failed (HTTP ${res.status})`);
     }
     transientFailures = 0;
+    cuBudgetOverride = null;
     const d = res.data;
+    if (Number.isInteger(d.framesCommitted) && d.framesCommitted > 0 && d.framesCommitted < inFlight.length) {
+      arcadePendingFrames = [...inFlight.slice(d.framesCommitted), ...arcadePendingFrames];
+    }
     storeArcadeStatus({ player: d.player, poolAvailable: d.poolAvailable });
-    const st = parseArcadeState(d.stateBase64);
-    if (epoch !== gameLoopEpoch) return;
-    arcadeLastFrameCount = Number(st.frameCount || 0);
-    if (st.frameCount >= 256 && !autoSkipCreditsPending) {
-      if (titleLoadingShown) {
-        titleLoadingShown = false;
-        setTetrisMsg('');
-      }
-      if (queuedTitleStart && !usedAutoSkip) {
-        queuedTitleStart = false;
-        tapGameMask |= BTN_START;
-      }
-    }
-    if (st.haltFf === 1 || st.lastInsns < frameInsns - 80) {
-      if (framesPerTx < safeCeiling) {
-        framesPerTx = Math.min(safeCeiling, framesPerTx < 4 ? framesPerTx * 2 : framesPerTx + 2);
-      } else if (safeCeiling < maxFramesPerTx && ++steadyAtCeiling >= 12) {
-        steadyAtCeiling = 0;
-        safeCeiling = Math.min(maxFramesPerTx, safeCeiling + 1);
-      }
-    }
-    if (d.signature) {
-      setTetrisLatestTx(d.signature);
-      const tet = d.tetris || {};
-      const score = Math.max(Number(tet.runBestScore || 0), Number(tet.score || 0));
-      if (tet.gameOver) {
+    const sigs = Array.isArray(d.signatures) && d.signatures.length ? d.signatures : (d.signature ? [d.signature] : []);
+    setTetrisLatestTx(sigs[sigs.length - 1] || null);
+    const tet = d.tetris || {};
+    const onchainScore = Math.max(Number(tet.runBestScore || 0), Number(tet.score || 0));
+    const liveScore = Math.max(onchainScore, arcadeRunPeakScore);
+    for (let i = 0; i < sigs.length; i++) {
+      const isFinalDeathSig = Boolean(tet.gameOver) && i === sigs.length - 1;
+      if (isFinalDeathSig) {
         pushTetrisTxRow({
-          title: `Game over · Score ${score.toLocaleString('en-US')}`,
+          title: 'Game over · Score ' + onchainScore.toLocaleString('en-US'),
           tag: 'FINAL',
           tagCls: 'tag-ok',
-          meta: `${Number(tet.lines || 0).toLocaleString('en-US')} lines · Level ${Number(tet.level || 1)}`,
-          txSig: d.signature,
+          meta: Number(tet.lines || 0).toLocaleString('en-US') + ' lines · Level ' + Number(tet.level || 1),
+          txSig: sigs[i],
         });
       } else {
         tetrisMoveNum++;
-        const inputs = arcadeInputLabel(mask);
+        const inputs = arcadeInputLabel(packed.batchMasks[i] || 0);
         pushTetrisTxRow({
-          title: inputs ? `Move #${tetrisMoveNum} · ${inputs}` : `Move #${tetrisMoveNum}`,
+          title: inputs ? ('Move #' + tetrisMoveNum + ' · ' + inputs) : ('Move #' + tetrisMoveNum),
           tag: 'LIVE',
           tagCls: 'tag-ok',
-          meta: `Score ${score.toLocaleString('en-US')}`,
-          txSig: d.signature,
+          meta: 'Score ' + liveScore.toLocaleString('en-US'),
+          txSig: sigs[i],
         });
       }
     }
-    updateTetrisLiveMetrics(d.tetris);
-    renderSolanaState(st);
-    if (d.tetris?.gameOver) {
-      handleArcadeGameOver(d.tetris, d.signature);
+    const onchainSt = parseArcadeState(d.stateBase64);
+    const snap = arcadeSnapshots.get(onchainSt.frameCount);
+    const inSync = snap ? arcadeStateCoreMatches(snap, onchainSt.raw) : false;
+    for (const k of arcadeSnapshots.keys()) {
+      if (k <= onchainSt.frameCount) arcadeSnapshots.delete(k);
+    }
+    if (!inSync && arcadeLocalGb && !tet.gameOver) {
+      arcadeLocalGb.state.set(onchainSt.raw);
+      arcadePendingFrames = arcadePendingFrames.filter((f) => f.frameCount > onchainSt.frameCount);
+      arcadeSnapshots.clear();
+      arcadeSnapshots.set(onchainSt.frameCount, arcadeLocalGb.state.slice(0, 16800));
+      for (let i = 0; i < arcadePendingFrames.length; i++) {
+        const pf = arcadePendingFrames[i];
+        arcadeLocalGb.stepFrame(pf.joypadMask, pf.maxInsns, i === arcadePendingFrames.length - 1 ? 1 : 0);
+        const rst = parseStateAccount(arcadeLocalGb.state);
+        pf.frameCount = rst.frameCount;
+        arcadeSnapshots.set(rst.frameCount, arcadeLocalGb.state.slice(0, 16800));
+      }
+      const curSt = parseStateAccount(arcadeLocalGb.state);
+      arcadeLastFrameCount = curSt.frameCount;
+      renderSolanaState(curSt);
+    }
+    if (tet.gameOver) {
+      renderSolanaState(onchainSt);
+      handleArcadeGameOver(tet, sigs[sigs.length - 1] || d.signature);
       return;
     }
   }
@@ -1731,7 +2048,8 @@ function startArcadeGameLoop() {
   gameLoopActive = true;
   if (viewer && typeof viewer.setActiveUse === 'function') viewer.setActiveUse(true);
   const epoch = ++gameLoopEpoch;
-  gameLoopPromise = runArcadeGameLoop(epoch)
+  startArcadeLocalTicker(epoch);
+  gameLoopPromise = runArcadeCommitLoop(epoch)
     .catch(async (err) => {
       if (epoch !== gameLoopEpoch) return;
       await abortArcadeRun(err);
@@ -1740,6 +2058,7 @@ function startArcadeGameLoop() {
       if (epoch === gameLoopEpoch) {
         gameLoopActive = false;
         gameLoopPromise = null;
+        cancelArcadeTickerTimer();
         if (viewer && typeof viewer.setActiveUse === 'function') viewer.setActiveUse(false);
       }
     });

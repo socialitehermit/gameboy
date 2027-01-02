@@ -13,11 +13,25 @@ export const DEFAULT_RPC_URL = 'https://solana-rpc.publicnode.com';
 
 /** 0.000005 SOL = 1 transaction credit; 0.01 SOL = 2,000 credits (never expires). */
 export const LAMPORTS_PER_TX_CREDIT = 5000;
-/** Generous ceiling for 1 free run or 1 full ~172-tx on-chain signature. */
-export const FREE_ATTEMPT_MAX_TXS = 180;
+/** Generous ceiling for 1 free run (covers a full 7-frame/tx run plus the Game Over curtain). */
+export const FREE_ATTEMPT_MAX_TXS = 360;
 
 export const COMPUTE_BUDGET_ID = 'ComputeBudget111111111111111111111111111111';
 export const SYSTEM_PROGRAM_ID = '11111111111111111111111111111111';
+
+export const JITO_TIP_ACCOUNTS = Object.freeze([
+  '96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5',
+  'HFqU5x63VTqvQss8hp11i4wVV8bD44PvwucfZ2bU7gRe',
+  'Cw8CFyM9FkoMi7K7Crf6HNQqf4uEMzpKw6QNghXLvLkY',
+  'ADaUMid9yfUytqMBgopwjb2DTLSokTSzL1zt6iGPaS49',
+  'DfXygSm4jCyNCybVYYK6DwvWqjKee8pbDmJGcLWNDXjh',
+  'ADuUkR4vqLUMWXxW9gh6D6L8pMSawimctcNZ5pGwDcEt',
+  'DttWaMuVvTiduZRnguLF7jNxTgiMBZ1hyAumKUiL2KRL',
+  '3AVi9Tg9Uo68tJfuvoKvqKNWKkC5wPdSSdeBnizKZ6jT',
+]);
+
+/** SHA-256 of the canonical StateAcct bytes at the Tetris Frame-265 title screen. */
+export const TETRIS_TITLE_FRAME265_SHA256 = '60c71e98207de2a0b1ba9b5ed3a0279db92af9306cd7d318226a04728cb28721';
 
 // StateAcct layout: full = 22,560 B, compact Zero-RLE = 8,192 B (header 0..128 +
 // RLE of raw[128..16800]; framebuffer 16800..22560 omitted on-chain).
@@ -25,6 +39,7 @@ export const STATE_SIZE = 22560;
 export const COMPACT_STATE_SIZE = 8192;
 export const OFF_FB = 16800;
 export const OFF_ROM_PUBKEY = 80; // 80..112 = pinned 32-byte RomAcct pubkey
+export const OFF_AUTH_16 = 112; // 112..128 = 16-byte sponsor authority prefix
 export const OFF_FRAME_COUNT = 48;
 export const OFF_TOTAL_INSNS = 56;
 export const OFF_LAST_INSNS = 72;
@@ -61,6 +76,10 @@ export function resolveConfig(env = {}) {
     signerRomPubkey: env.SIGNER_ROM_PUBKEY || DEFAULT_SIGNER_ROM_PUBKEY,
     tetrisRomPubkey: env.TETRIS_ROM_PUBKEY || DEFAULT_TETRIS_ROM_PUBKEY,
     rpcUrl: env.SOLANA_RPC_URL || DEFAULT_RPC_URL,
+    jitoBundleUrls: String(env.JITO_BUNDLE_URL || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean),
   };
 }
 
@@ -524,6 +543,18 @@ function isFailoverError(err) {
   return true;
 }
 
+const blockhashCache = new Map();
+let cuNonceSeed = null;
+let cuNonceSeq = 0;
+
+/** Per-isolate randomized + monotonic CU limit (baseCu - 1..32768) so multi-isolate cached-blockhash txs never collide. */
+export function nextUniqueCuLimit(baseCu = 1_400_000) {
+  if (cuNonceSeed === null) cuNonceSeed = crypto.getRandomValues(new Uint16Array(1))[0] & 0x7fff;
+  cuNonceSeq = (cuNonceSeq + 1) & 0x7fff;
+  const delta = ((cuNonceSeed + cuNonceSeq) & 0x7fff) + 1;
+  return Math.max(50_000, baseCu - delta);
+}
+
 export class SolanaRpc {
   constructor(rpcUrl, { timeoutMs = 12000, maxRetries = 2 } = {}) {
     this.rpcUrls = String(rpcUrl || DEFAULT_RPC_URL)
@@ -535,12 +566,16 @@ export class SolanaRpc {
     this._id = 1;
     this.timeoutMs = timeoutMs;
     this.maxRetries = maxRetries;
+    this.lastWinningUrl = null;
   }
 
   async call(method, params = [], { retries = this.maxRetries } = {}) {
     let lastErr;
+    const urls = this.rpcUrls.length > 1 && this.lastWinningUrl && this.rpcUrls.includes(this.lastWinningUrl)
+      ? [this.lastWinningUrl, ...this.rpcUrls.filter((u) => u !== this.lastWinningUrl)]
+      : this.rpcUrls;
     for (let cycle = 0; cycle <= retries; cycle++) {
-      for (const url of this.rpcUrls) {
+      for (const url of urls) {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), this.timeoutMs);
         try {
@@ -561,6 +596,7 @@ export class SolanaRpc {
             const detail = json.error.data?.err ? ` (${JSON.stringify(json.error.data.err)})` : '';
             throw new SolanaRpcError(`Solana RPC ${method}: ${base}${detail}`, json.error.code ?? null, json.error.data ?? null);
           }
+          this.lastWinningUrl = url;
           return json.result;
         } catch (err) {
           lastErr = err;
@@ -579,6 +615,23 @@ export class SolanaRpc {
   async getLatestBlockhash(commitment = 'confirmed') {
     const r = await this.call('getLatestBlockhash', [{ commitment }]);
     return r.value;
+  }
+
+  async getLatestBlockhashCached(commitment = 'confirmed', ttlMs = 10000) {
+    const key = this.rpcUrls[0];
+    const entry = blockhashCache.get(key);
+    if (entry && Date.now() - entry.ts < ttlMs) return entry.value;
+    const value = await this.getLatestBlockhash(commitment);
+    if (!blockhashCache.has(key) && blockhashCache.size >= 16) {
+      const oldest = blockhashCache.keys().next().value;
+      if (oldest !== undefined) blockhashCache.delete(oldest);
+    }
+    blockhashCache.set(key, { value, ts: Date.now() });
+    return value;
+  }
+
+  invalidateBlockhashCache() {
+    blockhashCache.delete(this.rpcUrls[0]);
   }
 
   async getAccountInfo(pubkey, commitment = 'processed') {
@@ -637,18 +690,35 @@ export class SolanaRpc {
     skipPreflight = false,
     preflightCommitment = null,
     timeoutMs = 25000,
+    cacheBlockhash = false,
+    uniqueCuNonce = false,
+    pollMs = null,
   } = {}) {
-    const bh = await this.getLatestBlockhash('confirmed');
-    const ixs = cuLimit ? [setComputeUnitLimitIx(cuLimit), ...instructions] : instructions;
-    const { b64, signature } = await signLegacyTx(kp, bh.blockhash, ixs);
-    const sig = await this.sendTransaction(b64, {
+    let bh = cacheBlockhash
+      ? await this.getLatestBlockhashCached('confirmed')
+      : await this.getLatestBlockhash('confirmed');
+    const effCu = cuLimit ? (uniqueCuNonce ? nextUniqueCuLimit(cuLimit) : cuLimit) : null;
+    const ixs = effCu ? [setComputeUnitLimitIx(effCu), ...instructions] : instructions;
+    const sendOpts = {
       skipPreflight,
       preflightCommitment: preflightCommitment || commitment,
-    });
+    };
+    let signed = await signLegacyTx(kp, bh.blockhash, ixs);
+    let sig;
+    try {
+      sig = await this.sendTransaction(signed.b64, sendOpts);
+    } catch (err) {
+      const msg = `${err && err.message ? err.message : err} ${JSON.stringify(err && err.rpcData ? err.rpcData : '')}`;
+      if (!cacheBlockhash || !/BlockhashNotFound|Blockhash not found/i.test(msg)) throw err;
+      this.invalidateBlockhashCache();
+      bh = await this.getLatestBlockhashCached('confirmed');
+      signed = await signLegacyTx(kp, bh.blockhash, ixs);
+      sig = await this.sendTransaction(signed.b64, sendOpts);
+    }
     const ok = commitment === 'processed'
       ? new Set(['processed', 'confirmed', 'finalized'])
       : new Set(['confirmed', 'finalized']);
-    const pollMs = commitment === 'processed' ? 120 : 400;
+    const effectivePollMs = pollMs ?? (commitment === 'processed' ? 60 : 400);
     const start = Date.now();
     let lastSend = start;
     while (Date.now() - start < timeoutMs) {
@@ -656,13 +726,13 @@ export class SolanaRpc {
       const v = value[0];
       if (v) {
         if (v.err) throw new TxFailedError(sig, v.err);
-        if (v.confirmationStatus && ok.has(v.confirmationStatus)) return sig || signature;
+        if (v.confirmationStatus && ok.has(v.confirmationStatus)) return sig || signed.signature;
       }
       if (Date.now() - lastSend >= 2000) {
         lastSend = Date.now();
-        this.sendTransaction(b64, { skipPreflight: true }).catch(() => {});
+        this.sendTransaction(signed.b64, { skipPreflight: true }).catch(() => {});
       }
-      await sleep(pollMs);
+      await sleep(effectivePollMs);
     }
     throw new TxTimeoutError(sig);
   }
@@ -689,6 +759,39 @@ export class SolanaRpc {
     }
     throw new TxTimeoutError(signatures.join(','));
   }
+}
+
+/**
+ * Submit a base64 legacy-tx bundle to Jito block engines in parallel (up to 3 URLs).
+ * Returns true iff at least one endpoint returned HTTP 200 without a JSON-RPC error.
+ */
+export async function sendJitoBundle(jitoBundleUrls, b64Txs, { timeoutMs = 1500 } = {}) {
+  const urls = (Array.isArray(jitoBundleUrls) ? jitoBundleUrls : []).slice(0, 3);
+  if (urls.length === 0) return false;
+  const payload = JSON.stringify({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'sendBundle',
+    params: [b64Txs, { encoding: 'base64' }],
+  });
+  const results = await Promise.allSettled(urls.map(async (url) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: payload,
+        signal: controller.signal,
+      });
+      if (res.status !== 200) return false;
+      const json = await res.json();
+      return !json.error;
+    } finally {
+      clearTimeout(timer);
+    }
+  }));
+  return results.some((r) => r.status === 'fulfilled' && r.value === true);
 }
 
 // ---------------------------------------------------------------------------

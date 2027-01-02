@@ -46,9 +46,13 @@ import {
   OFF_LAST_INSNS,
   OFF_LAST_HALT_FF,
   OFF_INITIALIZED,
+  OFF_WRAM,
   unpackStateBytes,
+  resolveConfig,
+  JITO_TIP_ACCOUNTS,
+  TETRIS_TITLE_FRAME265_SHA256,
 } from '../functions/_lib/solana.js';
-import { packCompactState } from '../docs/gb.js';
+import { packCompactState, GameBoy } from '../docs/gb.js';
 
 import { onRequestGet as statusGet } from '../functions/api/status.js';
 import { onRequestPost as registerWalletPost } from '../functions/api/register-wallet.js';
@@ -66,13 +70,18 @@ import {
   NAME_REQUIRED_ERROR,
   TETRIS_ONLY_ERROR,
   DEAD_TAB_TTL_SEC,
+  prewarmSlotToTitleScreen,
 } from '../functions/_lib/arcade.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const MIGRATION_PATH = path.resolve(HERE, '../migrations/0001_arcade.sql');
+const TETRIS_ROM_BYTES = new Uint8Array(readFileSync(path.resolve(HERE, '../docs/roms/gb_tetris.gb')));
 
 const COMPUTE_BUDGET = 'ComputeBudget111111111111111111111111111111';
 const SYSTEM_PROGRAM = '11111111111111111111111111111111';
+// b58encode(32 zero bytes) emits 33 '1's, which is how parseLegacyWire decodes the system program key.
+const SYSTEM_PROGRAM_PARSED = b58encode(new Uint8Array(32));
+const isSystemProgram = (id) => id === SYSTEM_PROGRAM || id === SYSTEM_PROGRAM_PARSED;
 const BLOCKHASH = b58encode(Uint8Array.from({ length: 32 }, (_, i) => (i * 13 + 7) & 0xff));
 
 const TOKEN_A = 'a'.repeat(64);
@@ -337,6 +346,10 @@ class MockSolanaRpc {
     this.sigFetchCount = 0;
     this.txVersionSeen = [];
     this.rejectTxVersion1 = false;
+    this.realRom = null;
+    this.jitoCalls = [];
+    this.jitoHttpStatus = 200;
+    this.blockhashCalls = 0;
   }
 
   addRomAccount(pubkey) {
@@ -487,6 +500,13 @@ class MockSolanaRpc {
       this.failNextSend = null;
       throw new MockRpcError(f.code ?? -32002, f.message ?? 'Transaction simulation failed', f.data ?? null);
     }
+    const tx = await this._executeTxB64(b64);
+    this.sentTxs.push(tx);
+    this.sendCalls.push({ opts: { ...(opts || {}) }, signature: tx.signature });
+    return tx.signature;
+  }
+
+  async _executeTxB64(b64) {
     const wire = fromBase64(b64);
     const parsed = parseLegacyWire(wire);
     const feePayer = parsed.accountKeys[0];
@@ -501,6 +521,29 @@ class MockSolanaRpc {
 
     for (const ix of parsed.instructions) {
       if (ix.programId === COMPUTE_BUDGET) continue;
+      if (isSystemProgram(ix.programId)) {
+        if (ix.data.length < 12 || readU32LE(ix.data, 0) !== 2) {
+          throw new MockRpcError(-32002, 'unsupported system instruction');
+        }
+        if (ix.keys.length !== 2 || !ix.keys[0].isSigner || !ix.keys[1].isWritable) {
+          throw new MockRpcError(-32002, 'bad system transfer accounts');
+        }
+        let lamports = 0n;
+        for (let b = 0; b < 8; b++) lamports |= BigInt(ix.data[4 + b]) << BigInt(8 * b);
+        const amount = Number(lamports);
+        const fromAcct = this.accounts.get(ix.keys[0].pubkey);
+        if (!fromAcct || fromAcct.lamports < amount) {
+          throw new MockRpcError(-32002, 'insufficient lamports for transfer');
+        }
+        let toAcct = this.accounts.get(ix.keys[1].pubkey);
+        if (!toAcct) {
+          toAcct = { owner: SYSTEM_PROGRAM, lamports: 0, data: new Uint8Array(0) };
+          this.accounts.set(ix.keys[1].pubkey, toAcct);
+        }
+        fromAcct.lamports -= amount;
+        toAcct.lamports += amount;
+        continue;
+      }
       if (ix.programId !== this.programId) throw new MockRpcError(-32002, `unsupported program ${ix.programId}`);
       if (ix.keys.length !== 3) throw new MockRpcError(-32002, `expected 3 accounts, got ${ix.keys.length}`);
       const romPk = ix.keys[0].pubkey;
@@ -526,12 +569,22 @@ class MockSolanaRpc {
           throw new MockRpcError(-32002, 'state account owner/size mismatch');
         }
         const compactAcct = acct.data.length === COMPACT_STATE_SIZE;
-        const full = new Uint8Array(STATE_SIZE);
-        full.set(new TextEncoder().encode('GBDMG001'), 0);
-        full[OFF_INITIALIZED] = 1;
-        full.set(b58decode(romPk), OFF_ROM_PUBKEY);
-        full.set(b58decode(this.sponsorPubkey), 112); // OFF_AUTH_16
-        acct.data = compactAcct ? packCompactState(full, COMPACT_STATE_SIZE) : full;
+        if (this.realRom) {
+          const gb = new GameBoy(this.realRom, {
+            romPubkey: b58decode(romPk),
+            authPubkey: b58decode(this.sponsorPubkey),
+          });
+          const rc = gb.init();
+          if (rc !== 0) throw new MockRpcError(-32002, `gameboy init failed (${rc})`);
+          acct.data = compactAcct ? packCompactState(gb.state, COMPACT_STATE_SIZE) : gb.state.slice();
+        } else {
+          const full = new Uint8Array(STATE_SIZE);
+          full.set(new TextEncoder().encode('GBDMG001'), 0);
+          full[OFF_INITIALIZED] = 1;
+          full.set(b58decode(romPk), OFF_ROM_PUBKEY);
+          full.set(b58decode(this.sponsorPubkey), 112); // OFF_AUTH_16
+          acct.data = compactAcct ? packCompactState(full, COMPACT_STATE_SIZE) : full;
+        }
       } else if (op === 0x02) {
         if (ix.data.length !== 5) throw new MockRpcError(-32002, 'bad StepFrame data length');
         const acct = this.accounts.get(statePk);
@@ -550,13 +603,30 @@ class MockSolanaRpc {
         const joypadMask = ix.data[1];
         const maxInsns = ix.data[2] | (ix.data[3] << 8);
         const renderPpu = ix.data[4];
-        const dv = new DataView(full.buffer, full.byteOffset, full.byteLength);
-        const frame = Number(dv.getBigUint64(OFF_FRAME_COUNT, true)) + 1;
-        dv.setBigUint64(OFF_FRAME_COUNT, BigInt(frame), true);
-        if (this.onStep) {
-          this.onStep({ state: full, statePubkey: statePk, rom: romPk, joypadMask, maxInsns, renderPpu, frame });
+        if (this.realRom) {
+          const gb = new GameBoy(this.realRom, {
+            romPubkey: b58decode(romPk),
+            authPubkey: b58decode(this.sponsorPubkey),
+          });
+          gb.state = full;
+          gb.view = new DataView(full.buffer, full.byteOffset, full.byteLength);
+          const rc = gb.stepFrame(joypadMask, maxInsns, renderPpu);
+          if (rc !== 0 && rc !== 1) throw new MockRpcError(-32002, `gameboy stepFrame failed (${rc})`);
+          const dv = new DataView(full.buffer, full.byteOffset, full.byteLength);
+          const frame = Number(dv.getBigUint64(OFF_FRAME_COUNT, true));
+          if (this.onStep) {
+            this.onStep({ state: full, statePubkey: statePk, rom: romPk, joypadMask, maxInsns, renderPpu, frame });
+          }
+          if (compactAcct) acct.data = packCompactState(full, COMPACT_STATE_SIZE);
+        } else {
+          const dv = new DataView(full.buffer, full.byteOffset, full.byteLength);
+          const frame = Number(dv.getBigUint64(OFF_FRAME_COUNT, true)) + 1;
+          dv.setBigUint64(OFF_FRAME_COUNT, BigInt(frame), true);
+          if (this.onStep) {
+            this.onStep({ state: full, statePubkey: statePk, rom: romPk, joypadMask, maxInsns, renderPpu, frame });
+          }
+          if (compactAcct) acct.data = packCompactState(full, COMPACT_STATE_SIZE);
         }
-        if (compactAcct) acct.data = packCompactState(full, COMPACT_STATE_SIZE);
       } else {
         throw new MockRpcError(-32002, `bad instruction opcode ${op}`);
       }
@@ -577,14 +647,42 @@ class MockSolanaRpc {
       blockTime: Math.floor(Date.now() / 1000),
       accountKeyFormat: 'strings',
     });
-    this.sentTxs.push({ signature, record, ...parsed });
-    this.sendCalls.push({ opts: { ...(opts || {}) }, signature });
-    return signature;
+    return { signature, record, ...parsed };
+  }
+
+  async handleJitoFetch(url, body) {
+    this.jitoCalls.push({ url, body });
+    if (this.jitoHttpStatus !== 200) {
+      return new Response('jito unavailable', { status: this.jitoHttpStatus });
+    }
+    if (this.jitoDropAcceptedBundle) {
+      return new Response(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: 'dropped-bundle-id' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    try {
+      const result = await this.handle('sendBundle', body.params || []);
+      return new Response(JSON.stringify({ jsonrpc: '2.0', id: body.id, result }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    } catch (err) {
+      if (err instanceof MockRpcError) {
+        return new Response(JSON.stringify({
+          jsonrpc: '2.0',
+          id: body.id,
+          error: { code: err.rpcCode, message: err.message, data: err.rpcData },
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      throw err;
+    }
   }
 
   async handle(method, params) {
     switch (method) {
       case 'getLatestBlockhash':
+        this.blockhashCalls++;
         return { value: { blockhash: BLOCKHASH, lastValidBlockHeight: 999_999 } };
       case 'getMinimumBalanceForRentExemption':
         return 158_000_000;
@@ -619,6 +717,15 @@ class MockSolanaRpc {
       }
       case 'sendTransaction':
         return this.handleSendTransaction(params[0], params[1]);
+      case 'sendBundle': {
+        const b64Txs = params[0];
+        if (!Array.isArray(b64Txs) || b64Txs.length === 0) {
+          throw new MockRpcError(-32602, 'sendBundle requires a non-empty tx array');
+        }
+        const txs = [];
+        for (const b64 of b64Txs) txs.push(await this._executeTxB64(b64));
+        return { bundleId: `bundle-${txs.length}` };
+      }
       case 'getSignatureStatuses':
         return {
           value: params[0].map((sig) => {
@@ -639,9 +746,12 @@ class MockSolanaRpc {
 }
 
 let ACTIVE_MOCK = null;
-globalThis.fetch = async (_url, init) => {
+globalThis.fetch = async (url, init) => {
   if (!ACTIVE_MOCK) throw new Error('No active mock RPC');
   const body = JSON.parse(init.body);
+  if (body && body.method === 'sendBundle') {
+    return ACTIVE_MOCK.handleJitoFetch(String(url), body);
+  }
   try {
     const result = await ACTIVE_MOCK.handle(body.method, body.params || []);
     return new Response(JSON.stringify({ jsonrpc: '2.0', id: body.id, result }), {
@@ -690,7 +800,7 @@ function slotPubkeyFor(i) {
   return b58encode(new Uint8Array(crypto.createHash('sha256').update(`pool-slot:${i}`).digest()));
 }
 
-function freshEnv({ poolSize = 5, ipSalt = 'test-salt', withSecret = true, stateSize = COMPACT_STATE_SIZE } = {}) {
+function freshEnv({ poolSize = 5, ipSalt = 'test-salt', withSecret = true, stateSize = COMPACT_STATE_SIZE, realGameBoy = false } = {}) {
   const sqlite = new DatabaseSync(':memory:');
   sqlite.exec(readFileSync(MIGRATION_PATH, 'utf8'));
   const db = new D1Database(sqlite);
@@ -706,6 +816,7 @@ function freshEnv({ poolSize = 5, ipSalt = 'test-salt', withSecret = true, state
   });
   mock.addRomAccount(TETRIS_ROM_PUBKEY);
   mock.addRomAccount(DEFAULT_SIGNER_ROM_PUBKEY);
+  if (realGameBoy) mock.realRom = TETRIS_ROM_BYTES;
   const env = {
     DB: db,
     SOLANA_RPC_URL: 'https://mock.rpc.local',
@@ -713,13 +824,14 @@ function freshEnv({ poolSize = 5, ipSalt = 'test-salt', withSecret = true, state
     SIGNER_ROM_PUBKEY: DEFAULT_SIGNER_ROM_PUBKEY,
     TETRIS_ROM_PUBKEY,
     IP_HASH_SALT: ipSalt,
+    DISABLE_PREWARM: '1',
   };
   if (withSecret) env.SPONSOR_SECRET_KEY = sponsorSecret;
   ACTIVE_MOCK = mock;
   return { sqlite, db, mock, env };
 }
 
-function makeCtx(env, { method = 'GET', path = '/', token = null, ip = IP_A, body, rawBody } = {}) {
+function makeCtx(env, { method = 'GET', path = '/', token = null, ip = IP_A, body, rawBody, waitUntil = null } = {}) {
   const headers = {};
   if (token) headers.authorization = `Bearer ${token}`;
   if (ip) headers['cf-connecting-ip'] = ip;
@@ -735,7 +847,9 @@ function makeCtx(env, { method = 'GET', path = '/', token = null, ip = IP_A, bod
     request: new Request(`https://arcade.test${path}`, init),
     env,
     params: {},
-    waitUntil() {},
+    waitUntil(promise) {
+      if (typeof waitUntil === 'function') waitUntil(promise);
+    },
     next() {},
   };
 }
@@ -846,11 +960,11 @@ await section('1. status + auth', async () => {
   eq(r.json?.arcadeEnabled, true, 'arcadeEnabled=true');
   eq(r.json?.sponsorPubkey, sponsorKp.pubkey, 'sponsorPubkey derived from SPONSOR_SECRET_KEY');
   eq(r.json?.lamportsPerCredit, 5000, 'lamportsPerCredit=5000');
-  eq(r.json?.freeMaxTxs, 180, 'freeMaxTxs=180');
+  eq(r.json?.freeMaxTxs, 360, 'freeMaxTxs=360');
   eq(r.json?.poolTotal, 5, 'poolTotal=5');
   eq(r.json?.poolAvailable, 5, 'poolAvailable=5');
   eq(r.json?.player?.freeState, 0, 'new visitor freeState=0');
-  eq(r.json?.player?.freeTxsLeft, 180, 'new visitor freeTxsLeft=180');
+  eq(r.json?.player?.freeTxsLeft, 360, 'new visitor freeTxsLeft=360');
   eq(r.json?.player?.txCredits, 0, 'new visitor txCredits=0');
   eq(r.json?.player?.canPlay, true, 'new visitor canPlay=true');
   eq(r.json?.player?.senderWallet, null, 'new visitor senderWallet=null');
@@ -943,7 +1057,7 @@ await section('2. free boot claims slot 0 (name required, Tetris-only)', async (
   eq(parsed.romPubkey, TETRIS_ROM_PUBKEY, 'boot StateAcct pins TETRIS_ROM_PUBKEY at offset 80');
 
   eq(r.json?.player?.freeState, 1, 'boot player.freeState=1');
-  eq(r.json?.player?.freeTxsLeft, 179, 'boot player.freeTxsLeft=179');
+  eq(r.json?.player?.freeTxsLeft, 359, 'boot player.freeTxsLeft=359');
   eq(r.json?.player?.activeSlotPubkey, SLOT0, 'boot player.activeSlotPubkey=slot0');
   eq(r.json?.player?.canPlay, true, 'boot player.canPlay=true');
   eq(r.json?.player?.txCredits, 0, 'boot did not consume credits');
@@ -1054,7 +1168,7 @@ await section('4. tetris steps, BCD score, leaderboard, free-run game over', asy
   eq(r1.json?.player?.bestScore, 0, 'decoy score not recorded before in_game_seen');
   eq(r1.json?.player?.bestTxSig, null, 'decoy bestTxSig stays null');
   eq(r1.json?.player?.freeState, 1, 'decoy freeState stays 1');
-  eq(r1.json?.player?.freeTxsLeft, 178, 'step 4a freeTxsLeft=178');
+  eq(r1.json?.player?.freeTxsLeft, 358, 'step 4a freeTxsLeft=358');
 
   const tx1 = mainMock.sentTxs[mainMock.sentTxs.length - 1];
   eq(tx1.instructions.length, 2, 'single-frame step tx has 2 instructions (CU + StepFrame)');
@@ -1652,7 +1766,7 @@ await section('7. 5-cabinet pool, no idle unlock, release, free ceiling', async 
   }));
   eq(reuse.status, 200, 'repeat boot reuses own slot -> 200');
   eq(reuse.json?.slotPubkey, slotPubkeyFor(0), 'repeat boot reuses slot 0');
-  eq(reuse.json?.player?.freeTxsLeft, 178, 'repeat boot burns second free tx -> 178 left');
+  eq(reuse.json?.player?.freeTxsLeft, 358, 'repeat boot burns second free tx -> 358 left');
   eq(dbSlot(E.sqlite, 0).cart_id, 'tetris', 'reused slot keeps cart_id=tetris');
 
   // Tetris-only: clear-signing cartridges rejected before allowance/slot mutations.
@@ -1664,18 +1778,18 @@ await section('7. 5-cabinet pool, no idle unlock, release, free ceiling', async 
   eq(dbPlayer(E.sqlite, tokens[0]).free_txs_used, 2, 'rejected v2_pq boot consumes no free tx');
   eq(dbSlot(E.sqlite, 0).leased_by, sha256Hex(tokens[0]), 'rejected v2_pq boot keeps slot0 lease');
 
-  // Free tx ceiling: 179 used -> boot uses #180 -> next boot is 402 and freeState=2.
+  // Free tx ceiling: 359 used -> boot uses #360 -> next boot is 402 and freeState=2.
   const hash0 = sha256Hex(tokens[0]);
-  E.sqlite.prepare('UPDATE players SET free_txs_used = 179 WHERE token_hash = ?').run(hash0);
+  E.sqlite.prepare('UPDATE players SET free_txs_used = 359 WHERE token_hash = ?').run(hash0);
   const lastFree = await call(bootPost, makeCtx(E.env, {
     method: 'POST', path: '/api/boot', token: tokens[0], ip: '198.51.100.1', body: { cartId: 'tetris' },
   }));
-  eq(lastFree.status, 200, 'boot at free_txs_used=179 -> 200 (tx #180)');
-  eq(dbPlayer(E.sqlite, tokens[0]).free_txs_used, 180, 'free_txs_used=180');
+  eq(lastFree.status, 200, 'boot at free_txs_used=359 -> 200 (tx #360)');
+  eq(dbPlayer(E.sqlite, tokens[0]).free_txs_used, 360, 'free_txs_used=360');
   const overFree = await call(bootPost, makeCtx(E.env, {
     method: 'POST', path: '/api/boot', token: tokens[0], ip: '198.51.100.1', body: { cartId: 'tetris' },
   }));
-  eq(overFree.status, 402, 'boot beyond 180 free txs -> 402');
+  eq(overFree.status, 402, 'boot beyond 360 free txs -> 402');
   eq(overFree.json?.code, 'NEED_TOPUP', 'free ceiling code=NEED_TOPUP');
   eq(overFree.json?.error, FREE_ATTEMPT_OVER_ERROR, 'free ceiling exact message');
   eq(dbPlayer(E.sqlite, tokens[0]).free_state, 2, 'free ceiling sets free_state=2');
@@ -1688,13 +1802,13 @@ await section('7. 5-cabinet pool, no idle unlock, release, free ceiling', async 
   }));
   eq(step1.status, 200, 'free step 1 tx -> 200');
   eq(dbPlayer(E.sqlite, tokens[1]).free_txs_used, 2, 'free_txs_used=2 after 1 boot + 1 step');
-  E.sqlite.prepare('UPDATE players SET free_txs_used = 179 WHERE token_hash = ?').run(hash1);
+  E.sqlite.prepare('UPDATE players SET free_txs_used = 359 WHERE token_hash = ?').run(hash1);
   const oneMore = await call(stepPost, makeCtx(E.env, {
     method: 'POST', path: '/api/step', token: tokens[1], ip: '198.51.100.2',
     body: { slotPubkey: slotPubkeyFor(1), frames: [{ maxInsns: 1000 }] },
   }));
-  eq(oneMore.status, 200, 'step fits remaining free tx (#180) -> 200');
-  eq(dbPlayer(E.sqlite, tokens[1]).free_txs_used, 180, 'free_txs_used=180');
+  eq(oneMore.status, 200, 'step fits remaining free tx (#360) -> 200');
+  eq(dbPlayer(E.sqlite, tokens[1]).free_txs_used, 360, 'free_txs_used=360');
   const noneLeft = await call(stepPost, makeCtx(E.env, {
     method: 'POST', path: '/api/step', token: tokens[1], ip: '198.51.100.2',
     body: { slotPubkey: slotPubkeyFor(1), frames: [{ maxInsns: 1000 }] },
@@ -1730,7 +1844,7 @@ await section('7. 5-cabinet pool, no idle unlock, release, free ceiling', async 
     method: 'POST', path: '/api/boot', token: tokens[0], ip: '198.51.100.1', body: { cartId: 'tetris' },
   }));
   eq(retryFree.status, 200, 'retry after failed free boot -> 200');
-  eq(retryFree.json?.player?.freeTxsLeft, 179, 'retry free boot burns exactly 1 tx');
+  eq(retryFree.json?.player?.freeTxsLeft, 359, 'retry free boot burns exactly 1 tx');
 });
 
 // ===========================================================================
@@ -1956,7 +2070,19 @@ await section('10. multi-RPC failover + v1 tx + release + paid Game Over', async
   }, () => rpcFail.getBalance('pk'));
   eq(bal, 77, 'failover HTTP 429 + 503 -> third RPC result');
   deepEq(calls429, ['https://a.test', 'https://b.test', 'https://c.test'], 'failover tries RPC URLs in order');
+  eq(rpcFail.lastWinningUrl, 'https://c.test', 'lastWinningUrl records the successful RPC');
 
+  // After a failover win, subsequent calls try the winning URL first.
+  const stickyCalls = [];
+  const sticky = await withFetch(async (url, init) => {
+    stickyCalls.push(url);
+    const body = JSON.parse(init.body);
+    return jsonRpcResponse(body, { result: 'sticky' });
+  }, () => rpcFail.call('getSlot'));
+  eq(sticky, 'sticky', 'sticky lastWinningUrl call success');
+  deepEq(stickyCalls, ['https://c.test'], 'lastWinningUrl is tried first on subsequent calls');
+
+  rpcFail.lastWinningUrl = null;
   const callsNet = [];
   const slotRes = await withFetch(async (url, init) => {
     callsNet.push(url);
@@ -1968,6 +2094,7 @@ await section('10. multi-RPC failover + v1 tx + release + paid Game Over', async
   eq(slotRes, 1234, 'failover network error + -32005 -> third RPC result');
   deepEq(callsNet, ['https://a.test', 'https://b.test', 'https://c.test'], 'network/rate-limit failover order');
 
+  rpcFail.lastWinningUrl = null;
   const callsMsg = [];
   const msgRes = await withFetch(async (url, init) => {
     callsMsg.push(url);
@@ -1977,6 +2104,8 @@ await section('10. multi-RPC failover + v1 tx + release + paid Game Over', async
   }, () => rpcFail.call('getSlot'));
   eq(msgRes, 'ok', 'failover on JSON-RPC "too many requests" message');
   deepEq(callsMsg, ['https://a.test', 'https://b.test'], 'message-rate-limit failover stops at first success');
+
+  rpcFail.lastWinningUrl = null;
 
   const callsTimeout = [];
   const rpcTimeout = new SolanaRpc('https://a.test,https://b.test', { timeoutMs: 25, maxRetries: 0 });
@@ -1994,6 +2123,7 @@ await section('10. multi-RPC failover + v1 tx + release + paid Game Over', async
   deepEq(callsTimeout, ['https://a.test', 'https://b.test'], 'timeout failover order');
 
   // Deterministic simulation failure (-32002) must NOT fail over to other endpoints.
+  rpcFail.lastWinningUrl = null;
   const callsDet = [];
   let detErr = null;
   try {
@@ -2009,6 +2139,7 @@ await section('10. multi-RPC failover + v1 tx + release + paid Game Over', async
   deepEq(callsDet, ['https://a.test'], '-32002 does not fail over across RPCs');
 
   // Non-429/5xx HTTP error also does not fail over.
+  rpcFail.lastWinningUrl = null;
   const calls400 = [];
   let httpErr = null;
   try {
@@ -2168,7 +2299,7 @@ await section('10. multi-RPC failover + v1 tx + release + paid Game Over', async
   })));
   eq(nameUpdate.status, 200, 'boot with updated displayName -> 200');
   eq(nameUpdate.json?.player?.displayName, 'Beta', 'boot sanitizes and updates displayName -> Beta');
-  eq(nameUpdate.json?.player?.freeTxsLeft, 178, 'name update boot consumes 1 free tx -> 178');
+  eq(nameUpdate.json?.player?.freeTxsLeft, 358, 'name update boot consumes 1 free tx -> 358');
 
   const nameBlank = await withFetch(liveFetch, () => call(bootPost, makeCtx(ER.env, {
     method: 'POST', path: '/api/boot', token: tokenName, ip: IP_C, body: { displayName: '\u0000\u0007' },
@@ -2296,7 +2427,7 @@ await section('11. fast-forward boot charge + fallback', async () => {
   deepEq(freeBoot.json?.bootSignatures, [A.mock.sentTxs[0].signature, A.mock.sentTxs[1].signature], '11a bootSignatures = [sig1, sig2]');
   eq(freeBoot.json?.signature, A.mock.sentTxs[1].signature, '11a response signature = Tx #2');
   eq(parseStateAccount(fromBase64(freeBoot.json?.stateBase64 || '')).frameCount, 7, '11a free boot advances 7 frames');
-  eq(freeBoot.json?.player?.freeTxsLeft, 179, '11a freeTxsLeft=179 (only 1 free tx burned)');
+  eq(freeBoot.json?.player?.freeTxsLeft, 359, '11a freeTxsLeft=359 (only 1 free tx burned)');
   const freeRow = dbPlayer(A.sqlite, tokenFree);
   eq(freeRow.free_state, 1, '11a freeState=1');
   eq(freeRow.free_txs_used, 1, '11a 7 frames cost exactly 1 free tx');
@@ -2442,6 +2573,398 @@ await section('12. human-legible copy hygiene', async () => {
       check(!text.includes(phrase), `${path.relative(functionsDir, file)} has no "${phrase}"`);
     }
   }
+});
+
+// ===========================================================================
+// 13. Multi-batch /api/step (body.batches) + Jito atomic bundle fast-path
+// ===========================================================================
+await section('13. multi-batch step + Jito bundle', async () => {
+  // JITO_BUNDLE_URL config parsing.
+  const jitoCfg = resolveConfig({ JITO_BUNDLE_URL: ' https://j1.test , https://j2.test ,, ' });
+  deepEq(jitoCfg.jitoBundleUrls, ['https://j1.test', 'https://j2.test'], 'resolveConfig parses comma-separated JITO_BUNDLE_URL');
+  deepEq(resolveConfig({}).jitoBundleUrls, [], 'resolveConfig jitoBundleUrls=[] when unset');
+
+  const mkFrames = (n, maxInsns = 17000) => Array.from({ length: n }, () => ({ joypadMask: 0, maxInsns, renderPpu: 0 }));
+  const MB = freshEnv({ poolSize: 2 });
+  MB.env.SOLANA_RPC_URL = 'https://mock-multibatch.rpc.local';
+  MB.mock.onStep = () => {};
+  const tokenMB = 'm'.repeat(64);
+  const mbSlot = slotPubkeyFor(0);
+  const mbBoot = await call(bootPost, makeCtx(MB.env, {
+    method: 'POST', path: '/api/boot', token: tokenMB, ip: IP_A, body: { displayName: 'multi' },
+  }));
+  eq(mbBoot.status, 200, '13 boot for multi-batch -> 200');
+  eq(mbBoot.json?.slotPubkey, mbSlot, '13 boot claims slot0');
+  const frameAfterBootMB = parseStateAccount(fromBase64(mbBoot.json?.stateBase64 || '')).frameCount;
+
+  // 13a. 3 sub-batches x 7 frames = 21 frames: 3 credits, 3 sequential txs with unique CU nonces.
+  MB.mock.blockhashCalls = 0;
+  const sentBeforeMB = MB.mock.sentTxs.length;
+  const mb1 = await call(stepPost, makeCtx(MB.env, {
+    method: 'POST', path: '/api/step', token: tokenMB, ip: IP_A,
+    body: { slotPubkey: mbSlot, batches: [mkFrames(7), mkFrames(7), mkFrames(7)] },
+  }));
+  eq(mb1.status, 200, '13a 3-sub-batch step -> 200');
+  eq(mb1.json?.ok, true, '13a ok=true');
+  eq(mb1.json?.signatures?.length, 3, '13a signatures.length=3');
+  eq(mb1.json?.framesCommitted, 21, '13a framesCommitted=21');
+  eq(mb1.json?.signature, mb1.json?.signatures?.[2], '13a signature = signatures[2]');
+  eq(mb1.json?.player?.freeTxsLeft, 356, '13a 3 sub-batches charge 3 free txs -> 356 left');
+  eq(dbPlayer(MB.sqlite, tokenMB).free_txs_used, 4, '13a db free_txs_used = boot 1 + 3 batches');
+  eq(parseStateAccount(fromBase64(mb1.json?.stateBase64 || '')).frameCount, frameAfterBootMB + 21, '13a state advanced 21 frames');
+  const mbTxs = MB.mock.sentTxs.slice(sentBeforeMB);
+  eq(mbTxs.length, 3, '13a sends exactly 3 sequential txs');
+  deepEq(mb1.json?.signatures, mbTxs.map((t) => t.signature), '13a signatures match sent txs');
+  eq(MB.mock.blockhashCalls, 1, '13a blockhash fetched once and cached across 3 sequential txs');
+  deepEq(mbTxs.map((t) => t.recentBlockhash), [BLOCKHASH, BLOCKHASH, BLOCKHASH], '13a all 3 txs share cached blockhash');
+  const mbCuLimits = mbTxs.map((t) => readU32LE(t.instructions[0].data, 1));
+  eq(new Set(mbCuLimits).size, 3, '13a 3 txs carry 3 distinct CU limit nonces');
+  for (const [i, limit] of mbCuLimits.entries()) {
+    check(limit <= 1_400_000 - 1 && limit >= 1_400_000 - 32768, `13a tx ${i} unique cuLimit=${limit} in nonce range`);
+    eq(mbTxs[i].instructions.length, 8, `13a tx ${i} = CU + 7 StepFrames`);
+  }
+  const mbSendOpts = MB.mock.sendCalls.slice(-3).map((c) => c.opts);
+  check(mbSendOpts.every((o) => o.skipPreflight === true && o.preflightCommitment === 'processed'), '13a multi-batch uses skipPreflight + processed preflightCommitment');
+
+  // 13b. Partial-allowance clamp: 2 credits left, 4 sub-batches sent -> executes only first 2.
+  MB.sqlite.prepare('UPDATE players SET tx_credits = 2, free_state = 2, free_txs_used = 0 WHERE token_hash = ?').run(sha256Hex(tokenMB));
+  const sentBeforeClamp = MB.mock.sentTxs.length;
+  const frameBeforeClamp = parseStateAccount(fromBase64(mb1.json?.stateBase64 || '')).frameCount;
+  const mb2 = await call(stepPost, makeCtx(MB.env, {
+    method: 'POST', path: '/api/step', token: tokenMB, ip: IP_A,
+    body: { slotPubkey: mbSlot, batches: [mkFrames(2), mkFrames(2), mkFrames(2), mkFrames(2)] },
+  }));
+  eq(mb2.status, 200, '13b partial-allowance clamp step -> 200');
+  eq(mb2.json?.signatures?.length, 2, '13b clamps 4 batches to 2 affordable txs');
+  eq(mb2.json?.framesCommitted, 4, '13b framesCommitted = first 2 batches x 2 frames');
+  eq(mb2.json?.player?.txCredits, 0, '13b spends the 2 remaining credits');
+  eq(MB.mock.sentTxs.length - sentBeforeClamp, 2, '13b sends only 2 txs');
+  eq(parseStateAccount(fromBase64(mb2.json?.stateBase64 || '')).frameCount, frameBeforeClamp + 4, '13b state advanced 4 frames');
+  eq(mb2.json?.signature, mb2.json?.signatures?.[1], '13b signature = signatures[1]');
+
+  // 13b-mixed. Mixed-bucket clamp: tx_credits=2 AND free_state=1 (free_txs_used=357 -> 3 free left) sending 5 batches
+  // clamps to active bucket (2 credits first, then 3 free txs on next step) without false 402 or forfeiting free txs.
+  MB.sqlite.prepare('UPDATE players SET tx_credits = 2, free_state = 1, free_txs_used = 357 WHERE token_hash = ?').run(sha256Hex(tokenMB));
+  const mbMix1 = await call(stepPost, makeCtx(MB.env, {
+    method: 'POST', path: '/api/step', token: tokenMB, ip: IP_A,
+    body: { slotPubkey: mbSlot, batches: [mkFrames(1), mkFrames(1), mkFrames(1), mkFrames(1), mkFrames(1)] },
+  }));
+  eq(mbMix1.status, 200, '13b-mixed drains 2 paid credits first -> 200');
+  eq(mbMix1.json?.signatures?.length, 2, '13b-mixed clamps 5 batches to 2 paid credits');
+  eq(mbMix1.json?.player?.txCredits, 0, '13b-mixed paid credits now 0');
+  eq(mbMix1.json?.player?.freeState, 1, '13b-mixed preserves active free_state=1');
+  eq(mbMix1.json?.player?.freeTxsLeft, 3, '13b-mixed preserves all 3 remaining free txs');
+  const mbMix2 = await call(stepPost, makeCtx(MB.env, {
+    method: 'POST', path: '/api/step', token: tokenMB, ip: IP_A,
+    body: { slotPubkey: mbSlot, batches: [mkFrames(1), mkFrames(1), mkFrames(1), mkFrames(1), mkFrames(1)] },
+  }));
+  eq(mbMix2.status, 200, '13b-mixed next step drains 3 remaining free txs -> 200');
+  eq(mbMix2.json?.signatures?.length, 3, '13b-mixed clamps 5 batches to 3 remaining free txs');
+  eq(mbMix2.json?.player?.freeTxsLeft, 0, '13b-mixed freeTxsLeft now 0');
+
+  // 13c. Mid-batch failure: 3 batches charged, #3 fails -> 1 credit refunded, 2 confirmed sigs returned.
+  MB.sqlite.prepare('UPDATE players SET tx_credits = 5, free_state = 2 WHERE token_hash = ?').run(sha256Hex(tokenMB));
+  const attemptsBeforeFail = MB.mock.sendAttempts;
+  const sentBeforeFail = MB.mock.sentTxs.length;
+  const frameBeforeFail = parseStateAccount(fromBase64(mbMix2.json?.stateBase64 || '')).frameCount;
+  MB.mock.onSend = ({ attempt }) => {
+    if (attempt === attemptsBeforeFail + 3) {
+      MB.mock.failNextSend = { code: -32002, message: 'Transaction simulation failed: Program failed to complete' };
+    }
+  };
+  const mb3 = await call(stepPost, makeCtx(MB.env, {
+    method: 'POST', path: '/api/step', token: tokenMB, ip: IP_A,
+    body: { slotPubkey: mbSlot, batches: [mkFrames(2), mkFrames(2), mkFrames(2)] },
+  }));
+  MB.mock.onSend = null;
+  eq(mb3.status, 200, '13c mid-batch failure with partial confirms -> 200');
+  eq(mb3.json?.ok, true, '13c ok=true');
+  eq(mb3.json?.signatures?.length, 2, '13c returns the 2 confirmed signatures');
+  eq(mb3.json?.framesCommitted, 4, '13c framesCommitted only confirmed frames');
+  eq(mb3.json?.player?.txCredits, 3, '13c 5 credits - 3 charged + 1 refunded = 3');
+  eq(dbPlayer(MB.sqlite, tokenMB).tx_credits, 3, '13c db tx_credits=3 after partial refund');
+  eq(MB.mock.sentTxs.length - sentBeforeFail, 2, '13c only 2 txs landed');
+  eq(MB.mock.sendAttempts - attemptsBeforeFail, 3, '13c third sub-batch attempted and failed once');
+  eq(parseStateAccount(fromBase64(mb3.json?.stateBase64 || '')).frameCount, frameBeforeFail + 4, '13c state reflects confirmed 4 frames');
+  deepEq(mb3.json?.signatures, MB.mock.sentTxs.slice(sentBeforeFail).map((t) => t.signature), '13c signatures match confirmed txs');
+
+  // 13d. Jito atomic bundle fast-path: 4 sub-batches submitted via sendBundle with 1,000-lamport tip on last tx.
+  const J = freshEnv({ poolSize: 1 });
+  J.env.SOLANA_RPC_URL = 'https://mock-jito.rpc.local';
+  J.env.JITO_BUNDLE_URL = 'https://jito.mock.local';
+  J.mock.onStep = () => {};
+  const tokenJ = 'n'.repeat(64);
+  const jSlot = slotPubkeyFor(0);
+  const jBoot = await call(bootPost, makeCtx(J.env, {
+    method: 'POST', path: '/api/boot', token: tokenJ, ip: IP_A, body: { displayName: 'jito' },
+  }));
+  eq(jBoot.status, 200, '13d Jito env boot -> 200');
+  const jFrameAfterBoot = parseStateAccount(fromBase64(jBoot.json?.stateBase64 || '')).frameCount;
+  const jSentBefore = J.mock.sentTxs.length;
+  const jAttemptsBefore = J.mock.sendAttempts;
+  const jJitoBefore = J.mock.jitoCalls.length;
+  const jStep = await call(stepPost, makeCtx(J.env, {
+    method: 'POST', path: '/api/step', token: tokenJ, ip: IP_A,
+    body: { slotPubkey: jSlot, batches: [mkFrames(2), mkFrames(2), mkFrames(2), mkFrames(2)] },
+  }));
+  eq(jStep.status, 200, '13d Jito bundle step -> 200');
+  eq(jStep.json?.signatures?.length, 4, '13d returns 4 bundle signatures');
+  eq(jStep.json?.framesCommitted, 8, '13d framesCommitted=8');
+  eq(J.mock.jitoCalls.length - jJitoBefore, 1, '13d exactly one sendBundle call');
+  const jitoCall = J.mock.jitoCalls[J.mock.jitoCalls.length - 1];
+  eq(jitoCall.url, 'https://jito.mock.local', '13d sendBundle posted to JITO_BUNDLE_URL');
+  eq(jitoCall.body.method, 'sendBundle', '13d JSON-RPC method=sendBundle');
+  eq(jitoCall.body.id, 1, '13d JSON-RPC id=1');
+  deepEq(jitoCall.body.params[1], { encoding: 'base64' }, '13d sendBundle encoding=base64');
+  eq(jitoCall.body.params[0].length, 4, '13d bundle contains 4 base64 txs');
+  eq(J.mock.sendAttempts, jAttemptsBefore, '13d no sendTransaction fallback on Jito success');
+  eq(J.mock.sentTxs.length, jSentBefore, '13d no sendTransaction records on Jito success');
+  eq(parseStateAccount(fromBase64(jStep.json?.stateBase64 || '')).frameCount, jFrameAfterBoot + 8, '13d state advanced 8 frames atomically');
+  const bundledTxs = jitoCall.body.params[0].map((b64) => parseLegacyWire(fromBase64(b64)));
+  const bundledSigs = bundledTxs.map((tx) => b58encode(tx.signatures[0]));
+  deepEq(jStep.json?.signatures, bundledSigs, '13d response signatures match signed bundle txs');
+  const bundledCuLimits = bundledTxs.map((tx) => readU32LE(tx.instructions[0].data, 1));
+  eq(new Set(bundledCuLimits).size, 4, '13d bundle txs carry 4 distinct CU nonces');
+  check(bundledCuLimits.every((v) => v <= 1_400_000 - 1 && v >= 1_400_000 - 32768), '13d bundle cuLimits in unique nonce range');
+  check(bundledTxs.every((tx) => tx.recentBlockhash === BLOCKHASH), '13d bundle txs share cached blockhash');
+  let tipAccount = null;
+  for (let idx = 0; idx < bundledTxs.length; idx++) {
+    const tx = bundledTxs[idx];
+    eq(tx.instructions.length, idx === 3 ? 4 : 3, `13d bundle tx ${idx} instruction count`);
+    eq(tx.instructions[0].programId, COMPUTE_BUDGET, `13d bundle tx ${idx} ix0 = ComputeBudget`);
+    for (let k = 1; k <= 2; k++) {
+      eq(tx.instructions[k].programId, DEFAULT_PROGRAM_ID, `13d bundle tx ${idx} ix${k} = gameboy program`);
+      deepEq([...tx.instructions[k].data], [2, 0, 17000 & 0xff, (17000 >> 8) & 0xff, 0], `13d bundle tx ${idx} ix${k} StepFrame data`);
+    }
+    if (idx === 3) {
+      const tipIx = tx.instructions[3];
+      check(isSystemProgram(tipIx.programId), '13d last tx includes system transfer tip');
+      eq(tipIx.keys[0].pubkey, sponsorKp.pubkey, '13d tip comes from sponsor');
+      tipAccount = tipIx.keys[1].pubkey;
+      check(JITO_TIP_ACCOUNTS.includes(tipAccount), '13d tip destination is a Jito tip account');
+      eq(readU32LE(tipIx.data, 0), 2, '13d tip ix is SystemInstruction::Transfer');
+      let tipLamports = 0n;
+      for (let b = 0; b < 8; b++) tipLamports |= BigInt(tipIx.data[4 + b]) << BigInt(8 * b);
+      check(tipLamports === 1000n, `13d tip is 1,000 lamports (got ${tipLamports})`);
+    } else {
+      check(tx.instructions.every((ix) => !isSystemProgram(ix.programId)), `13d bundle tx ${idx} carries no tip`);
+    }
+  }
+  eq(J.mock.balanceOf(tipAccount), 1000, '13d tip account received 1,000 lamports');
+  eq(jStep.json?.player?.freeTxsLeft, 355, '13d 4 bundle txs charge 4 free txs -> 355 left');
+
+  // 13e. sendBundle HTTP 500 -> automatic sequential SolanaRpc fallback (no tips, 2 txs).
+  J.mock.jitoHttpStatus = 500;
+  const jSentBeforeFb = J.mock.sentTxs.length;
+  const jAttemptsBeforeFb = J.mock.sendAttempts;
+  const jJitoBeforeFb = J.mock.jitoCalls.length;
+  const jFrameBeforeFb = parseStateAccount(fromBase64(jStep.json?.stateBase64 || '')).frameCount;
+  const jFallback = await call(stepPost, makeCtx(J.env, {
+    method: 'POST', path: '/api/step', token: tokenJ, ip: IP_A,
+    body: { slotPubkey: jSlot, batches: [mkFrames(2), mkFrames(2)] },
+  }));
+  J.mock.jitoHttpStatus = 200;
+  eq(jFallback.status, 200, '13e Jito HTTP 500 fallback step -> 200');
+  eq(jFallback.json?.signatures?.length, 2, '13e fallback returns 2 sequential signatures');
+  eq(jFallback.json?.framesCommitted, 4, '13e fallback framesCommitted=4');
+  eq(J.mock.jitoCalls.length - jJitoBeforeFb, 1, '13e bundle attempt made before fallback');
+  eq(J.mock.sendAttempts - jAttemptsBeforeFb, 2, '13e fallback sends 2 txs via sendTransaction');
+  eq(J.mock.sentTxs.length - jSentBeforeFb, 2, '13e 2 fallback txs landed');
+  eq(parseStateAccount(fromBase64(jFallback.json?.stateBase64 || '')).frameCount, jFrameBeforeFb + 4, '13e fallback state advanced 4 frames');
+  const fbTxs = J.mock.sentTxs.slice(jSentBeforeFb);
+  deepEq(jFallback.json?.signatures, fbTxs.map((t) => t.signature), '13e fallback signatures match sent txs');
+  for (let i = 0; i < fbTxs.length; i++) {
+    eq(fbTxs[i].instructions.length, 3, `13e fallback tx ${i} = CU + 2 StepFrames (no tip)`);
+    check(fbTxs[i].instructions.every((ix) => !isSystemProgram(ix.programId)), `13e fallback tx ${i} has no Jito tip`);
+  }
+  const fbCuLimits = fbTxs.map((t) => readU32LE(t.instructions[0].data, 1));
+  eq(new Set(fbCuLimits).size, 2, '13e fallback txs carry distinct CU nonces');
+
+  // 13f. Jito HTTP 200 accepted bundle that never lands within 1.25s -> fallback re-sends IDENTICAL signed bytes/signatures.
+  J.mock.jitoDropAcceptedBundle = true;
+  const jSentBeforeDrop = J.mock.sentTxs.length;
+  const jJitoBeforeDrop = J.mock.jitoCalls.length;
+  const jDropRes = await call(stepPost, makeCtx(J.env, {
+    method: 'POST', path: '/api/step', token: tokenJ, ip: IP_A,
+    body: { slotPubkey: jSlot, batches: [mkFrames(2), mkFrames(2)] },
+  }));
+  J.mock.jitoDropAcceptedBundle = false;
+  eq(jDropRes.status, 200, '13f Jito accepted-but-dropped bundle fallback -> 200');
+  eq(J.mock.jitoCalls.length - jJitoBeforeDrop, 1, '13f sendBundle called once');
+  const droppedBundleB64s = J.mock.jitoCalls[J.mock.jitoCalls.length - 1].body.params[0];
+  const droppedBundleSigs = droppedBundleB64s.map((b64) => b58encode(parseLegacyWire(fromBase64(b64)).signatures[0]));
+  const resentSigs = J.mock.sentTxs.slice(jSentBeforeDrop).map((t) => t.signature);
+  deepEq(resentSigs, droppedBundleSigs, '13f sequential fallback re-sends IDENTICAL signatures (zero double-exec risk)');
+  deepEq(jDropRes.json?.signatures, droppedBundleSigs, '13f response signatures match identical pre-signed bundle sigs');
+});
+
+// ===========================================================================
+// 14. Pre-warmed Frame-265 title screen fast boot + background waitUntil prewarm
+// ===========================================================================
+await section('14. prewarmed Frame-265 fast boot + waitUntil', async () => {
+  const canonicalSha = (full) => crypto.createHash('sha256')
+    .update(concatBytes(full.subarray(0, 80), full.subarray(128, OFF_FB)))
+    .digest('hex');
+
+  // 14a. prewarmSlotToTitleScreen against a real-ROM-backed mock RPC.
+  const P = freshEnv({ poolSize: 1, realGameBoy: true });
+  P.env.SOLANA_RPC_URL = 'https://mock-prewarm.rpc.local';
+  const tokenP = 'w'.repeat(64);
+  const pSlot = slotPubkeyFor(0);
+  let midLeasedBy = null;
+  let midAvail = null;
+  let midSends = 0;
+  P.mock.onSend = async ({ attempt }) => {
+    midSends++;
+    if (attempt === 1) {
+      midLeasedBy = dbSlot(P.sqlite, 0).leased_by;
+      const st = await call(statusGet, makeCtx(P.env, { path: '/api/status', token: tokenP, ip: IP_B }));
+      midAvail = st.json?.poolAvailable;
+    }
+  };
+  const pre = await prewarmSlotToTitleScreen(P.env, { slotId: 0, statePubkey: pSlot });
+  P.mock.onSend = null;
+  eq(pre?.ok, true, '14a prewarmSlotToTitleScreen returns ok=true');
+  eq(midSends, 22, '14a prewarm executes 22 deterministic batches');
+  check(typeof midLeasedBy === 'string' && midLeasedBy.startsWith('__prewarm__:'), '14a prewarm claims slot with __prewarm__ sentinel');
+  eq(midAvail, 1, '14a getPoolAvailable counts __prewarm__ slot as available');
+  eq(dbSlot(P.sqlite, 0).leased_by, null, '14a prewarm clears sentinel after completing');
+  eq(dbSlot(P.sqlite, 0).lease_expires_at, 0, '14a prewarm resets lease_expires_at=0');
+  const pAcct = P.mock.accounts.get(pSlot);
+  eq(pAcct?.data.length, COMPACT_STATE_SIZE, '14a prewarmed account stays 8,192 B compact');
+  const pFull = unpackStateBytes(pAcct.data);
+  eq(Number(new DataView(pFull.buffer).getBigUint64(OFF_FRAME_COUNT, true)), 265, '14a prewarm lands on Frame 265');
+  eq(parseTetrisMetrics(pFull).ffe1, 0x07, '14a Frame 265 is the Tetris title screen (ffe1=0x07)');
+  eq(canonicalSha(pFull), TETRIS_TITLE_FRAME265_SHA256, '14a prewarmed canonical SHA-256 matches TETRIS_TITLE_FRAME265_SHA256');
+  const sponsorPubBytes = b58decode(sponsorKp.pubkey);
+  let authMatch = true;
+  for (let i = 0; i < 16; i++) if (pFull[112 + i] !== sponsorPubBytes[i]) authMatch = false;
+  check(authMatch, '14a prewarmed StateAcct carries the sponsor authority prefix');
+
+  // 14b. POST /api/boot detects the SHA-256 match and boots in 1 single transaction.
+  P.mock.onStep = () => {};
+  const pSentBeforeBoot = P.mock.sentTxs.length;
+  const pAttemptsBeforeBoot = P.mock.sendAttempts;
+  const pBoot = await call(bootPost, makeCtx(P.env, {
+    method: 'POST', path: '/api/boot', token: tokenP, ip: IP_B, body: { displayName: 'pw' },
+  }));
+  eq(pBoot.status, 200, '14b fast boot from prewarmed cabinet -> 200');
+  eq(pBoot.json?.prewarmed, true, '14b response prewarmed=true');
+  eq(pBoot.json?.bootSignatures?.length, 1, '14b fast boot uses 1 transaction');
+  eq(pBoot.json?.signature, pBoot.json?.bootSignatures?.[0], '14b signature = bootSignatures[0]');
+  eq(P.mock.sentTxs.length - pSentBeforeBoot, 1, '14b exactly 1 tx sent');
+  eq(P.mock.sendAttempts - pAttemptsBeforeBoot, 1, '14b exactly 1 sendTransaction attempt');
+  const pBootTx = P.mock.sentTxs[pSentBeforeBoot];
+  const pJitter = pBootTx.instructions.length - 1;
+  check(pJitter >= 1 && pJitter <= 6, `14b fast boot advances 1..6 jitter frames (got ${pJitter})`);
+  const pBootCu = readU32LE(pBootTx.instructions[0].data, 1);
+  check(pBootCu <= 1_400_000 - 1 && pBootCu >= 1_400_000 - 32768, `14b fast boot uses unique CU nonce (${pBootCu})`);
+  eq(P.mock.sendCalls[P.mock.sendCalls.length - 1].opts.skipPreflight, true, '14b fast boot sendTransaction skipPreflight=true');
+  for (let k = 1; k <= pJitter; k++) {
+    deepEq(
+      [...pBootTx.instructions[k].data],
+      [2, 0, 17000 & 0xff, (17000 >> 8) & 0xff, k === pJitter ? 1 : 0],
+      `14b fast boot StepFrame ${k} data`,
+    );
+  }
+  const pBootParsed = parseStateAccount(fromBase64(pBoot.json?.stateBase64 || ''));
+  check(pBootParsed.frameCount >= 266 && pBootParsed.frameCount === 265 + pJitter, `14b boot frameCount=${pBootParsed.frameCount} = 265 + jitter`);
+  eq(parseTetrisMetrics(pBootParsed.raw).ffe1, 0x07, '14b fast boot stays on title screen (ffe1=0x07)');
+  eq(pBootParsed.romPubkey, TETRIS_ROM_PUBKEY, '14b fast boot state pins TETRIS_ROM_PUBKEY');
+  eq(pBoot.json?.player?.freeTxsLeft, 359, '14b fast boot charges 1 tx');
+  eq(pBoot.json?.player?.activeSlotPubkey, pSlot, '14b fast boot leases slot0');
+
+  // A leased slot is busy for prewarm.
+  const busyPre = await prewarmSlotToTitleScreen(P.env, { slotId: 0, statePubkey: pSlot });
+  eq(busyPre?.ok, false, '14b prewarm on leased slot returns ok=false');
+  eq(busyPre?.reason, 'busy', '14b prewarm on leased slot reason=busy');
+
+  // 14c. Tamper safety: 1 modified WRAM byte breaks the SHA-256 match -> full cold 2-tx boot.
+  const T = freshEnv({ poolSize: 1, stateSize: STATE_SIZE, realGameBoy: true });
+  T.env.SOLANA_RPC_URL = 'https://mock-tamper.rpc.local';
+  const tSlot = slotPubkeyFor(0);
+  const preT = await prewarmSlotToTitleScreen(T.env, { slotId: 0, statePubkey: tSlot });
+  eq(preT?.ok, true, '14c prewarm for tamper env -> ok=true');
+  const tamperData = T.mock.accounts.get(tSlot).data;
+  eq(tamperData.length, STATE_SIZE, '14c tamper env uses full 22,560 B account');
+  eq(Number(new DataView(tamperData.buffer, tamperData.byteOffset, tamperData.byteLength).getBigUint64(OFF_FRAME_COUNT, true)), 265, '14c tamper env prewarm lands at frame 265');
+  tamperData[OFF_WRAM + 0x20] ^= 0x01; // 1 byte of WRAM modified
+  T.mock.onStep = () => {};
+  const tSentBefore = T.mock.sentTxs.length;
+  const tokenT = 'v'.repeat(64);
+  const tBoot = await call(bootPost, makeCtx(T.env, {
+    method: 'POST', path: '/api/boot', token: tokenT, ip: IP_C, body: { displayName: 'tamper' },
+  }));
+  eq(tBoot.status, 200, '14c tampered slot still boots (cold fallback) -> 200');
+  eq(tBoot.json?.prewarmed, undefined, '14c tampered slot not treated as prewarmed');
+  eq(tBoot.json?.bootSignatures?.length, 2, '14c tampered slot runs full 2-tx cold boot');
+  eq(T.mock.sentTxs.length - tSentBefore, 2, '14c cold fallback sends 2 txs');
+  const coldTx1 = T.mock.sentTxs[tSentBefore];
+  eq(coldTx1.instructions.length, 4, '14c cold fallback Tx #1 = CU + Init + 2 StepFrames');
+  eq(coldTx1.instructions[1].programId, DEFAULT_PROGRAM_ID, '14c cold fallback Tx #1 ix1 = gameboy program');
+  deepEq([...coldTx1.instructions[1].data], [0], '14c cold fallback Tx #1 includes IX_INIT');
+  const tBootParsed = parseStateAccount(fromBase64(tBoot.json?.stateBase64 || ''));
+  eq(tBootParsed.frameCount, 7, '14c cold fallback lands at frame 7');
+  eq(parseTetrisMetrics(tBootParsed.raw).ffe1, 0x25, '14c cold fallback lands on visible Tetris screen (ffe1=0x25)');
+
+  // 14d. POST /api/release schedules background prewarm via context.waitUntil; next boot is fast.
+  const W = freshEnv({ poolSize: 1, realGameBoy: true });
+  delete W.env.DISABLE_PREWARM;
+  W.env.SOLANA_RPC_URL = 'https://mock-waituntil.rpc.local';
+  W.mock.onStep = () => {};
+  const tokenW = 'x'.repeat(64);
+  const wSlot = slotPubkeyFor(0);
+  const wBoot = await call(bootPost, makeCtx(W.env, {
+    method: 'POST', path: '/api/boot', token: tokenW, ip: IP_A, body: { displayName: 'wait' },
+  }));
+  eq(wBoot.status, 200, '14d initial cold boot -> 200');
+  const wPending = [];
+  const wRel = await call(releasePost, makeCtx(W.env, {
+    method: 'POST', path: '/api/release', token: tokenW, ip: IP_A, body: {},
+    waitUntil: (p) => wPending.push(p),
+  }));
+  eq(wRel.status, 200, '14d release -> 200');
+  eq(wRel.json?.released, true, '14d release released=true');
+  eq(wPending.length, 1, '14d release schedules 1 prewarm via waitUntil');
+  await Promise.all(wPending);
+  eq(dbSlot(W.sqlite, 0).leased_by, null, '14d background prewarm cleans up sentinel');
+  const wFull = unpackStateBytes(W.mock.accounts.get(wSlot).data);
+  eq(Number(new DataView(wFull.buffer).getBigUint64(OFF_FRAME_COUNT, true)), 265, '14d release prewarm reaches frame 265');
+  eq(canonicalSha(wFull), TETRIS_TITLE_FRAME265_SHA256, '14d release prewarm matches title-screen SHA-256');
+  const tokenW2 = 'y'.repeat(64);
+  const wBoot2 = await call(bootPost, makeCtx(W.env, {
+    method: 'POST', path: '/api/boot', token: tokenW2, ip: IP_B, body: { displayName: 'fast2' },
+  }));
+  eq(wBoot2.status, 200, '14d boot after release-prewarm -> 200');
+  eq(wBoot2.json?.prewarmed, true, '14d boot after release-prewarm uses fast path');
+  eq(wBoot2.json?.bootSignatures?.length, 1, '14d boot after release-prewarm uses 1 tx');
+
+  // 14e. Game Over step schedules background prewarm via context.waitUntil.
+  const G = freshEnv({ poolSize: 1 });
+  delete G.env.DISABLE_PREWARM;
+  G.env.SOLANA_RPC_URL = 'https://mock-gameover.rpc.local';
+  const tokenG = 'z'.repeat(64);
+  const gSlot = slotPubkeyFor(0);
+  const gBoot = await call(bootPost, makeCtx(G.env, {
+    method: 'POST', path: '/api/boot', token: tokenG, ip: IP_A, body: { displayName: 'go' },
+  }));
+  eq(gBoot.status, 200, '14e Game Over env boot -> 200');
+  G.sqlite.prepare('UPDATE pool_slots SET in_game_seen = 1 WHERE slot_id = 0').run();
+  G.mock.onStep = ({ state }) => writeTetrisState(state, { score: [0x00, 0x00, 0x00], lines: [0x00, 0x00], level: 0x00, hramC0: 0x37, ffe1: 0x04 });
+  const gPending = [];
+  const gOver = await call(stepPost, makeCtx(G.env, {
+    method: 'POST', path: '/api/step', token: tokenG, ip: IP_A,
+    body: { slotPubkey: gSlot, frames: [{ joypadMask: 0, maxInsns: 25000, renderPpu: 1 }] },
+    waitUntil: (p) => gPending.push(p),
+  }));
+  G.mock.onStep = () => {};
+  eq(gOver.status, 200, '14e Game Over step -> 200');
+  eq(gOver.json?.tetris?.gameOver, true, '14e Game Over recognized');
+  eq(gPending.length, 1, '14e Game Over schedules 1 prewarm via waitUntil');
+  await Promise.all(gPending);
+  eq(dbSlot(G.sqlite, 0).leased_by, null, '14e Game Over background prewarm cleans up sentinel');
+  const gFull = unpackStateBytes(G.mock.accounts.get(gSlot).data);
+  eq(Number(new DataView(gFull.buffer).getBigUint64(OFF_FRAME_COUNT, true)), 265, '14e Game Over prewarm advances cabinet to frame 265');
 });
 
 // ---------------------------------------------------------------------------
