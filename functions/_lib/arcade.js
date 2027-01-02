@@ -36,6 +36,7 @@ import {
   sendJitoBundle,
   nextUniqueCuLimit,
   parseTetrisMetrics,
+  parseHopperMetrics,
   verifyEd25519,
   loadSponsorKeypair,
   sleep,
@@ -44,6 +45,7 @@ import {
 /** Cartridge catalog: cartId -> ROM selector + Frame-0 boot joypad mask. */
 export const CARTS = Object.freeze({
   tetris: { rom: 'tetris', bootJoy: 0x00 },
+  bit_hopper: { rom: 'hopper', bootJoy: 0x00 },
 });
 
 export const WALLET_LINKED_ERROR =
@@ -57,7 +59,7 @@ export const POOL_BUSY_ERROR =
 export const NAME_REQUIRED_ERROR =
   'Enter your name (1–16 characters) for the leaderboard before starting.';
 export const TETRIS_ONLY_ERROR =
-  'Mainnet arcade cabinets run Tetris only; clear-signing cartridges run in local simulation.';
+  'Mainnet arcade cabinets run Tetris and Bit Hopper only; other cartridges run in local simulation.';
 
 const TOKEN_RE = /^[0-9a-zA-Z]{32,128}$/;
 const RECOVERY_MAX_SKEW_SEC = 300;
@@ -209,7 +211,12 @@ async function resolveSponsor(env, { requireSecret = false } = {}) {
 
 function requireArcadeConfig(env) {
   const config = resolveConfig(env);
-  if (!isValidPubkey(config.programId) || !isValidPubkey(config.signerRomPubkey) || !isValidPubkey(config.tetrisRomPubkey)) {
+  if (
+    !isValidPubkey(config.programId)
+    || !isValidPubkey(config.signerRomPubkey)
+    || !isValidPubkey(config.tetrisRomPubkey)
+    || !isValidPubkey(config.hopperRomPubkey)
+  ) {
     throw new ApiError(503, 'Arcade is temporarily unavailable. Try again in a moment.');
   }
   return config;
@@ -218,10 +225,12 @@ function requireArcadeConfig(env) {
 function romForCart(config, cartId) {
   const cart = Object.prototype.hasOwnProperty.call(CARTS, cartId) ? CARTS[cartId] : null;
   if (!cart) return null;
-  return {
-    cart,
-    romPubkey: cart.rom === 'tetris' ? config.tetrisRomPubkey : config.signerRomPubkey,
-  };
+  const romPubkey = cart.rom === 'tetris'
+    ? config.tetrisRomPubkey
+    : cart.rom === 'hopper'
+      ? config.hopperRomPubkey
+      : config.signerRomPubkey;
+  return { cart, romPubkey };
 }
 
 // ---------------------------------------------------------------------------
@@ -246,6 +255,71 @@ function isUniqueViolation(err) {
 
 async function getPlayer(db, tokenHash) {
   return db.prepare('SELECT * FROM players WHERE token_hash = ?').bind(tokenHash).first();
+}
+
+const GAME_SCORES_SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS player_game_scores (
+    token_hash TEXT NOT NULL,
+    cart_id TEXT NOT NULL,
+    best_score INTEGER NOT NULL DEFAULT 0,
+    best_lines INTEGER NOT NULL DEFAULT 0,
+    best_level INTEGER NOT NULL DEFAULT 0,
+    best_tx_sig TEXT,
+    best_state_pubkey TEXT,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (token_hash, cart_id)
+  )`,
+  'CREATE INDEX IF NOT EXISTS idx_game_scores_lb ON player_game_scores(cart_id, best_score DESC, updated_at ASC)',
+];
+
+function isMissingGameScoresTable(err) {
+  const msg = String(err && err.message ? err.message : err);
+  return /no such table:\s*player_game_scores/i.test(msg);
+}
+
+/** Lazily create `player_game_scores` for databases that only applied 0001_arcade.sql. */
+async function ensureGameScoresSchema(db) {
+  for (const sql of GAME_SCORES_SCHEMA) {
+    try {
+      await db.prepare(sql).run();
+    } catch (err) {
+      console.warn('ensureGameScoresSchema failed:', err && err.message ? err.message : err);
+    }
+  }
+}
+
+async function withGameScoresSchema(db, fn) {
+  try {
+    return await fn();
+  } catch (err) {
+    if (!isMissingGameScoresTable(err)) throw err;
+    await ensureGameScoresSchema(db);
+    return await fn();
+  }
+}
+
+const SQL_GAME_SCORE_UPSERT = `INSERT INTO player_game_scores
+  (token_hash, cart_id, best_score, best_lines, best_level, best_tx_sig, best_state_pubkey, updated_at)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  ON CONFLICT(token_hash, cart_id) DO UPDATE SET
+    best_score = excluded.best_score,
+    best_lines = excluded.best_lines,
+    best_level = excluded.best_level,
+    best_tx_sig = excluded.best_tx_sig,
+    best_state_pubkey = excluded.best_state_pubkey,
+    updated_at = excluded.updated_at
+  WHERE player_game_scores.best_score < excluded.best_score`;
+
+async function getGameScore(db, tokenHash, cartId) {
+  return withGameScoresSchema(db, () => db.prepare(
+    'SELECT best_score, best_lines, best_level, best_tx_sig FROM player_game_scores WHERE token_hash = ? AND cart_id = ?'
+  ).bind(tokenHash, cartId).first());
+}
+
+async function getGameScoresForToken(db, tokenHash) {
+  return withGameScoresSchema(db, () => db.prepare(
+    'SELECT * FROM player_game_scores WHERE token_hash = ?'
+  ).bind(tokenHash).all());
 }
 
 async function authenticate(context, now) {
@@ -273,9 +347,10 @@ async function buildPlayerView(env, player, { ipHash = null, now }) {
     ipClaimed = Boolean(claim);
   }
   const activeSlot = await env.DB
-    .prepare('SELECT state_pubkey FROM pool_slots WHERE leased_by = ? ORDER BY slot_id ASC LIMIT 1')
+    .prepare('SELECT state_pubkey, cart_id FROM pool_slots WHERE leased_by = ? ORDER BY slot_id ASC LIMIT 1')
     .bind(player.token_hash)
     .first();
+  const hopperBest = await getGameScore(env.DB, player.token_hash, 'bit_hopper');
   const freeTxsLeft = player.free_state === 0
     ? FREE_ATTEMPT_MAX_TXS
     : player.free_state === 1
@@ -297,6 +372,21 @@ async function buildPlayerView(env, player, { ipHash = null, now }) {
     bestTxSig: player.best_tx_sig ?? null,
     canPlay,
     activeSlotPubkey: activeSlot ? activeSlot.state_pubkey : null,
+    activeCartId: activeSlot ? (activeSlot.cart_id || 'tetris') : null,
+    gameBests: {
+      tetris: {
+        bestScore: player.best_score,
+        bestLines: player.best_lines,
+        bestLevel: player.best_level,
+        bestTxSig: player.best_tx_sig ?? null,
+      },
+      bit_hopper: {
+        bestScore: hopperBest?.best_score ?? 0,
+        bestLines: hopperBest?.best_lines ?? 0,
+        bestLevel: hopperBest?.best_level ?? 0,
+        bestTxSig: hopperBest?.best_tx_sig ?? null,
+      },
+    },
   };
 }
 
@@ -380,6 +470,26 @@ async function mergeRecoveredPlayer(env, { owner, callerTokenHash, senderWallet,
     : (owner.display_name ?? (caller ? caller.display_name : null) ?? null);
   const createdAt = Math.min(owner.created_at, caller ? caller.created_at : owner.created_at);
 
+  // Move the old owner's per-game bests onto the caller's token_hash, keeping the higher
+  // best_score per cart_id, then delete the old owner's rows. D1 batch is atomic.
+  const oldScores = (await getGameScoresForToken(env.DB, owner.token_hash)).results || [];
+  const scoreMergeStmts = oldScores.map((row) => env.DB.prepare(
+    `INSERT INTO player_game_scores
+       (token_hash, cart_id, best_score, best_lines, best_level, best_tx_sig, best_state_pubkey, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(token_hash, cart_id) DO UPDATE SET
+       best_score = CASE WHEN excluded.best_score > player_game_scores.best_score THEN excluded.best_score ELSE player_game_scores.best_score END,
+       best_lines = CASE WHEN excluded.best_score > player_game_scores.best_score THEN excluded.best_lines ELSE player_game_scores.best_lines END,
+       best_level = CASE WHEN excluded.best_score > player_game_scores.best_score THEN excluded.best_level ELSE player_game_scores.best_level END,
+       best_tx_sig = CASE WHEN excluded.best_score > player_game_scores.best_score THEN excluded.best_tx_sig ELSE player_game_scores.best_tx_sig END,
+       best_state_pubkey = CASE WHEN excluded.best_score > player_game_scores.best_score THEN excluded.best_state_pubkey ELSE player_game_scores.best_state_pubkey END,
+       updated_at = CASE WHEN excluded.best_score > player_game_scores.best_score THEN excluded.updated_at ELSE player_game_scores.updated_at END`
+  ).bind(
+    callerTokenHash, row.cart_id, row.best_score, row.best_lines, row.best_level,
+    row.best_tx_sig ?? null, row.best_state_pubkey ?? null, row.updated_at,
+  ));
+  scoreMergeStmts.push(env.DB.prepare('DELETE FROM player_game_scores WHERE token_hash = ?').bind(owner.token_hash));
+
   // Delete the old owner row first so the UNIQUE(sender_wallet) constraint is free,
   // then move the merged wallet state onto the caller's token_hash. D1 batch is atomic.
   await env.DB.batch([
@@ -398,6 +508,7 @@ async function mergeRecoveredPlayer(env, { owner, callerTokenHash, senderWallet,
       createdAt, now, callerTokenHash,
     ),
     env.DB.prepare('UPDATE pool_slots SET leased_by = ? WHERE leased_by = ?').bind(callerTokenHash, owner.token_hash),
+    ...scoreMergeStmts,
   ]);
 }
 
@@ -935,7 +1046,7 @@ export async function apiBoot(context) {
   const body = await readJsonBody(request);
 
   const cartId = body.cartId === undefined ? 'tetris' : body.cartId;
-  if (cartId !== 'tetris') {
+  if (cartId !== 'tetris' && cartId !== 'bit_hopper') {
     throw new ApiError(400, TETRIS_ONLY_ERROR);
   }
   const cleanName = typeof body.displayName === 'string' ? sanitizeDisplayName(body.displayName) : '';
@@ -1007,7 +1118,7 @@ export async function apiBoot(context) {
   }
 
   let prewarmHit = false;
-  if (body.fastForward !== false) {
+  if (cartId === 'tetris' && body.fastForward !== false) {
     try {
       const probe = await fetchStateBase64(rpc, slot.state_pubkey, 1);
       const probeBytes = probe.stateBase64 ? fromBase64(probe.stateBase64) : null;
@@ -1057,7 +1168,7 @@ export async function apiBoot(context) {
         timeoutMs: 25000,
       });
 
-      if (body.fastForward !== false) {
+      if (cartId === 'tetris' && body.fastForward !== false) {
         try {
           sig2 = await rpc.sendAndConfirm(sponsor.kp, [
             stepFrameIx(config.programId, cartInfo.romPubkey, slot.state_pubkey, 0, 25000, 0, sponsor.pubkey),
@@ -1103,6 +1214,7 @@ export async function apiBoot(context) {
   const fresh = await getPlayer(env.DB, tokenHash);
   const payload = {
     ok: true,
+    cartId,
     signature,
     bootSignatures,
     slotPubkey: slot.state_pubkey,
@@ -1157,10 +1269,13 @@ function outOfCreditsMessage(player) {
 }
 
 /**
- * Update slot run stats + player best score, and release the cabinet on Game Over
- * (both free and paid runs). Returns { gameOver, freeRunJustEnded, runBestScore }.
+ * Update slot run stats + per-game best score, and release the cabinet on Game Over
+ * (both free and paid runs). Tetris keeps updating `players.best_score`; Bit Hopper
+ * records only in `player_game_scores` so the two leaderboards stay independent.
+ * Returns { gameOver, freeRunJustEnded, runBestScore }.
  */
-async function recordTetrisOutcome(env, { slot, player, tokenHash, metrics, signature, now }) {
+async function recordGameOutcome(env, { slot, player, tokenHash, metrics, signature, now, cartId = 'tetris' }) {
+  const isHopper = cartId === 'bit_hopper';
   const inGameNow = Boolean(metrics.inActiveGameplay);
   const wasInGame = slot.in_game_seen === 1;
   const seenNow = wasInGame || inGameNow;
@@ -1177,8 +1292,14 @@ async function recordTetrisOutcome(env, { slot, player, tokenHash, metrics, sign
     runBestLevel = metrics.level;
   }
 
-  // On the Game Over frame the BCD score may already be cleared; the run's peak still counts.
+  // On the Game Over frame the score may already be cleared; the run's peak still counts.
   const finalRunScore = gameOver ? Math.max(runBestScore, scoreNow || 0) : runBestScore;
+
+  let prevHopperBest = 0;
+  if (isHopper && seenNow) {
+    const hopperBest = await getGameScore(env.DB, tokenHash, 'bit_hopper');
+    prevHopperBest = Number(hopperBest?.best_score || 0);
+  }
 
   const stmts = [];
   if (gameOver) {
@@ -1193,18 +1314,37 @@ async function recordTetrisOutcome(env, { slot, player, tokenHash, metrics, sign
        WHERE slot_id = ? AND leased_by = ?`
     ).bind(now + DEAD_TAB_TTL_SEC, seenNow ? 1 : 0, finalRunScore, runBestLines, runBestLevel, signature, slot.slot_id, tokenHash));
   }
-  if (seenNow && finalRunScore > player.best_score) {
-    stmts.push(env.DB.prepare(
-      `UPDATE players SET best_score = ?, best_lines = ?, best_level = ?, best_tx_sig = ?, best_state_pubkey = ?, updated_at = ?
-       WHERE token_hash = ? AND best_score < ?`
-    ).bind(finalRunScore, runBestLines, runBestLevel, signature, slot.state_pubkey, now, tokenHash, finalRunScore));
+  if (isHopper) {
+    if (seenNow && finalRunScore > prevHopperBest) {
+      stmts.push(env.DB.prepare(SQL_GAME_SCORE_UPSERT).bind(
+        tokenHash, 'bit_hopper', finalRunScore, runBestLines, runBestLevel, signature, slot.state_pubkey, now,
+      ));
+    }
+  } else {
+    if (seenNow && finalRunScore > player.best_score) {
+      stmts.push(env.DB.prepare(
+        `UPDATE players SET best_score = ?, best_lines = ?, best_level = ?, best_tx_sig = ?, best_state_pubkey = ?, updated_at = ?
+         WHERE token_hash = ? AND best_score < ?`
+      ).bind(finalRunScore, runBestLines, runBestLevel, signature, slot.state_pubkey, now, tokenHash, finalRunScore));
+    }
+    if (seenNow && finalRunScore > 0) {
+      stmts.push(env.DB.prepare(SQL_GAME_SCORE_UPSERT).bind(
+        tokenHash, 'tetris', finalRunScore, runBestLines, runBestLevel, signature, slot.state_pubkey, now,
+      ));
+    }
   }
   const freeRunJustEnded = gameOver && player.free_state === 1;
   if (freeRunJustEnded) {
     stmts.push(env.DB.prepare('UPDATE players SET free_state = 2, updated_at = ? WHERE token_hash = ? AND free_state = 1')
       .bind(now, tokenHash));
   }
-  await env.DB.batch(stmts);
+  try {
+    await env.DB.batch(stmts);
+  } catch (err) {
+    if (!isMissingGameScoresTable(err)) throw err;
+    await ensureGameScoresSchema(env.DB);
+    await env.DB.batch(stmts);
+  }
   return { gameOver, freeRunJustEnded, runBestScore: finalRunScore };
 }
 
@@ -1250,8 +1390,8 @@ export async function apiStep(context) {
   }
 
   const config = requireArcadeConfig(env);
-  const cartInfo = romForCart(config, slot.cart_id);
-  if (!cartInfo) throw new ApiError(409, 'This cabinet has an unknown cartridge. Start a game again.');
+  const slotCartId = slot.cart_id === 'bit_hopper' ? 'bit_hopper' : 'tetris';
+  const cartInfo = romForCart(config, slotCartId);
   const sponsor = await resolveSponsor(env, { requireSecret: true });
 
   let cuLimit = 1_400_000;
@@ -1378,13 +1518,13 @@ export async function apiStep(context) {
       break;
     }
   }
-  if (romNonZero && b58encode(onchainRom) !== config.tetrisRomPubkey) {
-    throw new ApiError(502, 'This cabinet is running a different game than Tetris.');
+  if (romNonZero && b58encode(onchainRom) !== cartInfo.romPubkey) {
+    throw new ApiError(502, 'This cabinet is running a different game than expected.');
   }
 
-  const metrics = parseTetrisMetrics(fullState);
-  const outcome = await recordTetrisOutcome(env, {
-    slot, player, tokenHash, metrics, signature, now: nowSec(),
+  const metrics = slotCartId === 'bit_hopper' ? parseHopperMetrics(fullState) : parseTetrisMetrics(fullState);
+  const outcome = await recordGameOutcome(env, {
+    slot, player, tokenHash, metrics, signature, now: nowSec(), cartId: slotCartId,
   });
   if (outcome.gameOver && typeof context.waitUntil === 'function' && env.DISABLE_PREWARM !== '1') {
     context.waitUntil(prewarmSlotToTitleScreen(env, { slotId: slot.slot_id, statePubkey: slot.state_pubkey }));
@@ -1402,6 +1542,7 @@ export async function apiStep(context) {
   const fresh = await getPlayer(env.DB, tokenHash);
   return jsonResponse({
     ok: true,
+    cartId: slotCartId,
     signature,
     signatures: confirmedSigs,
     framesCommitted,
@@ -1467,13 +1608,28 @@ export async function apiRelease(context) {
 export async function apiLeaderboard(context) {
   const { env } = context;
   const sponsor = await resolveSponsor(env);
-  const rows = await env.DB.prepare(
-    `SELECT sender_wallet, display_name, best_score, best_lines, best_level, best_tx_sig, best_state_pubkey, updated_at
-     FROM players
-     WHERE best_score > 0
-     ORDER BY best_score DESC, updated_at ASC
-     LIMIT 50`
-  ).all();
+  const url = new URL(context.request.url);
+  const gameParam = url.searchParams.get('game');
+  if (gameParam !== null && gameParam !== '' && gameParam !== 'tetris' && gameParam !== 'bit_hopper') {
+    throw new ApiError(400, "Choose a game leaderboard: 'tetris' or 'bit_hopper'.");
+  }
+  const game = gameParam === 'bit_hopper' ? 'bit_hopper' : 'tetris';
+  const rows = game === 'bit_hopper'
+    ? await withGameScoresSchema(env.DB, () => env.DB.prepare(
+      `SELECT p.sender_wallet, p.display_name, g.best_score, g.best_lines, g.best_level, g.best_tx_sig, g.best_state_pubkey, g.updated_at
+       FROM player_game_scores g
+       LEFT JOIN players p ON p.token_hash = g.token_hash
+       WHERE g.cart_id = 'bit_hopper' AND g.best_score > 0
+       ORDER BY g.best_score DESC, g.updated_at ASC
+       LIMIT 50`
+    ).all())
+    : await env.DB.prepare(
+      `SELECT sender_wallet, display_name, best_score, best_lines, best_level, best_tx_sig, best_state_pubkey, updated_at
+       FROM players
+       WHERE best_score > 0
+       ORDER BY best_score DESC, updated_at ASC
+       LIMIT 50`
+    ).all();
 
   const entries = (rows.results || []).map((row, idx) => ({
     rank: idx + 1,
@@ -1488,5 +1644,5 @@ export async function apiLeaderboard(context) {
     updatedAt: row.updated_at,
   }));
 
-  return jsonResponse({ ok: true, sponsorPubkey: sponsor.pubkey, entries });
+  return jsonResponse({ ok: true, game, sponsorPubkey: sponsor.pubkey, entries });
 }

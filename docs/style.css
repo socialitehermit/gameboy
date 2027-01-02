@@ -275,14 +275,15 @@ a:hover { color: var(--aqua-lo); }
   box-shadow: 0 0 0 1.5px rgba(58, 142, 255, 0.45), 0 6px 16px rgba(22, 104, 235, 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.9);
 }
 
-/* Tetris cartridge sits directly beneath the 2x2 signature cartridges */
+/* Game cartridges (Tetris + Bit Hopper) sit beneath the 2x2 signature cartridges as a balanced 3x2 grid */
 .tetris-cart-slot {
-  display: flex;
-  justify-content: center;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 18px 12px;
   padding-top: 6px;
 }
 
-.tetris-cart-slot .cart-btn { width: 160px; }
+.tetris-cart-slot .cart-btn { width: 100%; }
 
 /* Spatial control deck shown directly under the Chromatic whenever a playable cartridge is open */
 .game-help {
@@ -559,7 +560,7 @@ a:hover { color: var(--aqua-lo); }
 .dock-nav-btn {
   border: none;
   border-radius: 999px;
-  padding: 5px 11px;
+  padding: 5px 10px;
   background: transparent;
   font-family: var(--font-sans);
   font-size: 0.78rem;
@@ -583,7 +584,7 @@ a:hover { color: var(--aqua-lo); }
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 6px 11px;
+  padding: 6px 10px;
   border-radius: 999px;
   border: 1px solid var(--aqua-border);
   background: linear-gradient(180deg, var(--aqua-hi) 0%, var(--aqua-mid) 52%, var(--aqua-lo) 100%);

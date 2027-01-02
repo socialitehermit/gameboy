@@ -30,13 +30,13 @@
   }
   </script>
   <link rel="stylesheet" href="vendor/fonts/fonts.css?v=2" />
-  <link rel="stylesheet" href="style.css?v=32" />
+  <link rel="stylesheet" href="style.css?v=33" />
   <link rel="preload" href="assets/modretro.glb?v=4" as="fetch" crossorigin />
   <link rel="modulepreload" href="vendor/three/build/three.module.js" />
   <link rel="modulepreload" href="vendor/three/addons/loaders/GLTFLoader.js" />
   <link rel="modulepreload" href="vendor/three/addons/controls/OrbitControls.js" />
   <link rel="modulepreload" href="vendor/three/addons/environments/RoomEnvironment.js" />
-  <link rel="modulepreload" href="viewer3d.js?v=22" />
+  <link rel="modulepreload" href="viewer3d.js?v=23" />
 </head>
 <body>
   <header class="topbar">
@@ -87,9 +87,9 @@
   </section>
 
   <main class="workbench">
-    <aside id="sigLeftCol" class="col-left" aria-label="Signature cartridges">
+    <aside id="sigLeftCol" class="col-left" aria-label="Signature and arcade cartridges">
       <div id="cartGrid" class="cart-grid" role="group" aria-label="Select signature cartridge"></div>
-      <div id="tetrisCartSlot" class="tetris-cart-slot" role="group" aria-label="Play Tetris on Solana"></div>
+      <div id="tetrisCartSlot" class="tetris-cart-slot" role="group" aria-label="Play on Solana"></div>
     </aside>
 
     <aside id="tetrisLeftCol" class="col-left" aria-label="Mainnet Tetris" hidden>
@@ -100,15 +100,15 @@
             <span class="win-dot dot-y"></span>
             <span class="win-dot dot-g"></span>
           </div>
-          <strong class="win-title">Tetris on Solana</strong>
+          <strong id="arcadeWinTitle" class="win-title">Tetris on Solana</strong>
           <span class="win-spacer" aria-hidden="true"></span>
         </div>
         <div class="win-body">
           <div class="tetris-cart-header">
-            <img src="assets/carts/tetris.webp?v=5" alt="" width="440" height="520" decoding="async" />
+            <img id="arcadeCartImg" src="assets/carts/tetris.webp?v=5" alt="" width="440" height="520" decoding="async" />
             <div>
-              <strong>Tetris</strong>
-              <span>Live on Solana · 5 arcade cabinets</span>
+              <strong id="arcadeGameName">Tetris</strong>
+              <span id="arcadeGameSub">Live on Solana · 5 arcade cabinets</span>
             </div>
           </div>
 
@@ -139,11 +139,11 @@
                 <span id="tScore" class="metric-v">0</span>
               </div>
               <div class="metric">
-                <span class="metric-k">Lines</span>
+                <span id="tLinesLabel" class="metric-k">Lines</span>
                 <span id="tLines" class="metric-v">0</span>
               </div>
               <div class="metric">
-                <span class="metric-k">Level</span>
+                <span id="tLevelLabel" class="metric-k">Level</span>
                 <span id="tLevel" class="metric-v">0</span>
               </div>
             </div>
@@ -222,6 +222,7 @@
         <div class="dock-nav" role="tablist" aria-label="Switch page">
           <button type="button" id="viewSignaturesBtn" class="dock-nav-btn active" data-view="signatures" role="tab" aria-selected="true">Signatures</button>
           <button type="button" id="viewTetrisBtn" class="dock-nav-btn" data-view="tetris" role="tab" aria-selected="false">Tetris</button>
+          <button type="button" id="viewHopperBtn" class="dock-nav-btn" data-view="bit_hopper" role="tab" aria-selected="false">Bit Hopper</button>
         </div>
         <button type="button" id="openProofsBtn" class="dock-btn" aria-haspopup="dialog" aria-controls="proofsModal">
           <span>Lean proofs</span>
@@ -365,8 +366,8 @@
             <button type="button" id="refreshLeaderboardBtn" class="link-btn" title="Refresh leaderboard from Mainnet">Refresh</button>
           </div>
         </div>
-        <p class="leaderboard-sub">Live Tetris scores verified on Solana. Your first game is free.</p>
-        <div class="leaderboard-body" role="region" aria-label="Mainnet Tetris leaderboard">
+        <p id="leaderboardSub" class="leaderboard-sub">Live Tetris scores verified on Solana. Your first game is free.</p>
+        <div class="leaderboard-body" role="region" aria-label="Mainnet arcade leaderboard">
           <div class="lb-row lb-head" aria-hidden="true">
             <span>#</span>
             <span>Player</span>
@@ -403,6 +404,6 @@
     </div>
   </div>
 
-  <script type="module" src="app.js?v=62"></script>
+  <script type="module" src="app.js?v=64"></script>
 </body>
 </html>

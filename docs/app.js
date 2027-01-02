@@ -3,7 +3,7 @@ import {
   BTN_RIGHT, BTN_LEFT, BTN_UP, BTN_DOWN, BTN_A, BTN_B, BTN_SELECT, BTN_START,
   parseStateAccount, renderFbToRgba,
   detectBrowserWallet, b58decode,
-} from './solana_gb.js?v=19';
+} from './solana_gb.js?v=20';
 import { loadWeb3 } from './web3_loader.js?v=3';
 import { GameBoy } from './gb.js?v=4';
 
@@ -91,17 +91,28 @@ function arcadeTopupSummary() {
   return 'Add more games (0.01 SOL ≈ 20 games)';
 }
 
-function arcadeInputLabel(mask) {
+// Mirror of solana_gb BTN_* bit masks so the extracted pure-helper block stays self-contained.
+const ARCADE_BTN = Object.freeze({ RIGHT: 0x01, LEFT: 0x02, UP: 0x04, DOWN: 0x08, A: 0x10, B: 0x20, SELECT: 0x40, START: 0x80 });
+
+function arcadeInputLabel(mask, cartId = 'tetris') {
   if (!mask) return '';
+  if (cartId === 'bit_hopper') {
+    const labels = [];
+    if (mask & ARCADE_BTN.A) labels.push('Jump');
+    if (mask & ARCADE_BTN.UP) labels.push('Jump');
+    if (mask & ARCADE_BTN.START) labels.push('Start');
+    if (mask & ARCADE_BTN.SELECT) labels.push('Select');
+    return [...new Set(labels)].join(' / ');
+  }
   const labels = [];
-  if (mask & BTN_LEFT) labels.push('Move left');
-  if (mask & BTN_RIGHT) labels.push('Move right');
-  if (mask & BTN_A) labels.push('Rotate');
-  if (mask & BTN_B) labels.push('Rotate');
-  if (mask & BTN_DOWN) labels.push('Drop');
-  if (mask & BTN_UP) labels.push('Drop');
-  if (mask & BTN_START) labels.push('Start');
-  if (mask & BTN_SELECT) labels.push('Select');
+  if (mask & ARCADE_BTN.LEFT) labels.push('Move left');
+  if (mask & ARCADE_BTN.RIGHT) labels.push('Move right');
+  if (mask & ARCADE_BTN.A) labels.push('Rotate');
+  if (mask & ARCADE_BTN.B) labels.push('Rotate');
+  if (mask & ARCADE_BTN.DOWN) labels.push('Drop');
+  if (mask & ARCADE_BTN.UP) labels.push('Drop');
+  if (mask & ARCADE_BTN.START) labels.push('Start');
+  if (mask & ARCADE_BTN.SELECT) labels.push('Select');
   return [...new Set(labels)].join(' / ');
 }
 
@@ -109,7 +120,13 @@ function arcadeViewFromLocation(hash, search) {
   const h = String(hash || '').replace(/^#/, '').trim().toLowerCase();
   let q = '';
   try { q = String(new URLSearchParams(String(search || '')).get('view') || '').trim().toLowerCase(); } catch { q = ''; }
-  return (h === 'tetris' || q === 'tetris') ? 'tetris' : 'signatures';
+  if (h === 'tetris' || q === 'tetris') return 'tetris';
+  if (h === 'hopper' || h === 'bit_hopper' || h === 'bithopper' || q === 'bit_hopper' || q === 'hopper') return 'bit_hopper';
+  return 'signatures';
+}
+
+function isArcadeGameView(view) {
+  return view === 'tetris' || view === 'bit_hopper';
 }
 
 function arcadeRecoverMessage(senderWallet, ts) {
@@ -190,12 +207,36 @@ function decodeLocalTetrisMetrics(state22560) {
   return { score, lines, level, hramC0, ffe1, inActiveGameplay, isGameOverScreen };
 }
 
-function estimateArcadeFrameCu({ realInsns = null, lastInsns = 17000, haltFf = 0, ffe1 = 0, maxInsns = 17000 } = {}) {
+function decodeLocalHopperMetrics(state22560) {
+  const OFF_WRAM = 8320;
+  const empty = { score: 0, lines: 0, chips: 0, level: 1, phase: 0, inActiveGameplay: false, isGameOverScreen: false };
+  if (!state22560 || state22560.length < OFF_WRAM + 11) return empty;
+  if (state22560[OFF_WRAM] !== 0x42 || state22560[OFF_WRAM + 1] !== 0x48) return empty;
+  const dv = new DataView(state22560.buffer, state22560.byteOffset, state22560.byteLength);
+  const phase = state22560[OFF_WRAM + 2];
+  const score = Math.min(999999, dv.getUint32(OFF_WRAM + 4, true));
+  const chips = dv.getUint16(OFF_WRAM + 8, true);
+  const level = Math.max(1, state22560[OFF_WRAM + 10] || 1);
+  return {
+    score,
+    lines: chips,
+    chips,
+    level,
+    phase,
+    inActiveGameplay: phase === 0x01,
+    isGameOverScreen: phase === 0x02,
+  };
+}
+
+function estimateArcadeFrameCu({ realInsns = null, lastInsns = 17000, haltFf = 0, ffe1 = 0, maxInsns = 17000, cartId = 'tetris' } = {}) {
+  const hopper = cartId === 'bit_hopper';
   if (realInsns !== null && Number.isFinite(Number(realInsns))) {
     const r = Math.max(0, Number(realInsns));
+    if (hopper) return 68_000 + r * 22;
     if (ffe1 === 0x25) return Math.min(620_000, 80_000 + r * 24);
     return 152_000 + r * 28;
   }
+  if (hopper) return 92_000;
   if (haltFf !== 1 && lastInsns >= maxInsns - 80) return 350_000;
   if (ffe1 === 0x25) return 89_000;
   return 175_000;
@@ -203,14 +244,14 @@ function estimateArcadeFrameCu({ realInsns = null, lastInsns = 17000, haltFf = 0
 
 function packArcadeFrameBatches(queue, {
   maxBatches = ARCADE_MAX_BATCHES_PER_STEP,
-  maxFramesPerBatch = 14,
+  maxFramesPerBatch = 15,
   cuBudget = ARCADE_SUBTX_CU_BUDGET,
 } = {}) {
   const items = Array.isArray(queue) ? queue : [];
   const rawBatchLimit = Number(maxBatches);
   const batchLimit = Number.isFinite(rawBatchLimit) ? Math.max(0, Math.floor(rawBatchLimit)) : ARCADE_MAX_BATCHES_PER_STEP;
   const rawFrameLimit = Number(maxFramesPerBatch);
-  const frameLimit = Number.isFinite(rawFrameLimit) ? Math.max(1, Math.floor(rawFrameLimit)) : 14;
+  const frameLimit = Number.isFinite(rawFrameLimit) ? Math.max(1, Math.floor(rawFrameLimit)) : 15;
   const rawBudget = Number(cuBudget);
   const budget = Number.isFinite(rawBudget) ? rawBudget : ARCADE_SUBTX_CU_BUDGET;
   const batches = [];
@@ -260,9 +301,16 @@ const CARTRIDGES = [
   { id: 'v0_alt', title: 'V0 Lookup', fullTitle: 'V0 Address Lookup', tag: null, tagCls: '', mode: 'signer' },
   { id: 'v1', title: 'V1 Transfer', fullTitle: 'V1 SOL Transfer', tag: null, tagCls: '', mode: 'signer' },
   { id: 'tetris', title: 'Tetris', fullTitle: 'Play Tetris on Solana', tag: 'SOLANA', tagCls: 'tag-game', mode: 'game', onchain: { framesPerTx: 14, maxInsns: 17000, cuLimit: 1400000 } },
+  { id: 'bit_hopper', title: 'Bit Hopper', fullTitle: 'Play Bit Hopper on Solana', tag: 'GROKBOY', tagCls: 'tag-game', mode: 'game', onchain: { framesPerTx: 15, maxInsns: 10000, cuLimit: 1400000 } },
 ];
 const SIGN_CARTS = CARTRIDGES.filter((c) => c.mode === 'signer');
+const GAME_CARTS = CARTRIDGES.filter((c) => c.mode === 'game');
 const TETRIS_CART = CARTRIDGES.find((c) => c.id === 'tetris');
+const HOPPER_CART = CARTRIDGES.find((c) => c.id === 'bit_hopper');
+
+function activeGameCart(game = activeArcadeGame) {
+  return game === 'bit_hopper' ? HOPPER_CART : TETRIS_CART;
+}
 
 const PROOFS = [
   ['rom_size_32768', 'Emitted cartridge from buildSignerRomWithSeed is always 32,768 bytes', 'LeanGB/Proofs.lean'],
@@ -335,6 +383,7 @@ const viewer3dMount = document.getElementById('viewer3dMount');
 
 const viewSignaturesBtn = document.getElementById('viewSignaturesBtn');
 const viewTetrisBtn = document.getElementById('viewTetrisBtn');
+const viewHopperBtn = document.getElementById('viewHopperBtn');
 const openProofsBtn = document.getElementById('openProofsBtn');
 const sigLeftCol = document.getElementById('sigLeftCol');
 const sigRightCol = document.getElementById('sigRightCol');
@@ -343,6 +392,13 @@ const tetrisRightCol = document.getElementById('tetrisRightCol');
 const explorerProgramLink = document.getElementById('explorerProgramLink');
 const downloadRomBtn = document.getElementById('downloadRomBtn');
 const gameHelp = document.getElementById('gameHelp');
+const arcadeWinTitle = document.getElementById('arcadeWinTitle');
+const arcadeCartImg = document.getElementById('arcadeCartImg');
+const arcadeGameName = document.getElementById('arcadeGameName');
+const arcadeGameSub = document.getElementById('arcadeGameSub');
+const tLinesLabel = document.getElementById('tLinesLabel');
+const tLevelLabel = document.getElementById('tLevelLabel');
+const leaderboardSub = document.getElementById('leaderboardSub');
 const tetrisAllowancePill = document.getElementById('tetrisAllowancePill');
 const tetrisCabinetPill = document.getElementById('tetrisCabinetPill');
 const tetrisBestPill = document.getElementById('tetrisBestPill');
@@ -427,12 +483,13 @@ let signingRowEl = null;
 let demoKeyRunning = false;
 let pressWaiting = false;
 
-// Top-switched view: 'signatures' (pure local Simulation) or 'tetris' (live Mainnet arcade)
+// Top-switched view: 'signatures' (pure local Simulation), 'tetris', or 'bit_hopper' (live Mainnet arcade)
 let currentView = arcadeViewFromLocation(location.hash, location.search);
+let activeArcadeGame = isArcadeGameView(currentView) ? currentView : 'tetris';
 let sigCart = null;
 let viewSwitching = false;
 
-// Mainnet Tetris arcade state
+// Mainnet arcade state (Tetris + Bit Hopper)
 const ARCADE_POOL_TOTAL_FALLBACK = 5;
 let arcadeConfig = {
   sponsorPubkey: ARCADE_SPONSOR_PUBKEY,
@@ -456,6 +513,7 @@ let arcadeSolBusy = false;
 let arcadeRecover = null;
 let arcadeViewTimer = null;
 let arcadeRefreshInFlight = null;
+let arcadeRefreshInFlightGame = null;
 let leaveBusy = false;
 let tetrisLastTxSig = null;
 let tetrisLastMetrics = { score: 0, lines: 0, level: 0 };
@@ -466,6 +524,9 @@ let titleLoadingShown = false;
 let tetrisTitleFb = null;
 let tetrisTitleInFlight = null;
 let tetrisRomBytesCache = null;
+let hopperTitleFb = null;
+let hopperTitleInFlight = null;
+let hopperRomBytesCache = null;
 const TETRIS_TX_MAX_ROWS = 400;
 let tetrisTxTotal = 0;
 let tetrisMoveNum = 0;
@@ -473,6 +534,8 @@ let leaderboardEntries = [];
 let leaderboardReqSeq = 0;
 let leaderboardLoadedOnce = false;
 let lastLeaderboardRenderKey = '';
+let lastLeaderboardGame = '';
+let leaseHonorTimer = null;
 
 // Mainnet Tetris arcade game loop state (keyboard / 3D handheld input)
 let heldGameMask = 0;
@@ -923,6 +986,87 @@ function renderTetrisTitlePreview() {
   if (viewer?.updateScreen) viewer.updateScreen();
 }
 
+// GrokBoy Bit Hopper title screen (2,048 B ROM) rendered locally for the standby LCD.
+async function hopperRomBytesValid(bytes) {
+  if (!bytes || bytes.length < 2048) return false;
+  const expected = deployment?.roms?.bit_hopper?.sha256;
+  if (!expected) return true;
+  if (!globalThis.crypto?.subtle) return false;
+  const digest = await sha256HexBytes(bytes);
+  return digest.toLowerCase() === String(expected).toLowerCase();
+}
+
+async function loadHopperRomBytes() {
+  if (hopperRomBytesCache) {
+    if (await hopperRomBytesValid(hopperRomBytesCache)) return hopperRomBytesCache;
+    hopperRomBytesCache = null;
+  }
+  try {
+    const res = await fetch('roms/gb_hopper.gb');
+    if (res.ok) {
+      const romBytes = new Uint8Array(await res.arrayBuffer());
+      if (await hopperRomBytesValid(romBytes)) {
+        hopperRomBytesCache = romBytes;
+        return romBytes;
+      }
+    }
+  } catch { /* fall through to the on-chain ROM */ }
+  activeRomPubkey = deployment?.roms?.bit_hopper?.pubkey || activeRomPubkey;
+  if (!activeRomPubkey) throw new Error('Bit Hopper ROM is unavailable.');
+  const romBytes = await fetchOnChainRom(activeRomPubkey, 'gb_hopper.gb');
+  if (!(await hopperRomBytesValid(romBytes))) throw new Error('Bit Hopper ROM sha256 mismatch');
+  hopperRomBytesCache = romBytes;
+  return romBytes;
+}
+
+function ensureHopperTitlePreview() {
+  if (hopperTitleFb) return Promise.resolve(hopperTitleFb);
+  if (hopperTitleInFlight) return hopperTitleInFlight;
+  hopperTitleInFlight = (async () => {
+    try {
+      const romBytes = await loadHopperRomBytes();
+      const gb = new GameBoy(romBytes);
+      if (gb.init() !== 0) throw new Error('Bit Hopper ROM init failed');
+      gb.stepFrame(0, 25000, 0);
+      gb.stepFrame(0, 25000, 1);
+      hopperTitleFb = parseStateAccount(gb.state).fb;
+      return hopperTitleFb;
+    } catch (err) {
+      console.warn('[hopper] title preview unavailable:', err?.message || err);
+      return null;
+    } finally {
+      hopperTitleInFlight = null;
+    }
+  })();
+  return hopperTitleInFlight;
+}
+
+function renderHopperTitlePreview() {
+  if (currentView !== 'bit_hopper' || arcadeRunActive || arcadeGameOverInfo) return;
+  if (!hopperTitleFb) {
+    ensureHopperTitlePreview().then((fb) => {
+      if (fb && currentView === 'bit_hopper' && !arcadeRunActive && !arcadeGameOverInfo) renderHopperTitlePreview();
+    });
+    return;
+  }
+  renderFbToRgba(hopperTitleFb, imgData.data, { theme: 'hopper', scale: 3 });
+  ctx.putImageData(imgData, 0, 0);
+  if (viewer?.updateScreen) viewer.updateScreen();
+}
+
+function renderGameTitlePreview(game = activeArcadeGame) {
+  if (game === 'bit_hopper') renderHopperTitlePreview();
+  else renderTetrisTitlePreview();
+}
+
+function decodeArcadeMetrics(state22560, game = activeArcadeGame) {
+  return game === 'bit_hopper' ? decodeLocalHopperMetrics(state22560) : decodeLocalTetrisMetrics(state22560);
+}
+
+function emptyArcadeMetrics(game = activeArcadeGame) {
+  return { score: 0, lines: 0, level: game === 'bit_hopper' ? 1 : 0 };
+}
+
 function hideScrubStrip() {
   scrubStrip.hidden = true;
 }
@@ -951,7 +1095,7 @@ function renderSolanaState(state) {
   const st = w[0];
   const hasDanger = w[0x4b];
   let theme = 'violet';
-  if (activeCart?.mode === 'game') theme = 'game';
+  if (activeCart?.mode === 'game') theme = activeCart.id === 'bit_hopper' ? 'hopper' : 'game';
   else if (st === 0xa1) theme = 'signed';
   else if (st === 0xee || hasDanger) theme = 'danger';
 
@@ -1296,7 +1440,36 @@ function storeArcadeStatus(data) {
 
 function applyArcadeStatus(data) {
   storeArcadeStatus(data);
+  honorActiveLeaseCart();
   updateTetrisUI();
+}
+
+// After a reload, the backend may still hold a leased cabinet for this player
+// (activeSlotPubkey + activeCartId). Switch to that cartridge's arcade view so the
+// player lands back on the game they were playing.
+function honorActiveLeaseCart() {
+  const p = arcadePlayer;
+  if (!p?.activeSlotPubkey || !p?.activeCartId) return;
+  const leaseGame = p.activeCartId === 'bit_hopper' ? 'bit_hopper' : (p.activeCartId === 'tetris' ? 'tetris' : null);
+  if (!leaseGame || leaseGame === activeArcadeGame) return;
+  if (arcadeRunActive || arcadeSlotPubkey || arcadeBootBusy || leaveBusy) return;
+  if (leaseHonorTimer) return;
+  const trySwitch = () => {
+    leaseHonorTimer = null;
+    const cur = arcadePlayer;
+    const cart = cur?.activeSlotPubkey
+      ? (cur.activeCartId === 'bit_hopper' ? 'bit_hopper' : (cur.activeCartId === 'tetris' ? 'tetris' : null))
+      : null;
+    if (!cart || cart === activeArcadeGame || arcadeRunActive || arcadeSlotPubkey || arcadeBootBusy || leaveBusy) return;
+    if (!isArcadeGameView(currentView)) return;
+    if (viewSwitching) {
+      leaseHonorTimer = setTimeout(trySwitch, 80);
+      return;
+    }
+    viewSwitching = true;
+    switchView(cart, { initial: true }).catch(() => {}).finally(() => { viewSwitching = false; });
+  };
+  leaseHonorTimer = setTimeout(trySwitch, 0);
 }
 
 async function refreshArcadeStatus() {
@@ -1321,6 +1494,27 @@ function updateTetrisLiveMetrics(tetris) {
   if (tLevel) tLevel.textContent = String(tetrisLastMetrics.level);
 }
 
+function arcadePlayButtonLabel(game = activeArcadeGame) {
+  if (arcadeRunFinished) return 'Play Again';
+  return game === 'bit_hopper' ? 'Play Bit Hopper' : 'Play Tetris';
+}
+
+function applyArcadeGameChrome(game = activeArcadeGame) {
+  const hopper = game === 'bit_hopper';
+  if (arcadeWinTitle) arcadeWinTitle.textContent = hopper ? 'Bit Hopper on Solana' : 'Tetris on Solana';
+  if (arcadeCartImg) arcadeCartImg.src = hopper ? 'assets/carts/bit_hopper.webp?v=1' : 'assets/carts/tetris.webp?v=5';
+  if (arcadeGameName) arcadeGameName.textContent = hopper ? 'Bit Hopper' : 'Tetris';
+  if (arcadeGameSub) arcadeGameSub.textContent = hopper ? 'GrokBoy · Live on Solana · 5 cabinets' : 'Live on Solana · 5 arcade cabinets';
+  if (tLinesLabel) tLinesLabel.textContent = hopper ? 'Chips' : 'Lines';
+  if (tLevelLabel) tLevelLabel.textContent = hopper ? 'Speed' : 'Level';
+  if (leaderboardSub) {
+    leaderboardSub.textContent = hopper
+      ? 'Live Bit Hopper scores verified on Solana. Your first game is free.'
+      : 'Live Tetris scores verified on Solana. Your first game is free.';
+  }
+  if (startTetrisRunBtn) startTetrisRunBtn.textContent = arcadePlayButtonLabel(game);
+}
+
 function updateTetrisUI() {
   const p = arcadePlayer;
   const canPlay = Boolean(p?.canPlay);
@@ -1332,7 +1526,11 @@ function updateTetrisUI() {
   }
   if (tetrisCabinetPill) tetrisCabinetPill.textContent = arcadeCabinetLabel(arcadeConfig.poolAvailable, arcadeConfig.poolTotal);
   if (tetrisBestPill) {
-    const bestLabel = arcadeBestLabel(p?.bestScore);
+    const gameBest = p?.gameBests?.[activeArcadeGame];
+    const bestScore = gameBest?.bestScore != null
+      ? gameBest.bestScore
+      : (activeArcadeGame === 'tetris' ? p?.bestScore : 0);
+    const bestLabel = arcadeBestLabel(bestScore);
     tetrisBestPill.hidden = !bestLabel;
     tetrisBestPill.textContent = bestLabel;
   }
@@ -1377,7 +1575,7 @@ function updateTetrisUI() {
   if (tetrisLiveBox) tetrisLiveBox.hidden = !live;
   if (tetrisStartBox) tetrisStartBox.hidden = live || !canPlay || arcadeBootBusy;
   if (startTetrisRunBtn) {
-    startTetrisRunBtn.textContent = arcadeRunFinished ? 'Play Again' : 'Play Tetris';
+    startTetrisRunBtn.textContent = arcadePlayButtonLabel();
     startTetrisRunBtn.disabled = arcadeBootBusy;
   }
   if (tetrisHandle) tetrisHandle.textContent = arcadeCleanName(p?.displayName || tetrisNameInput?.value) || 'Player';
@@ -1392,7 +1590,11 @@ function updateTetrisUI() {
     if (go) {
       if (tetrisGameOverTitle) tetrisGameOverTitle.textContent = `Game Over · Score ${Number(go.score || 0).toLocaleString('en-US')}`;
       if (tetrisGameOverMeta) {
-        tetrisGameOverMeta.textContent = `${Number(go.lines || 0).toLocaleString('en-US')} lines · Level ${arcadeLevelNum(go.level)}${go.freeRunEnded ? ' · Free game complete' : ''}`;
+        const count = Number(go.lines || 0);
+        const freeTail = go.freeRunEnded ? ' · Free game complete' : '';
+        tetrisGameOverMeta.textContent = activeArcadeGame === 'bit_hopper'
+          ? `${count.toLocaleString('en-US')} ${count === 1 ? 'chip' : 'chips'} · Speed ${arcadeLevelNum(go.level)}${freeTail}`
+          : `${count.toLocaleString('en-US')} lines · Level ${arcadeLevelNum(go.level)}${freeTail}`;
       }
       if (tetrisGameOverLink) {
         if (go.sig) {
@@ -1443,7 +1645,7 @@ function stopArcadeTopupPolling() {
 
 function syncArcadePolling() {
   if (!arcadeTopupStatus || !tetrisTopupDetails) return;
-  const openOnTetris = currentView === 'tetris' && !tetrisTopupDetails.hidden && tetrisTopupDetails.open;
+  const openOnTetris = isArcadeGameView(currentView) && !tetrisTopupDetails.hidden && tetrisTopupDetails.open;
   const shouldPoll = openOnTetris && Boolean(arcadePlayer?.senderWallet);
   if (!shouldPoll) {
     stopArcadeTopupPolling();
@@ -1451,7 +1653,7 @@ function syncArcadePolling() {
   }
   if (!arcadeTopupTimer) {
     arcadeTopupTimer = setInterval(() => {
-      if (currentView !== 'tetris' || !tetrisTopupDetails.open || !arcadePlayer?.senderWallet) {
+      if (!isArcadeGameView(currentView) || !tetrisTopupDetails.open || !arcadePlayer?.senderWallet) {
         stopArcadeTopupPolling();
         return;
       }
@@ -1463,7 +1665,7 @@ function syncArcadePolling() {
 }
 
 async function checkArcadeTopup({ manual = false } = {}) {
-  if (arcadeTopupChecking || currentView !== 'tetris') return null;
+  if (arcadeTopupChecking || !isArcadeGameView(currentView)) return null;
   if (manual && !arcadePlayer?.senderWallet) {
     setTetrisMsg('Save your sending wallet in Step 1 first to unlock deposits.', { highlight: true });
     return null;
@@ -1483,7 +1685,7 @@ async function checkArcadeTopup({ manual = false } = {}) {
       const games = arcadeGamesFromCredits(newlyTxs);
       const solText = newlyLamports > 0 ? `${solAmount(newlyLamports, 4)} SOL · ` : '';
       setTetrisMsg(
-        `Added ~${games} ${games === 1 ? 'game' : 'games'} (${solText}verified on Solana). Click Play Tetris to start.`,
+        `Added ~${games} ${games === 1 ? 'game' : 'games'} (${solText}verified on Solana). Click Play ${activeGameCart().title} to start.`,
         { ok: true },
       );
       refreshArcadeStatus().catch(() => {});
@@ -1597,7 +1799,7 @@ async function abortArcadeRun(err) {
 
 function handleGameHold(name, down) {
   if (!GAME_HOLD_KEYS.has(name)) return;
-  if (currentView !== 'tetris' || !arcadeRunActive) return;
+  if (!isArcadeGameView(currentView) || !arcadeRunActive) return;
   const bit = BTN_MAP[name];
   if (!bit) return;
   notifyViewerInput();
@@ -1606,7 +1808,7 @@ function handleGameHold(name, down) {
     if (name !== 'start' && name !== 'select') heldGameMask |= bit;
     tapGameMask |= bit;
     arcadeMenuIdleSettle = 16;
-    if (name === 'start' && arcadeLastFrameCount < 256) {
+    if (name === 'start' && activeArcadeGame === 'tetris' && arcadeLastFrameCount < 256) {
       queuedTitleStart = true;
       titleLoadingShown = true;
       setTetrisMsg('Loading Tetris title screen on Solana…');
@@ -1618,7 +1820,9 @@ function handleGameHold(name, down) {
 }
 
 async function attemptStartTetrisRun() {
-  if (currentView !== 'tetris' || arcadeBootBusy || arcadeRunActive) return;
+  if (!isArcadeGameView(currentView) || arcadeBootBusy || arcadeRunActive) return;
+  const gameId = activeArcadeGame;
+  const gameCart = activeGameCart(gameId);
   if (busy) {
     try { await waitForIdle(); } catch { return; }
   }
@@ -1658,8 +1862,8 @@ async function attemptStartTetrisRun() {
     gameRowEl = null;
     localGb = null;
     const firstBoot = !arcadeEverBooted;
-    const tetrisRomBytes = await loadTetrisRomBytes();
-    const r = await arcadeApi('boot', { method: 'POST', body: { cartId: 'tetris', displayName: name } });
+    const romBytes = gameId === 'bit_hopper' ? await loadHopperRomBytes() : await loadTetrisRomBytes();
+    const r = await arcadeApi('boot', { method: 'POST', body: { cartId: activeArcadeGame, displayName: name } });
     if (r.status === 400 || r.data?.code === 'NAME_REQUIRED') {
       flagNameRequired(r.data?.error || ARCADE_NAME_REQUIRED_MSG);
       return;
@@ -1688,29 +1892,29 @@ async function attemptStartTetrisRun() {
     arcadeGameOverInfo = null;
     arcadeRunFinished = false;
     arcadeEverBooted = true;
-    activeCart = TETRIS_CART;
-    activeRomPubkey = deployment?.roms?.tetris?.pubkey || null;
+    activeCart = gameCart;
+    activeRomPubkey = deployment?.roms?.[gameId]?.pubkey || null;
     mPageLabel.textContent = 'Screen';
     gameHelp.hidden = false;
-    tetrisLastMetrics = { score: 0, lines: 0, level: 0 };
+    tetrisLastMetrics = emptyArcadeMetrics(gameId);
     setTetrisLatestTx(d.signature || null);
     updateTetrisLiveMetrics();
-    if (firstBoot && (!viewer || typeof viewer.getSeatedCartridge !== 'function' || viewer.getSeatedCartridge() !== 'tetris')) {
-      playCartridgeInsertFor(TETRIS_CART, null);
+    if (firstBoot && (!viewer || typeof viewer.getSeatedCartridge !== 'function' || viewer.getSeatedCartridge() !== gameId)) {
+      playCartridgeInsertFor(gameCart, null);
     }
     applyArcadeStatus({ player: d.player, poolAvailable: d.poolAvailable });
     const st = parseArcadeState(d.stateBase64);
-    arcadeLocalGb = new GameBoy(tetrisRomBytes);
+    arcadeLocalGb = new GameBoy(romBytes);
     arcadeLocalGb.state.set(st.raw);
     arcadeLastFrameCount = Number(st.frameCount || 0);
-    const initMetrics = decodeLocalTetrisMetrics(arcadeLocalGb.state);
+    const initMetrics = decodeArcadeMetrics(arcadeLocalGb.state, gameId);
     arcadeInGameSeen = Boolean(initMetrics.inActiveGameplay);
     arcadeLocalGameOver = false;
     arcadeRunPeakScore = 0;
     arcadePendingFrames = [];
     arcadeInFlightCount = 0;
     arcadeSnapshots = new Map([[arcadeLastFrameCount, arcadeLocalGb.state.slice(0, 16800)]]);
-    autoSkipCreditsPending = arcadeLastFrameCount < 256;
+    autoSkipCreditsPending = gameId === 'tetris' && arcadeLastFrameCount < 256;
     arcadeMenuIdleSettle = autoSkipCreditsPending ? 16 : 0;
     if (tetrisTopupDetails) tetrisTopupDetails.open = false;
     resetTetrisTxFeed();
@@ -1772,9 +1976,9 @@ async function leaveCabinet() {
     }
     queuedTitleStart = false;
     titleLoadingShown = false;
-    tetrisLastMetrics = { score: 0, lines: 0, level: 0 };
+    tetrisLastMetrics = emptyArcadeMetrics();
     updateTetrisLiveMetrics();
-    if (currentView === 'tetris') renderTetrisTitlePreview();
+    if (isArcadeGameView(currentView) && currentView === activeArcadeGame) renderGameTitlePreview(activeArcadeGame);
     updateTetrisUI();
     refreshArcadeStatus().catch(() => {});
     loadLeaderboard({ silent: true }).catch(() => {});
@@ -1788,7 +1992,7 @@ async function leaveCabinet() {
 }
 
 function startArcadeLocalTicker(epoch) {
-  const frameInsns = TETRIS_CART?.onchain?.maxInsns ?? 17000;
+  const frameInsns = activeGameCart()?.onchain?.maxInsns ?? 17000;
   const STEP_MS = 1000 / ARCADE_TARGET_FPS;
   let lastTickTs = performance.now();
   let acc = 0;
@@ -1827,7 +2031,10 @@ function startArcadeLocalTicker(epoch) {
         break;
       }
       const curFfe1 = arcadeLocalGb.state[16769];
-      if (!arcadeInGameSeen && !autoSkipCreditsPending && arcadeLastFrameCount >= 256 && isArcadeStaticMenuFfe1(curFfe1)) {
+      const titleMenuStatic = activeArcadeGame === 'bit_hopper'
+        ? arcadeLocalGb.state[8320 + 2] === 0x00
+        : (!arcadeInGameSeen && !autoSkipCreditsPending && arcadeLastFrameCount >= 256 && isArcadeStaticMenuFfe1(curFfe1));
+      if (titleMenuStatic) {
         if ((heldGameMask | tapGameMask) !== 0) {
           arcadeMenuIdleSettle = 16;
         } else if (arcadeMenuIdleSettle > 0) {
@@ -1855,7 +2062,7 @@ function startArcadeLocalTicker(epoch) {
         titleLoadingShown = false;
         setTetrisMsg('');
       }
-      const m = decodeLocalTetrisMetrics(arcadeLocalGb.state);
+      const m = decodeArcadeMetrics(arcadeLocalGb.state);
       if (m.inActiveGameplay) arcadeInGameSeen = true;
       if (arcadeInGameSeen && m.score !== null && m.score > arcadeRunPeakScore) {
         arcadeRunPeakScore = m.score;
@@ -1871,8 +2078,9 @@ function startArcadeLocalTicker(epoch) {
         realInsns: arcadeLocalGb.lastRealInsns,
         lastInsns: st.lastInsns,
         haltFf: st.haltFf,
-        ffe1: m.ffe1,
+        ffe1: m.ffe1 ?? 0,
         maxInsns: frameInsns,
+        cartId: activeArcadeGame,
       });
       arcadePendingFrames.push({
         frameCount: st.frameCount,
@@ -1907,10 +2115,27 @@ function startArcadeLocalTicker(epoch) {
   scheduleNext();
 }
 
+function arcadeRunTelemetry(data) {
+  const raw = (data && (data.tetris || data.hopper || data.game || data.bit_hopper)) || {};
+  const chipsRaw = Number(raw.chips);
+  const hasChips = raw.chips != null && Number.isFinite(chipsRaw);
+  const lines = activeArcadeGame === 'bit_hopper' && hasChips ? chipsRaw : Number(raw.lines || 0);
+  const levelRaw = raw.level != null ? raw.level : raw.speed;
+  return {
+    score: Number(raw.score || 0),
+    runBestScore: Number(raw.runBestScore || 0),
+    lines,
+    chips: hasChips ? chipsRaw : Number(raw.lines || 0),
+    level: arcadeLevelNum(levelRaw),
+    gameOver: Boolean(raw.gameOver),
+    freeRunJustEnded: Boolean(raw.freeRunJustEnded),
+  };
+}
+
 async function runArcadeCommitLoop(epoch) {
   const slotPubkey = arcadeSlotPubkey;
   if (!slotPubkey) throw new Error('No active Mainnet cabinet.');
-  const gameCfg = TETRIS_CART?.onchain || {};
+  const gameCfg = activeGameCart()?.onchain || {};
   const txCuLimit = gameCfg.cuLimit ?? 1_400_000;
   let transientFailures = 0;
   let cuBudgetOverride = null;
@@ -1998,9 +2223,11 @@ async function runArcadeCommitLoop(epoch) {
     storeArcadeStatus({ player: d.player, poolAvailable: d.poolAvailable });
     const sigs = Array.isArray(d.signatures) && d.signatures.length ? d.signatures : (d.signature ? [d.signature] : []);
     setTetrisLatestTx(sigs[sigs.length - 1] || null);
-    const tet = d.tetris || {};
+    const tet = arcadeRunTelemetry(d);
     const onchainScore = Math.max(Number(tet.runBestScore || 0), Number(tet.score || 0));
     const liveScore = Math.max(onchainScore, arcadeRunPeakScore);
+    const finalChips = Number(tet.chips ?? tet.lines ?? 0);
+    const finalLevel = arcadeLevelNum(tet.level);
     for (let i = 0; i < sigs.length; i++) {
       const isFinalDeathSig = Boolean(tet.gameOver) && i === sigs.length - 1;
       if (isFinalDeathSig) {
@@ -2008,12 +2235,14 @@ async function runArcadeCommitLoop(epoch) {
           title: 'Game over · Score ' + onchainScore.toLocaleString('en-US'),
           tag: 'FINAL',
           tagCls: 'tag-ok',
-          meta: Number(tet.lines || 0).toLocaleString('en-US') + ' lines · Level ' + arcadeLevelNum(tet.level),
+          meta: activeArcadeGame === 'bit_hopper'
+            ? `${finalChips.toLocaleString('en-US')} ${finalChips === 1 ? 'chip' : 'chips'} · Speed ${finalLevel}`
+            : Number(tet.lines || 0).toLocaleString('en-US') + ' lines · Level ' + finalLevel,
           txSig: sigs[i],
         });
       } else {
         tetrisMoveNum++;
-        const inputs = arcadeInputLabel(packed.batchMasks[i] || 0);
+        const inputs = arcadeInputLabel(packed.batchMasks[i] || 0, activeArcadeGame);
         pushTetrisTxRow({
           title: inputs ? ('Move #' + tetrisMoveNum + ' · ' + inputs) : ('Move #' + tetrisMoveNum),
           tag: 'LIVE',
@@ -2086,6 +2315,16 @@ function renderLeaderboardError(message) {
   }
 }
 
+function resetLeaderboardForGame(game = activeArcadeGame) {
+  if (lastLeaderboardGame === game) return;
+  leaderboardEntries = [];
+  if (leaderboardRows) leaderboardRows.textContent = '';
+  if (leaderboardEmpty) {
+    leaderboardEmpty.hidden = false;
+    leaderboardEmpty.textContent = 'Loading leaderboard…';
+  }
+}
+
 function renderLeaderboard(entries) {
   if (!leaderboardRows || !leaderboardEmpty) return;
   leaderboardRows.textContent = '';
@@ -2138,39 +2377,45 @@ function renderLeaderboard(entries) {
   }
 }
 
-async function loadLeaderboard({ silent = false } = {}) {
+async function loadLeaderboard({ silent = false, game = activeArcadeGame } = {}) {
+  const requestGame = game === 'bit_hopper' ? 'bit_hopper' : 'tetris';
   const seq = ++leaderboardReqSeq;
+  const hadSameGame = leaderboardLoadedOnce && lastLeaderboardGame === requestGame;
   if (!silent && refreshLeaderboardBtn) refreshLeaderboardBtn.disabled = true;
-  if (!silent && leaderboardEmpty && !leaderboardEntries.length) {
+  if (!silent && leaderboardEmpty && (!leaderboardEntries.length || lastLeaderboardGame !== requestGame)) {
     leaderboardEmpty.hidden = false;
     leaderboardEmpty.textContent = 'Loading leaderboard…';
   }
   try {
-    const r = await arcadeApi('leaderboard');
+    const r = await arcadeApi(`leaderboard?game=${encodeURIComponent(requestGame)}`);
     if (seq !== leaderboardReqSeq) return;
     if (!r.ok || r.data?.ok !== true) {
-      if (!silent || !leaderboardLoadedOnce) {
+      if (!silent || !hadSameGame) {
         renderLeaderboardError(r.status === 404
           ? 'Leaderboard is unavailable in offline preview.'
           : (r.data?.error || `Could not load leaderboard (HTTP ${r.status}).`));
+        lastLeaderboardGame = requestGame;
       }
       return;
     }
     if (typeof r.data.sponsorPubkey === 'string' && r.data.sponsorPubkey) arcadeConfig.sponsorPubkey = r.data.sponsorPubkey;
     leaderboardEntries = Array.isArray(r.data.entries) ? r.data.entries : [];
     const renderKey = JSON.stringify({
+      game: requestGame,
       entries: leaderboardEntries,
       self: arcadePlayer?.senderWallet || null,
       selfName: arcadePlayer?.displayName || null,
     });
     if (leaderboardLoadedOnce && renderKey === lastLeaderboardRenderKey) return;
     leaderboardLoadedOnce = true;
+    lastLeaderboardGame = requestGame;
     lastLeaderboardRenderKey = renderKey;
     renderLeaderboard(leaderboardEntries);
   } catch (err) {
     if (seq !== leaderboardReqSeq) return;
-    if (!silent || !leaderboardLoadedOnce) {
+    if (!silent || !hadSameGame) {
       renderLeaderboardError(err?.message ? `Could not load leaderboard: ${err.message}` : 'Could not load leaderboard.');
+      lastLeaderboardGame = requestGame;
     }
   } finally {
     if (seq === leaderboardReqSeq && refreshLeaderboardBtn) refreshLeaderboardBtn.disabled = false;
@@ -2194,7 +2439,7 @@ async function walletMatchesSender(detected, senderWallet) {
 function startArcadeViewPolling() {
   if (arcadeViewTimer) return;
   arcadeViewTimer = setInterval(() => {
-    if (currentView !== 'tetris') return;
+    if (!isArcadeGameView(currentView) || viewSwitching) return;
     refreshTetrisViewData({ silent: true });
   }, 15000);
 }
@@ -2207,30 +2452,44 @@ function stopArcadeViewPolling() {
 }
 
 function refreshTetrisViewData({ silent = false } = {}) {
-  if (arcadeRefreshInFlight) return arcadeRefreshInFlight;
-  arcadeRefreshInFlight = (async () => {
+  const game = activeArcadeGame;
+  if (arcadeRefreshInFlight && arcadeRefreshInFlightGame === game) return arcadeRefreshInFlight;
+  const pending = (async () => {
     const [statusRes] = await Promise.all([
       refreshArcadeStatus().then(() => ({ ok: true })).catch((err) => ({ ok: false, err })),
-      loadLeaderboard({ silent }).catch(() => {}),
+      loadLeaderboard({ silent, game }).catch(() => {}),
     ]);
-    if (!statusRes.ok && !silent && currentView === 'tetris') {
+    if (!statusRes.ok && !silent && isArcadeGameView(currentView)) {
       setTetrisMsg(statusRes.err?.message || 'Could not reach the Mainnet arcade. Retrying automatically…', { highlight: true });
     }
     return statusRes;
-  })().finally(() => { arcadeRefreshInFlight = null; });
-  return arcadeRefreshInFlight;
+  })();
+  arcadeRefreshInFlight = pending;
+  arcadeRefreshInFlightGame = game;
+  pending.finally(() => {
+    if (arcadeRefreshInFlight === pending) {
+      arcadeRefreshInFlight = null;
+      arcadeRefreshInFlightGame = null;
+    }
+  }).catch(() => {});
+  return pending;
 }
 
 function applyViewChrome(view) {
-  const isTetris = view === 'tetris';
-  viewSignaturesBtn.classList.toggle('active', !isTetris);
-  viewSignaturesBtn.setAttribute('aria-selected', String(!isTetris));
-  viewTetrisBtn.classList.toggle('active', isTetris);
-  viewTetrisBtn.setAttribute('aria-selected', String(isTetris));
-  sigLeftCol.hidden = isTetris;
-  sigRightCol.hidden = isTetris;
-  tetrisLeftCol.hidden = !isTetris;
-  tetrisRightCol.hidden = !isTetris;
+  const isArcade = isArcadeGameView(view);
+  viewSignaturesBtn.classList.toggle('active', !isArcade);
+  viewSignaturesBtn.setAttribute('aria-selected', String(!isArcade));
+  viewTetrisBtn.classList.toggle('active', view === 'tetris');
+  viewTetrisBtn.setAttribute('aria-selected', String(view === 'tetris'));
+  if (viewHopperBtn) {
+    viewHopperBtn.classList.toggle('active', view === 'bit_hopper');
+    viewHopperBtn.setAttribute('aria-selected', String(view === 'bit_hopper'));
+  }
+  sigLeftCol.hidden = isArcade;
+  sigRightCol.hidden = isArcade;
+  tetrisLeftCol.hidden = !isArcade;
+  tetrisRightCol.hidden = !isArcade;
+  if (isArcade) applyArcadeGameChrome(view);
   requestAnimationFrame(syncColumnMaxHeight);
 }
 
@@ -2238,26 +2497,55 @@ function syncViewHash(view) {
   try {
     const url = new URL(location.href);
     url.searchParams.delete('view');
-    url.hash = view === 'tetris' ? 'tetris' : '';
+    url.hash = view === 'tetris' ? 'tetris' : (view === 'bit_hopper' ? 'hopper' : '');
     history.replaceState(null, '', url);
   } catch { /* ignore */ }
 }
 
-async function enterTetrisView({ animateInsertRect = null, fromCartClick = false } = {}) {
+async function enterArcadeView(gameId = 'tetris', { animateInsertRect = null, fromCartClick = false } = {}) {
+  const targetGame = gameId === 'bit_hopper' ? 'bit_hopper' : 'tetris';
+  const prevGame = activeArcadeGame;
+  const switchingGame = prevGame !== targetGame;
+  if (switchingGame) {
+    if (arcadeSlotPubkey) {
+      await leaveCabinet();
+    } else if (arcadeRunActive) {
+      await haltGameLoop();
+      arcadeRunActive = false;
+      arcadeRunFinished = true;
+      arcadeGameOverInfo = null;
+    }
+  }
   await haltGameLoop();
   heldGameMask = 0;
   tapGameMask = 0;
   gameRowEl = null;
   localGb = null;
-  activeCart = TETRIS_CART;
-  activeRomPubkey = deployment?.roms?.tetris?.pubkey || null;
+  activeArcadeGame = targetGame;
+  const gameCart = activeGameCart(targetGame);
+  activeCart = gameCart;
+  activeRomPubkey = deployment?.roms?.[targetGame]?.pubkey || null;
   downloadRomBtn.hidden = true;
   mPageLabel.textContent = 'Screen';
   gameHelp.hidden = false;
+  applyArcadeGameChrome(targetGame);
   if (fromCartClick && animateInsertRect && viewer && typeof viewer.playCartridgeInsert === 'function') {
-    viewer.playCartridgeInsert('tetris', { fromRect: animateInsertRect });
+    viewer.playCartridgeInsert(targetGame, { fromRect: animateInsertRect });
   } else {
-    seatViewerCartridge('tetris');
+    seatViewerCartridge(targetGame);
+  }
+  if (switchingGame) {
+    arcadeRunFinished = false;
+    arcadeGameOverInfo = null;
+    queuedTitleStart = false;
+    titleLoadingShown = false;
+    tetrisLastTxSig = null;
+    setTetrisLatestTx(null);
+    tetrisLastMetrics = emptyArcadeMetrics(targetGame);
+    updateTetrisLiveMetrics();
+    resetTetrisTxFeed();
+    resetLeaderboardForGame(targetGame);
+    setTetrisMsg('');
   }
   if (arcadeRunActive && arcadeSlotPubkey) {
     updateTetrisLiveMetrics();
@@ -2266,12 +2554,12 @@ async function enterTetrisView({ animateInsertRect = null, fromCartClick = false
   } else {
     arcadeGameOverInfo = null;
     updateTetrisUI();
-    renderTetrisTitlePreview();
+    renderGameTitlePreview(targetGame);
   }
   startArcadeViewPolling();
-  refreshTetrisViewData()
+  refreshTetrisViewData({ silent: false })
     .then(() => {
-      if (currentView === 'tetris' && !arcadeRunActive && !arcadeGameOverInfo) renderTetrisTitlePreview();
+      if (currentView === targetGame && !arcadeRunActive && !arcadeGameOverInfo) renderGameTitlePreview(targetGame);
     })
     .catch(() => {});
 }
@@ -2307,13 +2595,13 @@ async function enterSignaturesView() {
 }
 
 async function switchView(next, { initial = false, animateInsertRect = null, fromCartClick = false } = {}) {
-  const view = next === 'tetris' ? 'tetris' : 'signatures';
+  const view = isArcadeGameView(next) ? next : 'signatures';
   if (!initial && view === currentView) return;
   currentView = view;
   if (!initial) syncViewHash(view);
   applyViewChrome(view);
-  if (view === 'tetris') {
-    await enterTetrisView({ animateInsertRect, fromCartClick });
+  if (isArcadeGameView(view)) {
+    await enterArcadeView(view, { animateInsertRect, fromCartClick });
   } else {
     await enterSignaturesView();
   }
@@ -2367,7 +2655,7 @@ async function selectSignatureCart(cart, sourceBtn = null) {
   }
 }
 
-async function handleTetrisCartClick(btn) {
+async function handleArcadeCartClick(btn, gameId = 'tetris') {
   if (viewSwitching || busy || arcadeBootBusy || leaveBusy || currentView !== 'signatures') return;
   const art = btn && (btn.querySelector('.cart-art') || btn);
   const rect = art && typeof art.getBoundingClientRect === 'function' ? art.getBoundingClientRect() : null;
@@ -2376,7 +2664,7 @@ async function handleTetrisCartClick(btn) {
     : null;
   viewSwitching = true;
   try {
-    await switchView('tetris', { animateInsertRect: fromRect, fromCartClick: true });
+    await switchView(gameId, { animateInsertRect: fromRect, fromCartClick: true });
     await refreshTetrisViewData().catch(() => {});
     const preferredName = arcadeCleanName(tetrisNameInput?.value || savedArcadeName() || arcadePlayer?.displayName || '');
     if (arcadeNameValid(preferredName) && arcadePlayer?.canPlay) {
@@ -2482,8 +2770,9 @@ function makeCartButton(cart, { onSelect = null } = {}) {
   btn.dataset.mode = cart.mode || '';
   btn.setAttribute('aria-label', cart.fullTitle);
   const tagHtml = cart.tag ? `<span class="tag ${cart.tagCls}">${cart.tag}</span>` : '';
+  const artVer = cart.id === 'bit_hopper' ? 1 : 5;
   btn.innerHTML =
-    `<span class="cart-art-wrap"><img class="cart-art" src="assets/carts/${cart.id}.webp?v=5" alt="" width="440" height="520" decoding="async" /></span>` +
+    `<span class="cart-art-wrap"><img class="cart-art" src="assets/carts/${cart.id}.webp?v=${artVer}" alt="" width="440" height="520" decoding="async" /></span>` +
     `<span class="cart-meta"><span class="cart-title">${cart.title}${tagHtml}</span></span>`;
   btn.addEventListener('click', () => (onSelect ? onSelect(btn) : selectSignatureCart(cart, btn)));
   return btn;
@@ -2491,7 +2780,9 @@ function makeCartButton(cart, { onSelect = null } = {}) {
 
 for (const c of SIGN_CARTS) cartGrid.appendChild(makeCartButton(c));
 if (tetrisCartSlot) {
-  tetrisCartSlot.appendChild(makeCartButton(TETRIS_CART, { onSelect: (btn) => handleTetrisCartClick(btn) }));
+  for (const cart of GAME_CARTS) {
+    tetrisCartSlot.appendChild(makeCartButton(cart, { onSelect: (btn) => handleArcadeCartClick(btn, cart.id) }));
+  }
 }
 
 let activeProofFilter = 'All';
@@ -2619,6 +2910,7 @@ function requestViewSwitch(view) {
 
 viewSignaturesBtn.addEventListener('click', () => requestViewSwitch('signatures'));
 viewTetrisBtn.addEventListener('click', () => requestViewSwitch('tetris'));
+if (viewHopperBtn) viewHopperBtn.addEventListener('click', () => requestViewSwitch('bit_hopper'));
 
 window.addEventListener('hashchange', () => {
   const next = arcadeViewFromLocation(location.hash, location.search);
@@ -2675,7 +2967,7 @@ window.addEventListener('keydown', (e) => {
     return;
   }
   if (isTypingTarget(e.target)) return;
-  if (currentView === 'tetris') {
+  if (isArcadeGameView(currentView)) {
     if (!arcadeRunActive) {
       if (e.code === 'Enter' && !e.repeat && tetrisStartBox && !tetrisStartBox.hidden && !arcadeBootBusy) {
         e.preventDefault();
@@ -2707,7 +2999,7 @@ window.addEventListener('keyup', (e) => {
   const name = KEY_MAP[e.code];
   if (!name) return;
   if (viewer) viewer.pressVisual(name, false);
-  if (currentView === 'tetris') handleGameHold(name, false);
+  if (isArcadeGameView(currentView)) handleGameHold(name, false);
 });
 
 window.addEventListener('blur', () => {
@@ -2971,11 +3263,11 @@ async function initViewer3D() {
   if (viewer || viewerLoading) return;
   viewerLoading = true;
   try {
-    const mod = await import('./viewer3d.js?v=22');
+    const mod = await import('./viewer3d.js?v=23');
     const instance = await mod.createModRetroViewer(viewer3dMount, canvas, {
       onButtonDown: (name) => {
         notifyViewerInput();
-        if (currentView === 'tetris') {
+        if (isArcadeGameView(currentView)) {
           if (!arcadeRunActive && name === 'start') {
             attemptStartTetrisRun();
             return;
@@ -2986,13 +3278,13 @@ async function initViewer3D() {
         }
       },
       onButtonUp: (name) => {
-        if (currentView === 'tetris') handleGameHold(name, false);
+        if (isArcadeGameView(currentView)) handleGameHold(name, false);
       },
     });
     viewer = instance;
     viewerLoading = false;
     if (signingActive) viewer.setSigning(true);
-    if (currentView === 'tetris') seatViewerCartridge('tetris');
+    if (isArcadeGameView(currentView)) seatViewerCartridge(activeArcadeGame);
     else seatViewerCartridge(sigCart ? sigCart.id : null);
     stage3d.classList.add('ready');
     stage3d.hidden = false;
@@ -3044,8 +3336,9 @@ async function bootstrap() {
 
   const startView = arcadeViewFromLocation(location.hash, location.search);
   currentView = startView;
+  if (isArcadeGameView(startView)) activeArcadeGame = startView;
   applyViewChrome(startView);
-  if (startView === 'tetris') enterTetrisView();
+  if (isArcadeGameView(startView)) enterArcadeView(startView);
   syncColumnMaxHeight();
 
   try {
@@ -3055,7 +3348,7 @@ async function bootstrap() {
     rpc = new SolanaRpc(deployment.rpcUrl);
     explorerProgramLink.href = explorerAddress(deployment.programId);
     if (!activeCart && currentView === 'signatures') mStatus.textContent = 'Standby';
-    if (currentView === 'tetris') activeRomPubkey = deployment.roms?.tetris?.pubkey || activeRomPubkey;
+    if (isArcadeGameView(currentView)) activeRomPubkey = deployment.roms?.[activeArcadeGame]?.pubkey || activeRomPubkey;
   } catch (err) {
     mStatus.textContent = 'Offline';
     mStatus.className = 'metric-v danger';

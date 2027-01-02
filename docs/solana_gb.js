@@ -66,6 +66,12 @@ const CHROMATIC_PALETTES = {
     [0x9a, 0x78, 0xdf], // #9a78df bright ModRetro lavender
     [0xf5, 0xf3, 0xff], // #f5f3ff crisp phosphor white
   ],
+  hopper: [
+    [0xc4, 0xd9, 0x5c], // #c4d95c bright GrokBoy LCD sky
+    [0x88, 0xa8, 0x24], // #88a824 mid olive skyline
+    [0x32, 0x5a, 0x24], // #325a24 dark forest buildings & road
+    [0x0f, 0x28, 0x10], // #0f2810 deep crisp sprite & pillar ink
+  ],
 };
 
 // ---------------------------------------------------------------------------

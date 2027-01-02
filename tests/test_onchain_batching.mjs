@@ -1,9 +1,9 @@
 // Proves RPC error handling and adaptive Tetris on-chain batching against real ROM frames.
 // Plain Node, no dependencies. Run: node tests/test_onchain_batching.mjs
-import { readFileSync } from 'node:fs';
+import { readFileSync, existsSync, readdirSync, statSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
-import { SolanaRpc, parseStateAccount, STATE_SIZE } from '../docs/solana_gb.js';
+import { SolanaRpc, parseStateAccount, renderFbToRgba, STATE_SIZE } from '../docs/solana_gb.js';
 import {
   GameBoy, COMPACT_STATE_SIZE, OFF_FB, FB_SIZE,
   packCompactState, unpackStateBytes, renderPpuInPlace,
@@ -197,7 +197,7 @@ try {
   assert(start !== -1 && end > start, 'arcade pure helper markers present in docs/app.js');
   const block = appSource.slice(appSource.indexOf('\n', start) + 1, end);
   const helpers = new Function(
-    `${block}\nreturn { ARCADE_STORAGE_TOKEN_KEY, ARCADE_SPONSOR_PUBKEY, ARCADE_NAME_STORAGE_KEY, ARCADE_NAME_MAX, ARCADE_NAME_REQUIRED_MSG, ARCADE_COMPETE_NAME, MAX_TRANSIENT_STEP_RETRIES, ARCADE_MAX_BATCHES_PER_STEP, ARCADE_SUBTX_CU_BUDGET, ARCADE_TARGET_FPS, ARCADE_MAX_UNCONFIRMED_FRAMES, arcadeTokenFromStorage, arcadeApiHeaders, arcadeCleanName, arcadeNameValid, arcadeGamesFromCredits, arcadeAllowanceLabel, arcadeCabinetLabel, arcadeBestLabel, arcadeLevelNum, arcadeTopupSummary, arcadeViewFromLocation, arcadeRecoverMessage, arcadeTopupLamports, arcadeNeedsTopup, isTransientArcadeStepStatus, arcadeStepRetryDelayMs, buildArcadeFrameBatch, isArcadeStaticMenuFfe1, isArcadeGameOverFfe1, decodeLocalTetrisMetrics, estimateArcadeFrameCu, packArcadeFrameBatches, arcadeStateCoreMatches };`,
+    `${block}\nreturn { ARCADE_STORAGE_TOKEN_KEY, ARCADE_SPONSOR_PUBKEY, ARCADE_NAME_STORAGE_KEY, ARCADE_NAME_MAX, ARCADE_NAME_REQUIRED_MSG, ARCADE_COMPETE_NAME, MAX_TRANSIENT_STEP_RETRIES, ARCADE_MAX_BATCHES_PER_STEP, ARCADE_SUBTX_CU_BUDGET, ARCADE_TARGET_FPS, ARCADE_MAX_UNCONFIRMED_FRAMES, arcadeTokenFromStorage, arcadeApiHeaders, arcadeCleanName, arcadeNameValid, arcadeGamesFromCredits, arcadeAllowanceLabel, arcadeCabinetLabel, arcadeBestLabel, arcadeLevelNum, arcadeTopupSummary, arcadeViewFromLocation, isArcadeGameView, arcadeInputLabel, arcadeRecoverMessage, arcadeTopupLamports, arcadeNeedsTopup, isTransientArcadeStepStatus, arcadeStepRetryDelayMs, buildArcadeFrameBatch, isArcadeStaticMenuFfe1, isArcadeGameOverFfe1, decodeLocalTetrisMetrics, decodeLocalHopperMetrics, estimateArcadeFrameCu, packArcadeFrameBatches, arcadeStateCoreMatches };`,
   )();
   assert(helpers.ARCADE_STORAGE_TOKEN_KEY === 'leangb_arcade_token_v1', 'arcade token storage key');
   assert(helpers.ARCADE_SPONSOR_PUBKEY === 'Competes2zprAMzXTGK5m8UG7pC9Cx5pGUJTfHgUNhcA', 'sponsor pubkey');
@@ -213,6 +213,14 @@ try {
   assert(helpers.arcadeViewFromLocation('', '?view=tetris') === 'tetris', '?view=tetris opens tetris');
   assert(helpers.arcadeViewFromLocation('#TETRIS', '') === 'tetris', 'view hash is case-insensitive');
   assert(helpers.arcadeViewFromLocation('', '?view=signatures') === 'signatures', '?view=signatures stays signatures');
+  // Bit Hopper view switch: #hopper / #bit_hopper / #bithopper / ?view=bit_hopper / ?view=hopper.
+  assert(helpers.arcadeViewFromLocation('#hopper', '') === 'bit_hopper', 'hash #hopper opens bit_hopper');
+  assert(helpers.arcadeViewFromLocation('#bit_hopper', '') === 'bit_hopper', 'hash #bit_hopper opens bit_hopper');
+  assert(helpers.arcadeViewFromLocation('#bithopper', '') === 'bit_hopper', 'hash #bithopper opens bit_hopper');
+  assert(helpers.arcadeViewFromLocation('', '?view=bit_hopper') === 'bit_hopper', '?view=bit_hopper opens bit_hopper');
+  assert(helpers.arcadeViewFromLocation('', '?view=hopper') === 'bit_hopper', '?view=hopper opens bit_hopper');
+  assert(helpers.arcadeViewFromLocation('#hopper', '') === 'bit_hopper' && helpers.isArcadeGameView('bit_hopper') === true, 'Bit Hopper is an arcade game view');
+  assert(helpers.isArcadeGameView('tetris') === true && helpers.isArcadeGameView('signatures') === false, 'isArcadeGameView classification');
 
   // Leaderboard name required: trim, 1..16 chars, control chars stripped.
   assert(helpers.arcadeCleanName('  Ada  ') === 'Ada', 'name trims whitespace');
@@ -527,6 +535,119 @@ try {
   }
   assert(rollbackDiffs === 0, `rollback replay produced ${rollbackDiffs} byte diffs vs fresh GameBoy (first at ${firstRollbackDiff})`);
   assert(helpers.arcadeStateCoreMatches(rbLocalGb.state.slice(0, 16800), rbFreshGb.state) === true, 'rollback final core matches fresh state');
+
+  // -------------------------------------------------------------------------
+  // GrokBoy Bit Hopper: 2,048 B ROM telemetry, CU estimate, 12..16-frame batching.
+  // -------------------------------------------------------------------------
+  // Hopper input labels (A/UP = Jump, START = Start); Tetris labels stay Rotate/Drop.
+  assert(helpers.arcadeInputLabel(BTN_A, 'bit_hopper') === 'Jump', 'hopper A labelled Jump');
+  assert(helpers.arcadeInputLabel(BTN_UP, 'bit_hopper') === 'Jump', 'hopper UP labelled Jump');
+  assert(helpers.arcadeInputLabel(BTN_START, 'bit_hopper') === 'Start', 'hopper START labelled Start');
+  assert(helpers.arcadeInputLabel(BTN_A | BTN_START, 'bit_hopper') === 'Jump / Start', 'hopper A+START label');
+  assert(helpers.arcadeInputLabel(BTN_A, 'tetris') === 'Rotate', 'tetris A still labelled Rotate');
+  assert(helpers.arcadeInputLabel(BTN_UP, 'tetris') === 'Drop', 'tetris UP still labelled Drop');
+
+  // Synthetic decodeLocalHopperMetrics: BH magic, LE score/chips/speed, phase classes, clamp.
+  const emptyHopper = helpers.decodeLocalHopperMetrics(new Uint8Array(22560));
+  assert(emptyHopper.score === 0 && emptyHopper.lines === 0 && emptyHopper.chips === 0 && emptyHopper.level === 1 && emptyHopper.phase === 0,
+    'hopper metrics default when BH magic missing');
+  assert(emptyHopper.inActiveGameplay === false && emptyHopper.isGameOverScreen === false, 'missing BH magic is neither active nor game over');
+  const synthHop = new Uint8Array(22560);
+  synthHop[8320] = 0x42;
+  synthHop[8320 + 1] = 0x48;
+  synthHop[8320 + 2] = 0x01;
+  new DataView(synthHop.buffer).setUint32(8320 + 4, 123456, true);
+  new DataView(synthHop.buffer).setUint16(8320 + 8, 7, true);
+  synthHop[8320 + 10] = 3;
+  const synthHopM = helpers.decodeLocalHopperMetrics(synthHop);
+  assert(synthHopM.score === 123456 && synthHopM.chips === 7 && synthHopM.lines === 7 && synthHopM.level === 3 && synthHopM.phase === 1, 'hopper synthetic telemetry decode');
+  assert(synthHopM.inActiveGameplay === true && synthHopM.isGameOverScreen === false, 'hopper synthetic active classification');
+  synthHop[8320 + 2] = 0x02;
+  synthHop[8320 + 10] = 0;
+  const synthHopGo = helpers.decodeLocalHopperMetrics(synthHop);
+  assert(synthHopGo.isGameOverScreen === true && synthHopGo.inActiveGameplay === false && synthHopGo.level === 1, 'hopper game-over + speed defaults to 1');
+  new DataView(synthHop.buffer).setUint32(8320 + 4, 0xffffffff, true);
+  assert(helpers.decodeLocalHopperMetrics(synthHop).score === 999999, 'hopper score clamped to 999999');
+
+  // Real docs/roms/gb_hopper.gb stepped through title (phase 0), active gameplay (phase 1, score > 0, chip collected) and Game Over (phase 2).
+  const hopperRom = readFileSync(resolve(here, '../docs/roms/gb_hopper.gb'));
+  assert(hopperRom.length === 2048, `gb_hopper.gb length ${hopperRom.length} !== 2048`);
+  const hopGb = new GameBoy(hopperRom);
+  assert(hopGb.init() === 0, `hopper ROM init failed (${hopGb.init()})`);
+  for (let f = 0; f <= 5; f++) assert(hopGb.stepFrame(0, 25000, 1) === 0, `hopper title frame ${f} failed`);
+  const hopTitleM = helpers.decodeLocalHopperMetrics(hopGb.state);
+  assert(hopTitleM.phase === 0 && hopTitleM.inActiveGameplay === false && hopTitleM.isGameOverScreen === false, 'hopper title phase 0 classification');
+  assert(hopTitleM.score === 0 && hopTitleM.chips === 0 && hopTitleM.lines === 0 && hopTitleM.level === 1, 'hopper title telemetry zeros + speed 1');
+  assert(hopGb.state[8320] === 0x42 && hopGb.state[8320 + 1] === 0x48, 'hopper BH magic in WRAM');
+  const hopQueue = [];
+  let hopActiveM = null;
+  let hopGameOverM = null;
+  const hopFrameInsns = 10000;
+  for (let f = 6; f <= 130; f++) {
+    const joy = (f === 6 || f === 87) ? BTN_A : 0;
+    assert(hopGb.stepFrame(joy, 25000, 1) === 0, `hopper frame ${f} failed`);
+    const estCu = helpers.estimateArcadeFrameCu({ realInsns: hopGb.lastRealInsns, ffe1: 0, maxInsns: hopFrameInsns, cartId: 'bit_hopper' });
+    assert(estCu === 68_000 + hopGb.lastRealInsns * 22, `hopper estCu ${estCu} formula mismatch at frame ${f}`);
+    hopQueue.push({ frameCount: f, joypadMask: joy, maxInsns: hopFrameInsns, estCu });
+    const m = helpers.decodeLocalHopperMetrics(hopGb.state);
+    if (f === 102) hopActiveM = m;
+    if (f === 128) hopGameOverM = m;
+  }
+  assert(hopActiveM && hopActiveM.phase === 1 && hopActiveM.inActiveGameplay === true && hopActiveM.isGameOverScreen === false, 'hopper active phase 1 classification');
+  assert(hopActiveM.score === 41 && hopActiveM.chips === 1 && hopActiveM.lines === 1 && hopActiveM.level === 1, `hopper active telemetry ${JSON.stringify(hopActiveM)}`);
+  assert(hopGameOverM && hopGameOverM.phase === 2 && hopGameOverM.isGameOverScreen === true && hopGameOverM.inActiveGameplay === false, 'hopper game over phase 2 classification');
+  assert(hopGameOverM.score === 45 && hopGameOverM.chips === 1 && hopGameOverM.level === 2, `hopper game over telemetry ${JSON.stringify(hopGameOverM)}`);
+  assert(hopGameOverM.score > 0, 'hopper game over preserves positive score');
+
+  // 56 FPS CU estimate + batching: 12..16 hopper frames per sub-tx (60..75 frames per 5-tx bundle).
+  assert(helpers.estimateArcadeFrameCu({ realInsns: 500, cartId: 'bit_hopper' }) === 79_000, 'hopper realInsns CU formula');
+  assert(helpers.estimateArcadeFrameCu({ realInsns: 500 }) === 166_000, 'tetris realInsns CU formula unchanged');
+  const packedHop = helpers.packArcadeFrameBatches(hopQueue);
+  assert(packedHop.count === 75 && packedHop.batches.length === 5, `hopper bundle frames=${packedHop.count} batches=${packedHop.batches.length} (expected 75 / 5)`);
+  let hopCursor = 0;
+  for (let b = 0; b < packedHop.batches.length; b++) {
+    const bFrames = packedHop.batches[b];
+    assert(bFrames.length >= 12 && bFrames.length <= 16, `hopper batch ${b} length ${bFrames.length} outside 12..16`);
+    assert(bFrames.slice(0, -1).every((f) => f.renderPpu === 0) && bFrames[bFrames.length - 1].renderPpu === 1, `hopper batch ${b} renderPpu boundary`);
+    let sumCu = 0;
+    for (let i = 0; i < bFrames.length; i++) sumCu += hopQueue[hopCursor + i].estCu;
+    assert(sumCu <= helpers.ARCADE_SUBTX_CU_BUDGET, `hopper batch ${b} CU ${sumCu} exceeds budget`);
+    hopCursor += bFrames.length;
+  }
+  assert(hopCursor === 75, `hopper batch cursor ${hopCursor} !== 75`);
+  const hopHeavyQueue = Array.from({ length: 30 }, (_, i) => ({
+    frameCount: i + 1,
+    joypadMask: 0,
+    maxInsns: hopFrameInsns,
+    estCu: 68_000 + 1146 * 22,
+  }));
+  const packedHopHeavy = helpers.packArcadeFrameBatches(hopHeavyQueue);
+  assert(packedHopHeavy.count === 30 && packedHopHeavy.batches.length === 3, 'hopper heavy chip frames pack into 3 sub-txs');
+  assert(packedHopHeavy.batches[0].length === 13 && packedHopHeavy.batches[1].length === 13, 'hopper heavy frames pack 13 per sub-tx');
+  for (let b = 0; b < packedHopHeavy.batches.length - 1; b++) {
+    assert(packedHopHeavy.batches[b].length >= 12 && packedHopHeavy.batches[b].length <= 16, `hopper heavy batch ${b} length in 12..16`);
+    assert(packedHopHeavy.batches[b].length * 93_212 <= helpers.ARCADE_SUBTX_CU_BUDGET, `hopper heavy batch ${b} under CU budget`);
+  }
+
+  // Static docs/assets/carts/bit_hopper.webp: exists, non-empty, valid RIFF/WEBP at 440x520.
+  const hopperWebpPath = resolve(here, '../docs/assets/carts/bit_hopper.webp');
+  assert(existsSync(hopperWebpPath), 'docs/assets/carts/bit_hopper.webp exists');
+  const hopperWebp = readFileSync(hopperWebpPath);
+  assert(hopperWebp.length > 1000, `bit_hopper.webp non-empty (${hopperWebp.length} bytes)`);
+  assert(hopperWebp.toString('ascii', 0, 4) === 'RIFF' && hopperWebp.toString('ascii', 8, 12) === 'WEBP', 'bit_hopper.webp is valid RIFF/WEBP');
+  let webpW = 0, webpH = 0;
+  const webpFourcc = hopperWebp.toString('ascii', 12, 16);
+  if (webpFourcc === 'VP8X') {
+    webpW = 1 + (hopperWebp[24] | (hopperWebp[25] << 8) | (hopperWebp[26] << 16));
+    webpH = 1 + (hopperWebp[27] | (hopperWebp[28] << 8) | (hopperWebp[29] << 16));
+  } else if (webpFourcc === 'VP8 ') {
+    webpW = (hopperWebp[26] | (hopperWebp[27] << 8)) & 0x3fff;
+    webpH = (hopperWebp[28] | (hopperWebp[29] << 8)) & 0x3fff;
+  } else if (webpFourcc === 'VP8L') {
+    webpW = 1 + (((hopperWebp[22] & 0x3f) << 8) | hopperWebp[21]);
+    webpH = 1 + (((hopperWebp[24] & 0x0f) << 10) | (hopperWebp[23] << 2) | ((hopperWebp[22] & 0xc0) >> 6));
+  }
+  assert(webpW === 440 && webpH === 520, `bit_hopper.webp dimensions ${webpW}x${webpH} !== 440x520`);
 }
 
 // (e) Two-view page structure: Signatures simulation + Tetris Mainnet arcade,
@@ -537,9 +658,10 @@ try {
   const css = readFileSync(resolve(here, '../docs/style.css'), 'utf8');
   const badShort = `Competes${String.fromCharCode(0x2026)}`;
 
-  assert(html.includes('data-view="signatures"') && html.includes('data-view="tetris"'), 'view switch offers Signatures and Tetris');
-  // Two-button dock: blue GitHub link (left), recessed Signatures/Tetris tabs (center), blue Lean proofs (right).
-  assert(html.includes('id="viewSignaturesBtn"') && html.includes('id="viewTetrisBtn"'), 'two segmented dock view buttons present');
+  assert(html.includes('data-view="signatures"') && html.includes('data-view="tetris"') && html.includes('data-view="bit_hopper"'), 'view switch offers Signatures, Tetris, and Bit Hopper');
+  // Three-tab dock: blue GitHub link (left), recessed Signatures/Tetris/Bit Hopper tabs (center), blue Lean proofs (right).
+  assert(html.includes('id="viewSignaturesBtn"') && html.includes('id="viewTetrisBtn"') && html.includes('id="viewHopperBtn"'), 'three segmented dock view buttons present');
+  assert(html.includes('id="viewHopperBtn"') && html.includes('>Bit Hopper<') && html.includes('data-view="bit_hopper"'), '#viewHopperBtn tab present with Bit Hopper label');
   assert(html.includes('id="dockGithubLink"') && html.includes('href="https://github.com/socialitehermit/gameboy"'), 'blue GitHub dock button present');
   assert(html.includes('id="openProofsBtn"') && html.includes('id="proofsCountBadge"'), 'Lean proofs dock button present');
   assert(!html.includes('id="viewSwitchBtn"') && !app.includes('viewSwitchBtn'), 'old toggle switch removed');
@@ -554,26 +676,48 @@ try {
   assert(html.includes('id="startTetrisRunBtn"') && html.includes('id="leaveCabinetBtn"'), 'start and leave cabinet buttons present');
   assert(html.includes('id="leaderboardRows"') && html.includes('id="refreshLeaderboardBtn"'), 'integrated leaderboard present');
   assert(!html.includes('id="dockCabinetsBadge"') && !app.includes('dockCabinetsBadge'), 'dock cabinet badge removed');
-  assert(html.includes('style.css?v=32') && html.includes('app.js?v=62') && html.includes('viewer3d.js?v=22'), 'cache busters bumped');
+  assert(html.includes('style.css?v=33') && html.includes('app.js?v=64') && html.includes('viewer3d.js?v=23'), 'cache busters bumped');
   assert(html.includes('property="og:image" content="https://gameboy.hrmt.cc/og.png?v=2"') && html.includes('name="twitter:card" content="summary_large_image"'), 'OpenGraph and Twitter large image tags wired');
   assert(html.includes('content="100% on-chain GameBoy!"') && !html.includes('sign it on-chain'), 'human OpenGraph title and updated meta description');
   const ogBytes = readFileSync(resolve(here, '../docs/og.png'));
   assert(ogBytes[0] === 0x89 && ogBytes[1] === 0x50 && ogBytes.readUInt32BE(16) === 1200 && ogBytes.readUInt32BE(20) === 630, 'docs/og.png is a valid 1200x630 PNG');
   assert(html.includes('id="mobileGate"') && html.includes('Please open on desktop to try!'), 'desktop-only phone gate window present');
   assert(css.includes('--col-max-h') && css.includes('scrollbar-gutter: stable'), 'Tetris card bounded to controls bottom with scrollable tx feed');
-  assert(app.includes("import('./viewer3d.js?v=22')"), 'viewer3d dynamic import cache buster bumped');
+  assert(app.includes("import('./viewer3d.js?v=23')"), 'viewer3d dynamic import cache buster bumped');
+  const viewer3dSource = readFileSync(resolve(here, '../docs/viewer3d.js'), 'utf8');
+  assert(viewer3dSource.includes("./cartridge_art.js?v=11"), 'cartridge_art import cache buster bumped');
   assert(html.includes('Competes2zprAMzXTGK5m8UG7pC9Cx5pGUJTfHgUNhcA'), 'full 44-char sponsor address preserved');
   assert(html.includes('Compete…') && !html.includes(badShort), 'index.html uses Compete… shorthand only');
 
   // Restored Tetris cartridge slot on Signatures + real title screen + seated cartridge API.
   assert(html.includes('id="tetrisCartSlot"'), 'Tetris cartridge slot present under #cartGrid');
   assert(html.includes('id="cartGrid"') && html.indexOf('id="cartGrid"') < html.indexOf('id="tetrisCartSlot"'), 'Tetris cartridge slot follows #cartGrid');
+  assert(app.includes('GAME_CARTS') && app.includes("id: 'bit_hopper'") && app.includes("title: 'Bit Hopper'") && app.includes("tag: 'GROKBOY'"), 'Bit Hopper cartridge card defined alongside Tetris');
+  assert(css.includes('grid-template-columns: repeat(2, minmax(0, 1fr))') && css.includes('.tetris-cart-slot .cart-btn { width: 100%; }'), 'balanced 2-column arcade cartridge shelf');
   assert(html.includes('assets/carts/tetris.webp?v=5') && html.includes('Live on Solana · 5 arcade cabinets'), 'Tetris cartridge header strip present');
   assert(app.includes('assets/carts/${cart.id}.webp') && app.includes('TETRIS_CART'), 'Tetris cartridge card rendered from shared cart button');
   assert(app.includes('setSeatedCartridge') && app.includes('playCartridgeInsert') && app.includes('setActiveUse') && app.includes('notifyUserInput'), 'viewer3d instance API wired with feature checks');
   assert(app.includes('ensureTetrisTitlePreview') && app.includes('tetrisTitleFb') && app.includes("roms/gb_tetris.gb"), 'authentic Game Boy Tetris title preview helper present');
   assert(!app.includes('drawTetrisAttract'), 'fake purple attract poster deleted');
   assert(app.includes('Loading Tetris title screen on Solana…') && app.includes('queuedTitleStart'), 'queued Start during copyright countdown handled');
+  // Dynamic per-game arcade chrome (Tetris vs Bit Hopper labels, icons, telemetry, leaderboard).
+  assert(html.includes('id="arcadeWinTitle"') && html.includes('id="arcadeCartImg"') && html.includes('id="arcadeGameName"') && html.includes('id="arcadeGameSub"'), 'arcade header element IDs present');
+  assert(html.includes('id="tLinesLabel"') && html.includes('id="tLevelLabel"') && html.includes('id="leaderboardSub"'), 'dynamic telemetry/leaderboard label IDs present');
+  assert(app.includes("arcadeWinTitle.textContent = hopper ? 'Bit Hopper on Solana' : 'Tetris on Solana'"), 'window title switches per game');
+  assert(app.includes("assets/carts/bit_hopper.webp?v=1") && app.includes("assets/carts/tetris.webp?v=5"), 'header cartridge icon switches per game');
+  assert(app.includes("tLinesLabel.textContent = hopper ? 'Chips' : 'Lines'") && app.includes("tLevelLabel.textContent = hopper ? 'Speed' : 'Level'"), 'telemetry labels switch Score/Chips/Speed vs Score/Lines/Level');
+  assert(app.includes("leaderboardSub.textContent = hopper") && app.includes('Live Bit Hopper scores verified on Solana. Your first game is free.'), 'leaderboard subtitle switches per game');
+  assert(app.includes("startTetrisRunBtn.textContent = arcadePlayButtonLabel(game)") && app.includes("'Play Bit Hopper' : 'Play Tetris'"), 'start button label switches per game');
+  assert(app.includes('decodeLocalHopperMetrics') && app.includes('renderGameTitlePreview') && app.includes('activeArcadeGame'), 'Bit Hopper local metrics, title preview, and active game state wired');
+  assert(app.includes('loadHopperRomBytes') && app.includes("fetch('roms/gb_hopper.gb')") && app.includes('hopperRomBytesCache'), 'Bit Hopper 2,048 B ROM loader wired');
+  assert(app.includes('autoSkipCreditsPending = gameId === \'tetris\' && arcadeLastFrameCount < 256'), 'Frame-255 credits auto-skip limited to Tetris');
+  assert(app.includes("arcadeLocalGb.state[8320 + 2] === 0x00"), 'Bit Hopper static title phase 0 pauses the local ticker');
+  assert(app.includes("estimateArcadeFrameCu({") && app.includes("cartId: activeArcadeGame"), 'per-game CU estimator wired into ticker');
+  assert(app.includes('arcadeInputLabel(packed.batchMasks[i] || 0, activeArcadeGame)'), 'per-game input labels wired into tx rows');
+  assert(app.includes("leaderboard?game=${encodeURIComponent(requestGame)}") && app.includes('game: requestGame'), 'per-game leaderboard request + render key');
+  assert(app.includes('activeSlotPubkey') && app.includes('activeCartId') && app.includes('honorActiveLeaseCart'), 'active cabinet lease cartridge honored after reload');
+  assert(app.includes('gameBests?.[activeArcadeGame]') && app.includes('bestScore'), 'per-game personal best pill reads gameBests');
+  assert(app.includes("count === 1 ? 'chip' : 'chips'") && app.includes('· Speed ${arcadeLevelNum(go.level)}'), 'Game Over meta formats chips/speed for Bit Hopper');
   assert(app.includes('packArcadeFrameBatches') && app.includes('estimateArcadeFrameCu') && app.includes('arcadeStateCoreMatches') && app.includes('decodeLocalTetrisMetrics'), 'real-time prediction, multi-batch packing, metrics, and rollback verification wired');
   assert(!app.includes('bootedEarly ? maxFramesPerTx'), 'old lockstep adaptive frame ramp deleted');
 
@@ -592,7 +736,7 @@ try {
   assert(html.includes('<span>#</span>') && html.includes('<span>Player</span>') && html.includes('<span class="lb-proof-h">Tx</span>'), '4-column leaderboard headers');
   assert(css.includes('grid-template-columns: 28px minmax(0, 1fr) 72px 76px'), '4-column aligned leaderboard grid');
   assert(app.includes('leaderboardLoadedOnce') && app.includes('lastLeaderboardRenderKey') && app.includes('if (leaderboardLoadedOnce && renderKey === lastLeaderboardRenderKey) return;'), 'leaderboard render keyed to skip unchanged DOM rebuilds');
-  assert(app.includes('async function loadLeaderboard({ silent = false } = {})'), 'silent leaderboard poll supported');
+  assert(app.includes('async function loadLeaderboard({ silent = false, game = activeArcadeGame } = {})'), 'silent leaderboard poll + per-game selection supported');
   assert(app.includes('https://solscan.io/tx/'), 'Solscan transaction links used');
 
   // Human game units + wallet gate + connected dropdown + live mainnet tx feed.
@@ -636,6 +780,21 @@ try {
   assert(css.includes('code, pre, kbd, samp { font-family: var(--font-sans); }'), 'UA monospace reset present');
   assert(app.includes('"Inter", "Helvetica Neue", -apple-system, sans-serif'), 'canvas text uses Inter sans-serif');
 
+  // Zero monospace fonts anywhere in docs/ (html/css/js/json sources, including vendor CSS).
+  const scanDocsFonts = (dir) => {
+    for (const name of readdirSync(dir)) {
+      const full = resolve(dir, name);
+      const st = statSync(full);
+      if (st.isDirectory()) { scanDocsFonts(full); continue; }
+      if (!/\.(html|css|js|json)$/i.test(name)) continue;
+      const src = readFileSync(full, 'utf8');
+      for (const bad of ['IBM Plex Mono', '--font-mono', 'ui-monospace', 'SFMono', 'Menlo', 'monospace']) {
+        assert(!src.includes(bad), `docs/${full.slice(resolve(here, '../docs').length + 1)} must not contain ${JSON.stringify(bad)}`);
+      }
+    }
+  };
+  scanDocsFonts(resolve(here, '../docs'));
+
   for (const removed of ['modeSwitchBtn', 'sessionDrawer', 'legacyPane', 'openLeaderboardBtn', 'leaderboardModal', 'tetrisSlot', 'exportTxnsBtn', 'gameControls', 'dockCabinetsBadge']) {
     assert(!html.includes(removed), `index.html must not contain removed ${removed}`);
     assert(!app.includes(removed), `app.js must not contain removed ${removed}`);
@@ -647,8 +806,19 @@ try {
   assert(app.includes("from './web3_loader.js"), 'web3_loader kept for wallet SOL top-up');
   assert(app.includes('sendSolBtn') && app.includes('recoverWalletBtn'), 'wallet top-up and recovery kept');
   assert(app.includes("navigator.sendBeacon('/api/release'"), 'pagehide release beacon wired');
-  assert(app.includes("body: { cartId: 'tetris', displayName: name }"), 'boot posts cartId tetris + displayName');
+  assert(app.includes('body: { cartId: activeArcadeGame, displayName: name }'), 'boot posts active arcade cartId + displayName');
   assert(app.includes("arcadeApi('release'"), 'Leave Cabinet calls POST /api/release');
+
+  assert(app.includes("from './solana_gb.js?v=20'") && app.includes("theme: 'hopper'"), 'Bit Hopper uses 4-tone retro green hopper LCD palette');
+  {
+    const testFb = new Uint8Array(FB_SIZE);
+    testFb[0] = 0b00_11_00_00; // pixel 0 = shade 0 (sky), pixel 1 = shade 3 (ink)
+    const rgba = new Uint8Array(160 * 144 * 4);
+    renderFbToRgba(testFb, rgba, { theme: 'hopper', scale: 1 });
+    const skyLum = rgba[0] + rgba[1] + rgba[2];
+    const inkLum = rgba[4] + rgba[5] + rgba[6];
+    assert(skyLum > 500 && inkLum < 120 && skyLum > inkLum * 5, `hopper palette maps shade 0 bright (${skyLum}) and shade 3 dark (${inkLum})`);
+  }
 
   // Every getElementById in app.js must resolve to an element in index.html.
   const domIds = new Set([...html.matchAll(/\sid="([^"]+)"/g)].map((m) => m[1]));

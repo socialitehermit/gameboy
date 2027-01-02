@@ -2,9 +2,9 @@
 
 This repository puts a full 8-bit Nintendo Game Boy (Sharp LR35902 CPU, 16 KB RAM, tile/window/sprite graphics, timers, VBlank interrupts, and cartridges up to 512 KB) inside a `46,920 B` Solana Mainnet program written directly in hand-assembled sBPFv3 bytecode, executing at **`10.16 CU` per CPU instruction**.
 
-That VM runs two unmodified `.gb` cartridges stored in on-chain Solana accounts:
+That VM runs three unmodified `.gb` cartridges stored in on-chain Solana accounts:
 
-1. **1989 Tetris (`gb_tetris.gb`) live on Solana Mainnet at `56 FPS`:** Five `8,192 B` compressed arcade cabinets live on Mainnet, sponsored by the community gas wallet `Compete…` so anyone on **[gameboy.hrmt.cc](https://gameboy.hrmt.cc/)** can play their first Mainnet game for free (`~0.001 SOL` in network fees per full game) and post a score verified straight from on-chain Game Boy RAM onto the public leaderboard.
+1. **1989 Tetris (`gb_tetris.gb`) and GrokBoy Bit Hopper (`gb_hopper.gb`) live on Solana Mainnet at `56 FPS`:** Five `8,192 B` compressed arcade cabinets live on Mainnet, shared across the `32 KB` 1989 Tetris ROM and a `2,048 B` native LR35902 port of `tracework1`'s GrokBoy **Bit Hopper** (`~77,000 CU` per active frame, half the compute of Tetris). The community gas wallet `Compete…` sponsors one free Mainnet game per player (`~0.001 SOL` in network fees per full Tetris game, or `~0.0005 SOL` for Bit Hopper), with per-game scores verified straight from on-chain Game Boy RAM onto each public leaderboard at **[gameboy.hrmt.cc](https://gameboy.hrmt.cc/)**.
 2. **A `32 KB` keyless ModRetro / Game Boy hardware-wallet cartridge (`signer_multi4.gb`) compiled from pure Lean 4:** The exact same unmodified `32,768 B` `.gb` binary flashes onto a physical rewritable ModRetro Chromatic or 1989 DMG cartridge (no bank switching, zero save RAM) and runs on-chain inside `gameboy.so`. It parses Legacy, V0 (with Address Lookup Tables), V1, and Post-Quantum V2 (`0x82`, SIMD-0759) Solana transactions, derives an ephemeral signing key in RAM from your button presses, computes real RFC 8032 Ed25519 + SHA-512 on the 8-bit CPU, and wipes all `2,336 B` of signing RAM across 8 entropy passes before zeroing it, backed by **26 pure-kernel Lean 4 proofs**.
 
 ![Live Agave 4.5.0 on-chain Game Boy clear-signer and Ed25519 signing frames](build/lean_gb_signer_showcase.png)
@@ -13,10 +13,11 @@ That VM runs two unmodified `.gb` cartridges stored in on-chain Solana accounts:
 
 | Asset | Mainnet Address / Link | Notes |
 | --- | --- | --- |
-| **Web Arcade & Showcase** | [https://gameboy.hrmt.cc/](https://gameboy.hrmt.cc/) | Live Mainnet Tetris arcade + 60 FPS local clear-signing simulator |
+| **Web Arcade & Showcase** | [https://gameboy.hrmt.cc/](https://gameboy.hrmt.cc/) | Live Mainnet Tetris & Bit Hopper arcade + 60 FPS local clear-signing simulator |
 | **Game Boy VM Program** | [`GameBoyCabB2d46jYHJtLF9njCQjzHFNd2KDZzEXBTwv`](https://solscan.io/account/GameBoyCabB2d46jYHJtLF9njCQjzHFNd2KDZzEXBTwv) | `46,920 B` sBPFv3 ELF (`emulator/build/gameboy.so`) |
 | **Keyless Signer Cartridge** | [`7Z2z8t2yrFxNrEB9kvrf1EJJRFT2LxpvDiMghsw7mmro`](https://solscan.io/account/7Z2z8t2yrFxNrEB9kvrf1EJJRFT2LxpvDiMghsw7mmro) | `32,768 B` on-chain ROM (`docs/roms/signer_multi4.gb`) |
 | **Tetris Cartridge** | [`5kXQHvdejMopY7P84RjdgZo8VdDCNPxZmCN8EWRqa1bu`](https://solscan.io/account/5kXQHvdejMopY7P84RjdgZo8VdDCNPxZmCN8EWRqa1bu) | `32,768 B` Tetris (World) (Rev A) ROM (`CRC 46DF91AD`) |
+| **GrokBoy Bit Hopper Cartridge** | [`4tY8WZZ7uLVqmhoaddxEWnPevg6LmeNytHaA1kvqqDWa`](https://solscan.io/account/4tY8WZZ7uLVqmhoaddxEWnPevg6LmeNytHaA1kvqqDWa) | `2,048 B` LR35902 port of `tracework1`'s GrokBoy Bit Hopper (`docs/roms/gb_hopper.gb`) |
 | **Arcade Gas Wallet (`Compete…`)** | [`Competes2zprAMzXTGK5m8UG7pC9Cx5pGUJTfHgUNhcA`](https://solscan.io/account/Competes2zprAMzXTGK5m8UG7pC9Cx5pGUJTfHgUNhcA) | Sponsors 1 free Mainnet game per player (`0.01 SOL ≈ 20 games` after) |
 | **Mainnet V2 PQ Signature + Wipe** | [`4rcNPxVJrBy1ns…AgzJTV1N`](https://solscan.io/tx/4rcNPxVJrBy1nsN2nrPRvs7QkjSn2abNHnjDXHKZTdeqCemNBwcQ5dQZfc3keHwuz47GpscdfDg4d2HiAgzJTV1N) | `17,576,896` CPU instructions on Mainnet (`0.00132 SOL`, OpenSSL verified, `8/8` wipe passes) |
 | **Mainnet Tetris Boot Tx** | [`4P4DKSuXdHfUuv…uraVS8mc4`](https://solscan.io/tx/4P4DKSuXdHfUuvDNQAPbpBpoVLpqgwb8FXo1vcD4Mg6K4NLxjvC8GUYNi8rSFuZsyxKuoMeCwZCX2LsuraVS8mc4) | 1-tx fast boot onto pre-warmed cabinet `7GLQHu…MYg7` |
@@ -88,7 +89,7 @@ All 26 proofs live in `LeanGB/Proofs*.lean` over the LR35902 machine semantics i
 
 ## Security Model & Scope Limits
 
-- **Live Mainnet vs. simulated showcase views:** On [gameboy.hrmt.cc](https://gameboy.hrmt.cc/), the `Tetris` tab executes live on Solana Mainnet across five authority-locked `8,192 B` cabinets sponsored by `Compete…`. The `Signatures` tab runs the verified on-chain `signer_multi4.gb` ROM locally at 60 FPS (signing in a Web Worker in `~0.65s`) so visitors can test clear-signing and the 8-pass wipe instantly without spending SOL.
+- **Live Mainnet vs. simulated showcase views:** On [gameboy.hrmt.cc](https://gameboy.hrmt.cc/), the `Tetris` and `Bit Hopper` tabs execute live on Solana Mainnet across five authority-locked `8,192 B` cabinets sponsored by `Compete…`. The `Signatures` tab runs the verified on-chain `signer_multi4.gb` ROM locally at 60 FPS (signing in a Web Worker in `~0.65s`) so visitors can test clear-signing and the 8-pass wipe instantly without spending SOL.
 - **Proof boundary vs. differential verification:** The 26 Lean 4 kernel theorems prove cartridge layout, zero-SRAM/zero-seed invariants, the clear-signing state machine, trailing-byte rejection on the Lean reference parser (`LeanGB/SolanaTx.lean`), and machine-code correctness of the 7 core binary routines (`0x0160..0x02F2`). The outer UI traversal loop and the 8-bit SHA-512 / Ed25519 assembly are verified end to end against RFC 8032 test vectors, OpenSSL `crypto.verify('ed25519')`, `emulator/ref_gameboy.py`, and live Agave 4.5.0 execution.
 - **Demo passphrase entropy:** The 4-press public demo sequence (`UP, DOWN, LEFT, RIGHT`) only has `6^4 = 1,296` single-button combinations (`63^4` with button chords), and the wallet public key at `0x3FDC..0x3FFB` allows offline brute-forcing of short PINs if a cartridge is lost. Real custody requires a high-entropy sequence (~20+ presses) or an offline `--seed-hex` build; the demo address is strictly for public testing.
 - **RAM scrub range & hardware I/O:** The 2,336-byte scrub covers the entire signing workspace (`0xC600..0xCEFF` and `0xFF80..0xFF9F`), excluding the general CPU call stack (`0xDF80..0xDFFF`) in volatile console WRAM. Post-Quantum V2 (`0x82`) envelopes are clear-parsed and signed with Ed25519 (ML-DSA-44 is outside the 8-bit CPU's scope), and Game Link Cable serial transport is separate from the standalone cartridge image.
@@ -96,10 +97,10 @@ All 26 proofs live in `LeanGB/Proofs*.lean` over the LR35902 machine semantics i
 ## Project Layout
 
 - `LeanGB/`: Pure Lean 4 LR35902 CPU model (`Lr35902.lean`), multi-version Solana parser (`SolanaTx.lean`), 8-bit SHA-512 / Karatsuba `GF(2^255-19)` / Ed25519 / 8-pass RAM scrub ROM emitters (`Sha512Rom.lean`, `Field25519Rom.lean`, `Ed25519Tables.lean`, `Ed25519SignRom.lean`, `ScrubRom.lean`, `SignerRom.lean`), and all 26 kernel proofs (`Proofs*.lean`).
-- `emulator/` & `common/`: Hand-assembled `46,920 B` sBPFv3 Game Boy VM (`gen_gameboy_sbpf.py`, `build/gameboy.so`), Zero-RLE state codec (`constants.py`), custom sBPFv3 assembler & simulator (`common/sbpf.py`, `common/sbpf_sim.py`), and Python reference oracle (`ref_gameboy.py`).
-- `docs/`: Zero-build 3D ModRetro Chromatic WebGL frontend (`app.js`, `viewer3d.js`, `gb.js`, `gb_worker.js`), deployed ROMs (`docs/roms/`), and Mainnet manifest (`docs/deployment.json`).
-- `functions/` & `migrations/`: Cloudflare Pages Functions and D1 schema powering the `Compete…` sponsored Mainnet Tetris arcade, Jito atomic bundle submitter, background Frame-265 cabinet pre-warmer, 1:1 sender-wallet deposit ledger, and verified leaderboard.
-- `tests/` & `scripts/`: Cryptographic, emulator, batching, Worker handoff, and Cloudflare arcade API test suites (`913` API assertions + `587` frontend/batching assertions + bit-exact RFC 8032 & Agave suites).
+- `emulator/` & `common/`: Hand-assembled `46,920 B` sBPFv3 Game Boy VM (`gen_gameboy_sbpf.py`, `build/gameboy.so`), `2,048 B` Bit Hopper LR35902 ROM assembler (`build_hopper_rom.py`), Zero-RLE state codec (`constants.py`), custom sBPFv3 assembler & simulator (`common/sbpf.py`, `common/sbpf_sim.py`), and Python reference oracle (`ref_gameboy.py`).
+- `docs/`: Zero-build 3D ModRetro Chromatic WebGL frontend (`app.js`, `viewer3d.js`, `cartridge_art.js`, `gb.js`, `gb_worker.js`), deployed ROMs (`docs/roms/`), and Mainnet manifest (`docs/deployment.json`).
+- `functions/` & `migrations/`: Cloudflare Pages Functions and D1 schema powering the `Compete…` sponsored Mainnet Tetris and Bit Hopper arcade, Jito atomic bundle submitter, background cabinet pre-warmer, 1:1 sender-wallet deposit ledger, and per-game verified leaderboards.
+- `tests/` & `scripts/`: Cryptographic, emulator, batching, Worker handoff, and Cloudflare arcade API test suites (`1,157` API assertions + `1,046` frontend/batching assertions + `40` Bit Hopper 400-frame bit-exact assertions + RFC 8032 & Agave suites).
 
 ## Reproduce
 
@@ -112,12 +113,16 @@ python3 tests/test_sha512.py
 python3 tests/test_field25519.py
 python3 tests/test_ed25519_sign.py
 python3 emulator/test_gameboy.py
+python3 emulator/build_hopper_rom.py --verify
+node tests/test_hopper_rom.mjs
 node tests/test_worker_handoff.mjs
 node tests/test_onchain_batching.mjs
 node tests/test_arcade_api.mjs
 ```
 
-## 3D Model Credits
+## 3D Model & Game Credits
+
+- **GrokBoy Bit Hopper (`emulator/build_hopper_rom.py`, `docs/roms/gb_hopper.gb`):** Ported to native LR35902 machine code with permission from [`tracework1`](https://tracework1.github.io/grokboy/).
 
 - **ModRetro Chromatic shell & buttons (`docs/assets/modretro.glb`):** Converted from ModRetro's open-source Chromatic CAD release.
 - **Game Boy cartridge (`docs/assets/cartridge.glb`):** [Gameboy Cartridge](https://sketchfab.com/3d-models/gameboy-cartridge-7c0160c8097a43e0a5e146bf4d7e01a1) by Karolina D, licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).

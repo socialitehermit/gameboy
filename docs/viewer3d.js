@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
-import { preloadCartridgeModel, createCartridgeObject, CARTRIDGE_IDS } from './cartridge_art.js?v=10';
+import { preloadCartridgeModel, createCartridgeObject, CARTRIDGE_IDS } from './cartridge_art.js?v=11';
 
 // Single official ModRetro Chromatic "Cloud" colorway (satin white magnesium + lavender-violet A/B + charcoal controls)
 const SHELL_WHITE = '#F5F6F9';

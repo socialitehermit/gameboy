@@ -28,9 +28,12 @@ import {
   signLegacyTx,
   transferSolIx,
   parseTetrisMetrics,
+  parseHopperMetrics,
   parseStateAccount,
   TETRIS_OFFSETS,
+  HOPPER_OFFSETS,
   DEFAULT_TETRIS_ROM_PUBKEY as TETRIS_ROM_PUBKEY,
+  DEFAULT_HOPPER_ROM_PUBKEY as HOPPER_ROM_PUBKEY,
   DEFAULT_PROGRAM_ID,
   DEFAULT_SIGNER_ROM_PUBKEY,
   DEFAULT_RPC_URL,
@@ -75,7 +78,9 @@ import {
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const MIGRATION_PATH = path.resolve(HERE, '../migrations/0001_arcade.sql');
+const MIGRATION_PATH_2 = path.resolve(HERE, '../migrations/0002_bit_hopper.sql');
 const TETRIS_ROM_BYTES = new Uint8Array(readFileSync(path.resolve(HERE, '../docs/roms/gb_tetris.gb')));
+const HOPPER_ROM_BYTES = new Uint8Array(readFileSync(path.resolve(HERE, '../docs/roms/gb_hopper.gb')));
 
 const COMPUTE_BUDGET = 'ComputeBudget111111111111111111111111111111';
 const SYSTEM_PROGRAM = '11111111111111111111111111111111';
@@ -347,6 +352,7 @@ class MockSolanaRpc {
     this.txVersionSeen = [];
     this.rejectTxVersion1 = false;
     this.realRom = null;
+    this.realRoms = new Map();
     this.jitoCalls = [];
     this.jitoHttpStatus = 200;
     this.blockhashCalls = 0;
@@ -569,8 +575,9 @@ class MockSolanaRpc {
           throw new MockRpcError(-32002, 'state account owner/size mismatch');
         }
         const compactAcct = acct.data.length === COMPACT_STATE_SIZE;
-        if (this.realRom) {
-          const gb = new GameBoy(this.realRom, {
+        const initRom = this.realRoms.get(romPk) || (romPk === this.tetrisRomPubkey ? this.realRom : null);
+        if (initRom) {
+          const gb = new GameBoy(initRom, {
             romPubkey: b58decode(romPk),
             authPubkey: b58decode(this.sponsorPubkey),
           });
@@ -603,8 +610,9 @@ class MockSolanaRpc {
         const joypadMask = ix.data[1];
         const maxInsns = ix.data[2] | (ix.data[3] << 8);
         const renderPpu = ix.data[4];
-        if (this.realRom) {
-          const gb = new GameBoy(this.realRom, {
+        const stepRom = this.realRoms.get(romPk) || (romPk === this.tetrisRomPubkey ? this.realRom : null);
+        if (stepRom) {
+          const gb = new GameBoy(stepRom, {
             romPubkey: b58decode(romPk),
             authPubkey: b58decode(this.sponsorPubkey),
           });
@@ -800,9 +808,10 @@ function slotPubkeyFor(i) {
   return b58encode(new Uint8Array(crypto.createHash('sha256').update(`pool-slot:${i}`).digest()));
 }
 
-function freshEnv({ poolSize = 5, ipSalt = 'test-salt', withSecret = true, stateSize = COMPACT_STATE_SIZE, realGameBoy = false } = {}) {
+function freshEnv({ poolSize = 5, ipSalt = 'test-salt', withSecret = true, stateSize = COMPACT_STATE_SIZE, realGameBoy = false, withGameScoresMigration = true } = {}) {
   const sqlite = new DatabaseSync(':memory:');
   sqlite.exec(readFileSync(MIGRATION_PATH, 'utf8'));
+  if (withGameScoresMigration) sqlite.exec(readFileSync(MIGRATION_PATH_2, 'utf8'));
   const db = new D1Database(sqlite);
   for (let i = 0; i < poolSize; i++) {
     sqlite.prepare('INSERT INTO pool_slots (slot_id, state_pubkey, lease_expires_at) VALUES (?, ?, 0)').run(i, slotPubkeyFor(i));
@@ -815,14 +824,20 @@ function freshEnv({ poolSize = 5, ipSalt = 'test-salt', withSecret = true, state
     stateSize,
   });
   mock.addRomAccount(TETRIS_ROM_PUBKEY);
+  mock.addRomAccount(HOPPER_ROM_PUBKEY);
   mock.addRomAccount(DEFAULT_SIGNER_ROM_PUBKEY);
-  if (realGameBoy) mock.realRom = TETRIS_ROM_BYTES;
+  if (realGameBoy) {
+    mock.realRom = TETRIS_ROM_BYTES;
+    mock.realRoms.set(TETRIS_ROM_PUBKEY, TETRIS_ROM_BYTES);
+    mock.realRoms.set(HOPPER_ROM_PUBKEY, HOPPER_ROM_BYTES);
+  }
   const env = {
     DB: db,
     SOLANA_RPC_URL: 'https://mock.rpc.local',
     PROGRAM_ID: DEFAULT_PROGRAM_ID,
     SIGNER_ROM_PUBKEY: DEFAULT_SIGNER_ROM_PUBKEY,
     TETRIS_ROM_PUBKEY,
+    HOPPER_ROM_PUBKEY,
     IP_HASH_SALT: ipSalt,
     DISABLE_PREWARM: '1',
   };
@@ -895,6 +910,16 @@ function writeTetrisState(state, { score, lines, level, hramC0, ffe1 }) {
   if (level !== undefined) state[TETRIS_OFFSETS.LEVEL] = level;
   if (hramC0 !== undefined) state[TETRIS_OFFSETS.HRAM_C0] = hramC0;
   if (ffe1 !== undefined) state[TETRIS_OFFSETS.FFE1] = ffe1;
+}
+
+function writeHopperState(state, { magic = [0x42, 0x48], phase, score, chips, speed } = {}) {
+  state[HOPPER_OFFSETS.MAGIC0] = magic[0];
+  state[HOPPER_OFFSETS.MAGIC1] = magic[1];
+  if (phase !== undefined) state[HOPPER_OFFSETS.PHASE] = phase;
+  const dv = new DataView(state.buffer, state.byteOffset, state.byteLength);
+  if (score !== undefined) dv.setUint32(HOPPER_OFFSETS.SCORE, score, true);
+  if (chips !== undefined) dv.setUint16(HOPPER_OFFSETS.CHIPS, chips, true);
+  if (speed !== undefined) state[HOPPER_OFFSETS.SPEED] = speed;
 }
 
 function dbPlayer(sqlite, token) {
@@ -2965,6 +2990,550 @@ await section('14. prewarmed Frame-265 fast boot + waitUntil', async () => {
   eq(dbSlot(G.sqlite, 0).leased_by, null, '14e Game Over background prewarm cleans up sentinel');
   const gFull = unpackStateBytes(G.mock.accounts.get(gSlot).data);
   eq(Number(new DataView(gFull.buffer).getBigUint64(OFF_FRAME_COUNT, true)), 265, '14e Game Over prewarm advances cabinet to frame 265');
+});
+
+// ===========================================================================
+// 15. Bit Hopper metrics parser + multi-game config contract
+// ===========================================================================
+await section('15. bit_hopper config + parser unit checks', async () => {
+  eq(HOPPER_ROM_PUBKEY, '4tY8WZZ7uLVqmhoaddxEWnPevg6LmeNytHaA1kvqqDWa', 'DEFAULT_HOPPER_ROM_PUBKEY exact pubkey');
+  eq(b58decode(HOPPER_ROM_PUBKEY).length, 32, 'DEFAULT_HOPPER_ROM_PUBKEY decodes to 32 bytes');
+  deepEq(
+    HOPPER_OFFSETS,
+    {
+      MAGIC0: OFF_WRAM,
+      MAGIC1: OFF_WRAM + 1,
+      PHASE: OFF_WRAM + 2,
+      SCORE: OFF_WRAM + 4,
+      CHIPS: OFF_WRAM + 8,
+      SPEED: OFF_WRAM + 10,
+    },
+    'HOPPER_OFFSETS exact WRAM offsets',
+  );
+
+  const cfg0 = resolveConfig({});
+  eq(cfg0.tetrisRomPubkey, TETRIS_ROM_PUBKEY, 'resolveConfig keeps tetrisRomPubkey default');
+  eq(cfg0.hopperRomPubkey, HOPPER_ROM_PUBKEY, 'resolveConfig adds hopperRomPubkey default');
+  eq(cfg0.programId, DEFAULT_PROGRAM_ID, 'resolveConfig keeps programId default');
+  eq(cfg0.signerRomPubkey, DEFAULT_SIGNER_ROM_PUBKEY, 'resolveConfig keeps signerRomPubkey default');
+  const cfgEnv = resolveConfig({ HOPPER_ROM_PUBKEY: DEFAULT_SIGNER_ROM_PUBKEY, TETRIS_ROM_PUBKEY: DEFAULT_SIGNER_ROM_PUBKEY });
+  eq(cfgEnv.hopperRomPubkey, DEFAULT_SIGNER_ROM_PUBKEY, 'resolveConfig honors HOPPER_ROM_PUBKEY');
+  eq(cfgEnv.tetrisRomPubkey, DEFAULT_SIGNER_ROM_PUBKEY, 'resolveConfig honors TETRIS_ROM_PUBKEY');
+
+  const make = () => new Uint8Array(STATE_SIZE);
+  const sentinel = {
+    score: null,
+    lines: 0,
+    chips: 0,
+    level: 1,
+    phase: 0,
+    inActiveGameplay: false,
+    isGameOverScreen: false,
+  };
+  throwsLike(
+    () => parseHopperMetrics(new Uint8Array(STATE_SIZE - 1)),
+    /Invalid StateAcct length/,
+    'parseHopperMetrics rejects short buffer',
+  );
+
+  // Magic mismatch -> non-gameplay null sentinel even if phase/score bytes are populated.
+  deepEq(parseHopperMetrics(make()), sentinel, 'hopper magic 0x0000 -> null sentinel');
+  const wrongMagic = make();
+  wrongMagic[HOPPER_OFFSETS.MAGIC0] = 0x42;
+  wrongMagic[HOPPER_OFFSETS.MAGIC1] = 0x58; // 'BX'
+  wrongMagic[HOPPER_OFFSETS.PHASE] = 0x01;
+  wrongMagic[HOPPER_OFFSETS.SCORE] = 9000;
+  deepEq(parseHopperMetrics(wrongMagic), sentinel, 'hopper wrong magic ignores phase/score -> null sentinel');
+
+  // Title screen (phase 0, magic 'BH').
+  const title = make();
+  writeHopperState(title, { phase: 0, score: 0, chips: 0, speed: 0 });
+  deepEq(
+    parseHopperMetrics(title),
+    { score: 0, lines: 0, chips: 0, level: 1, phase: 0, inActiveGameplay: false, isGameOverScreen: false },
+    'hopper title phase 0 (speed 0 -> level 1)',
+  );
+
+  // Active gameplay (phase 1) with u32 score, u16 chips, speed level.
+  const active = make();
+  writeHopperState(active, { phase: 1, score: 123456, chips: 0x1234, speed: 3 });
+  deepEq(
+    parseHopperMetrics(active),
+    { score: 123456, lines: 0x1234, chips: 0x1234, level: 3, phase: 1, inActiveGameplay: true, isGameOverScreen: false },
+    'hopper active phase 1 decodes u32 score + u16 chips + speed',
+  );
+
+  const activeNoSpeed = make();
+  writeHopperState(activeNoSpeed, { phase: 1, score: 1, chips: 1, speed: 0 });
+  eq(parseHopperMetrics(activeNoSpeed).level, 1, 'hopper active speed 0 clamps to level 1');
+
+  // Score clamp at 999,999.
+  writeHopperState(active, { phase: 1, score: 999999, chips: 1, speed: 1 });
+  eq(parseHopperMetrics(active).score, 999999, 'hopper score 999,999 preserved');
+  writeHopperState(active, { phase: 1, score: 1_000_000, chips: 1, speed: 1 });
+  eq(parseHopperMetrics(active).score, 999999, 'hopper score > 999,999 clamped to 999,999');
+  writeHopperState(active, { phase: 1, score: 0xffffffff, chips: 1, speed: 1 });
+  eq(parseHopperMetrics(active).score, 999999, 'hopper uint32 max clamped to 999,999');
+
+  // Game Over screen (phase 2).
+  const gameOver = make();
+  writeHopperState(gameOver, { phase: 2, score: 450, chips: 7, speed: 2 });
+  deepEq(
+    parseHopperMetrics(gameOver),
+    { score: 450, lines: 7, chips: 7, level: 2, phase: 2, inActiveGameplay: false, isGameOverScreen: true },
+    'hopper Game Over phase 2',
+  );
+});
+
+// ===========================================================================
+// 16. Bit Hopper full run: 1-tx boot, independent leaderboards, wallet merge
+// ===========================================================================
+await section('16. bit_hopper full run + separate leaderboards + wallet merge', async () => {
+  const H = freshEnv({ poolSize: 2 });
+  const tokenH = 'n'.repeat(64);
+  const tokenH2 = 'r'.repeat(64);
+  const walletH = senderX.pubkey;
+  const slot0H = slotPubkeyFor(0);
+
+  // Paid player with 10 credits so both games run without free-run coupling.
+  const regH = await call(registerWalletPost, makeCtx(H.env, {
+    method: 'POST', path: '/api/register-wallet', token: tokenH, ip: IP_A,
+    body: { senderWallet: walletH, displayName: 'grok' },
+  }));
+  eq(regH.status, 200, '16 register wallet -> 200');
+  eq(regH.json?.player?.activeCartId, null, '16 new player activeCartId=null');
+  deepEq(regH.json?.player?.gameBests, {
+    tetris: { bestScore: 0, bestLines: 0, bestLevel: 0, bestTxSig: null },
+    bit_hopper: { bestScore: 0, bestLines: 0, bestLevel: 0, bestTxSig: null },
+  }, '16 new player gameBests zeros for both games');
+  await H.mock.addDeposit(senderX, 50_000, { blockTime: Math.floor(Date.now() / 1000), label: 'hopper-dep' });
+  const topH = await call(checkTopupPost, makeCtx(H.env, { method: 'POST', path: '/api/check-topup', token: tokenH, body: {} }));
+  eq(topH.json?.player?.txCredits, 10, '16 player has 10 credits');
+
+  // 16a. Baseline Tetris run sets players.best_score = 4,321 (5 lines, level 2).
+  H.mock.onStep = ({ state }) => writeTetrisState(state, {
+    score: [0x21, 0x43, 0x00], lines: [0x05, 0x00], level: 0x02, hramC0: 0x37, ffe1: 0x00,
+  });
+  const tBoot = await call(bootPost, makeCtx(H.env, {
+    method: 'POST', path: '/api/boot', token: tokenH, ip: IP_A, body: { cartId: 'tetris', displayName: 'grok' },
+  }));
+  eq(tBoot.status, 200, '16a tetris boot -> 200');
+  eq(tBoot.json?.cartId, 'tetris', '16a tetris boot response cartId=tetris');
+  eq(tBoot.json?.bootSignatures?.length, 2, '16a tetris boot keeps 2-tx fast-forward');
+  const tSlot = tBoot.json?.slotPubkey;
+  eq(tSlot, slot0H, '16a tetris boot claims slot0');
+  const tStep = await call(stepPost, makeCtx(H.env, {
+    method: 'POST', path: '/api/step', token: tokenH, ip: IP_A,
+    body: { slotPubkey: tSlot, frames: [{ joypadMask: 0, maxInsns: 25000, renderPpu: 1 }] },
+  }));
+  eq(tStep.status, 200, '16a tetris gameplay step -> 200');
+  eq(tStep.json?.cartId, 'tetris', '16a tetris step response cartId=tetris');
+  deepEq(tStep.json?.tetris, { score: 4321, lines: 5, level: 2, gameOver: false, freeRunJustEnded: false, runBestScore: 4321 }, '16a tetris metrics 4321/5/2');
+  const tetrisBestSig = tStep.json?.signature;
+  eq(tStep.json?.player?.bestScore, 4321, '16a players.best_score=4321');
+  eq(tStep.json?.player?.bestTxSig, tetrisBestSig, '16a players.best_tx_sig=tetris sig');
+  eq(tStep.json?.player?.activeCartId, 'tetris', '16a activeCartId=tetris');
+  eq(tStep.json?.player?.gameBests?.tetris?.bestScore, 4321, '16a gameBests.tetris.bestScore=4321');
+  const tetrisRow = H.sqlite.prepare("SELECT * FROM player_game_scores WHERE token_hash = ? AND cart_id = 'tetris'").get(sha256Hex(tokenH));
+  eq(tetrisRow?.best_score, 4321, '16a player_game_scores has tetris row 4321');
+  eq(tetrisRow?.best_lines, 5, '16a tetris row best_lines=5');
+  eq(tetrisRow?.best_level, 2, '16a tetris row best_level=2');
+  eq(tetrisRow?.best_tx_sig, tetrisBestSig, '16a tetris row best_tx_sig=tetris sig');
+
+  // Release the cabinet so Bit Hopper boots on the same (slot 0) cabinet.
+  const tRel = await call(releasePost, makeCtx(H.env, {
+    method: 'POST', path: '/api/release', token: tokenH, ip: IP_A, body: {},
+  }));
+  eq(tRel.status, 200, '16a release tetris slot -> 200');
+  eq(tRel.json?.released, true, '16a release released=true');
+  eq(tRel.json?.player?.activeCartId, null, '16a released player activeCartId=null');
+
+  // 16b. Bit Hopper boot: 1 single tx (Init + 2 StepFrames), pins HOPPER_ROM_PUBKEY.
+  H.mock.onStep = ({ state }) => writeHopperState(state, { phase: 0, score: 0, chips: 0, speed: 0 });
+  const sentBeforeHopperBoot = H.mock.sentTxs.length;
+  const hBoot = await call(bootPost, makeCtx(H.env, {
+    method: 'POST', path: '/api/boot', token: tokenH, ip: IP_A, body: { cartId: 'bit_hopper', displayName: 'grok' },
+  }));
+  eq(hBoot.status, 200, '16b bit_hopper boot -> 200');
+  eq(hBoot.json?.ok, true, '16b bit_hopper boot ok=true');
+  eq(hBoot.json?.cartId, 'bit_hopper', '16b boot response cartId=bit_hopper');
+  eq(hBoot.json?.slotPubkey, slot0H, '16b bit_hopper boot claims slot0');
+  eq(hBoot.json?.bootSignatures?.length, 1, '16b bit_hopper boot returns 1 bootSignature');
+  eq(hBoot.json?.signature, hBoot.json?.bootSignatures?.[0], '16b bit_hopper boot signature = bootSignatures[0]');
+  eq(hBoot.json?.prewarmed, undefined, '16b bit_hopper boot not marked prewarmed');
+  eq(H.mock.sentTxs.length - sentBeforeHopperBoot, 1, '16b bit_hopper boot sends exactly 1 tx');
+  const hBootTx = H.mock.sentTxs[sentBeforeHopperBoot];
+  eq(hBootTx.instructions.length, 4, '16b bit_hopper boot tx has 4 instructions (CU + Init + 2 StepFrame)');
+  eq(hBootTx.instructions[0].programId, COMPUTE_BUDGET, '16b bit_hopper boot ix0 ComputeBudget');
+  eq(readU32LE(hBootTx.instructions[0].data, 1), 1_400_000, '16b bit_hopper boot cuLimit=1,400,000');
+  eq(hBootTx.instructions[1].programId, DEFAULT_PROGRAM_ID, '16b bit_hopper boot ix1 gameboy program');
+  deepEq([...hBootTx.instructions[1].data], [0], '16b bit_hopper boot ix1 IX_INIT');
+  deepEq(hBootTx.instructions[1].keys.map((k) => k.pubkey), [HOPPER_ROM_PUBKEY, slot0H, sponsorKp.pubkey], '16b initIx pins hopperRomPubkey [rom, state, sponsor]');
+  deepEq([...hBootTx.instructions[2].data], [2, 0, 25000 & 0xff, (25000 >> 8) & 0xff, 0], '16b bit_hopper boot ix2 StepFrame [2, joy=0, 25000, render=0]');
+  deepEq([...hBootTx.instructions[3].data], [2, 0, 25000 & 0xff, (25000 >> 8) & 0xff, 1], '16b bit_hopper boot ix3 StepFrame [2, joy=0, 25000, render=1]');
+  deepEq(hBootTx.instructions[2].keys.map((k) => k.pubkey), [HOPPER_ROM_PUBKEY, slot0H, sponsorKp.pubkey], '16b StepFrame uses hopperRomPubkey');
+  const hBootBytes = fromBase64(hBoot.json?.stateBase64 || '');
+  eq(hBootBytes.length, COMPACT_STATE_SIZE, '16b bit_hopper boot state stays 8,192 B compact');
+  const hBootParsed = parseStateAccount(hBootBytes);
+  eq(hBootParsed.frameCount, 2, '16b bit_hopper boot lands on Frame 2');
+  eq(hBootParsed.romPubkey, HOPPER_ROM_PUBKEY, '16b bit_hopper boot StateAcct pins hopperRomPubkey');
+  const hBootMetrics = parseHopperMetrics(hBootParsed.raw);
+  eq(hBootMetrics.phase, 0, '16b bit_hopper boot on title screen (phase 0)');
+  eq(hBootMetrics.inActiveGameplay, false, '16b bit_hopper boot not active gameplay');
+  eq(dbSlot(H.sqlite, 0).cart_id, 'bit_hopper', '16b slot0 cart_id=bit_hopper');
+  eq(dbSlot(H.sqlite, 0).leased_by, sha256Hex(tokenH), '16b slot0 leased by tokenH');
+  eq(hBoot.json?.player?.activeSlotPubkey, slot0H, '16b player.activeSlotPubkey=slot0');
+  eq(hBoot.json?.player?.activeCartId, 'bit_hopper', '16b player.activeCartId=bit_hopper');
+  eq(hBoot.json?.player?.txCredits, 7, '16b bit_hopper boot consumes 1 credit -> 7');
+  eq(hBoot.json?.player?.bestScore, 4321, '16b tetris bestScore preserved after hopper boot');
+  eq(hBoot.json?.player?.bestTxSig, tetrisBestSig, '16b tetris bestTxSig preserved after hopper boot');
+  deepEq(hBoot.json?.player?.gameBests?.bit_hopper, { bestScore: 0, bestLines: 0, bestLevel: 0, bestTxSig: null }, '16b gameBests.bit_hopper starts zeros');
+
+  // 16c. Title-screen step (phase 0): no score recorded, Tetris best untouched.
+  H.mock.onStep = ({ state }) => writeHopperState(state, { phase: 0, score: 0, chips: 0, speed: 0 });
+  const hStepTitle = await call(stepPost, makeCtx(H.env, {
+    method: 'POST', path: '/api/step', token: tokenH, ip: IP_A,
+    body: { slotPubkey: slot0H, frames: [{ joypadMask: 0x10, maxInsns: 25000, renderPpu: 1 }] },
+  }));
+  eq(hStepTitle.status, 200, '16c bit_hopper title step -> 200');
+  eq(hStepTitle.json?.cartId, 'bit_hopper', '16c step response cartId=bit_hopper');
+  deepEq(hStepTitle.json?.tetris, { score: 0, lines: 0, level: 1, gameOver: false, freeRunJustEnded: false, runBestScore: 0 }, '16c title step metrics');
+  eq(hStepTitle.json?.player?.bestScore, 4321, '16c tetris bestScore untouched by title step');
+  eq(hStepTitle.json?.player?.gameBests?.bit_hopper?.bestScore, 0, '16c gameBests.bit_hopper still 0');
+  eq(H.sqlite.prepare("SELECT COUNT(*) AS n FROM player_game_scores WHERE token_hash = ? AND cart_id = 'bit_hopper'").get(sha256Hex(tokenH)).n, 0, '16c no bit_hopper row before active gameplay');
+  eq(parseStateAccount(fromBase64(hStepTitle.json?.stateBase64 || '')).frameCount, 3, '16c bit_hopper step advanced to Frame 3');
+
+  // 16d. Active gameplay multi-frame step: score/chips/speed recorded in player_game_scores only.
+  const hopperScript = [
+    (s) => writeHopperState(s, { phase: 1, score: 250, chips: 3, speed: 2 }),
+    (s) => writeHopperState(s, { phase: 1, score: 500, chips: 4, speed: 2 }),
+    (s) => writeHopperState(s, { phase: 1, score: 900, chips: 6, speed: 3 }),
+  ];
+  let hopperIdx = 0;
+  H.mock.onStep = ({ state }) => {
+    hopperScript[Math.min(hopperIdx, hopperScript.length - 1)](state);
+    hopperIdx++;
+  };
+  const sentBeforeHopperStep = H.mock.sentTxs.length;
+  const hStepPlay = await call(stepPost, makeCtx(H.env, {
+    method: 'POST', path: '/api/step', token: tokenH, ip: IP_A,
+    body: {
+      slotPubkey: slot0H,
+      frames: [
+        { joypadMask: 0, maxInsns: 25000, renderPpu: 1 },
+        { joypadMask: 0, maxInsns: 25000, renderPpu: 1 },
+        { joypadMask: 0, maxInsns: 25000, renderPpu: 1 },
+      ],
+    },
+  }));
+  eq(hStepPlay.status, 200, '16d bit_hopper active step -> 200');
+  eq(hStepPlay.json?.cartId, 'bit_hopper', '16d active step cartId=bit_hopper');
+  eq(hStepPlay.json?.framesCommitted, 3, '16d active step framesCommitted=3');
+  deepEq(hStepPlay.json?.tetris, { score: 900, lines: 6, level: 3, gameOver: false, freeRunJustEnded: false, runBestScore: 900 }, '16d active step maps hopper score/chips/speed to tetris view');
+  const hopperSig = hStepPlay.json?.signature;
+  eq(H.mock.sentTxs.length - sentBeforeHopperStep, 1, '16d 3 hopper frames run in 1 tx');
+  const hStepTx = H.mock.sentTxs[sentBeforeHopperStep];
+  eq(hStepTx.instructions.length, 4, '16d hopper step tx = CU + 3 StepFrame');
+  deepEq(hStepTx.instructions[1].keys.map((k) => k.pubkey), [HOPPER_ROM_PUBKEY, slot0H, sponsorKp.pubkey], '16d hopper StepFrame uses hopperRomPubkey');
+  eq(parseStateAccount(fromBase64(hStepPlay.json?.stateBase64 || '')).frameCount, 6, '16d hopper frames 4..6 committed');
+  eq(hStepPlay.json?.player?.bestScore, 4321, '16d players.best_score NOT clobbered by hopper score 900');
+  eq(hStepPlay.json?.player?.bestLines, 5, '16d players.best_lines stays tetris 5');
+  eq(hStepPlay.json?.player?.bestLevel, 2, '16d players.best_level stays tetris 2');
+  eq(hStepPlay.json?.player?.bestTxSig, tetrisBestSig, '16d players.best_tx_sig stays tetris sig');
+  deepEq(hStepPlay.json?.player?.gameBests?.bit_hopper, { bestScore: 900, bestLines: 6, bestLevel: 3, bestTxSig: hopperSig }, '16d gameBests.bit_hopper=900/6/3');
+  deepEq(hStepPlay.json?.player?.gameBests?.tetris, { bestScore: 4321, bestLines: 5, bestLevel: 2, bestTxSig: tetrisBestSig }, '16d gameBests.tetris unchanged');
+  const hopperRow1 = H.sqlite.prepare("SELECT * FROM player_game_scores WHERE token_hash = ? AND cart_id = 'bit_hopper'").get(sha256Hex(tokenH));
+  eq(hopperRow1?.best_score, 900, '16d player_game_scores bit_hopper best_score=900');
+  eq(hopperRow1?.best_lines, 6, '16d player_game_scores bit_hopper best_lines=6 (chips)');
+  eq(hopperRow1?.best_level, 3, '16d player_game_scores bit_hopper best_level=3');
+  eq(hopperRow1?.best_tx_sig, hopperSig, '16d player_game_scores bit_hopper best_tx_sig=step sig');
+  eq(hopperRow1?.best_state_pubkey, slot0H, '16d player_game_scores bit_hopper best_state_pubkey=slot0');
+  check(hopperRow1?.updated_at > 0, '16d player_game_scores bit_hopper updated_at set');
+  eq(dbPlayer(H.sqlite, tokenH).best_score, 4321, '16d db players.best_score still 4321');
+
+  // 16e. Lower-score active frame does not regress the stored best.
+  H.mock.onStep = ({ state }) => writeHopperState(state, { phase: 1, score: 100, chips: 2, speed: 1 });
+  const hStepLow = await call(stepPost, makeCtx(H.env, {
+    method: 'POST', path: '/api/step', token: tokenH, ip: IP_A,
+    body: { slotPubkey: slot0H, frames: [{ joypadMask: 0, maxInsns: 25000, renderPpu: 1 }] },
+  }));
+  eq(hStepLow.status, 200, '16e hopper lower-score step -> 200');
+  deepEq(hStepLow.json?.tetris, { score: 100, lines: 2, level: 1, gameOver: false, freeRunJustEnded: false, runBestScore: 900 }, '16e runBestScore stays 900');
+  deepEq(hStepLow.json?.player?.gameBests?.bit_hopper, { bestScore: 900, bestLines: 6, bestLevel: 3, bestTxSig: hopperSig }, '16e gameBests.bit_hopper not regressed');
+  eq(hStepLow.json?.player?.bestScore, 4321, '16e players.best_score still 4321');
+
+  // 16f. Game Over (phase 2): releases cabinet, records final peak, keeps Tetris best separate.
+  H.mock.onStep = ({ state }) => writeHopperState(state, { phase: 2, score: 950, chips: 7, speed: 3 });
+  const hGameOver = await call(stepPost, makeCtx(H.env, {
+    method: 'POST', path: '/api/step', token: tokenH, ip: IP_A,
+    body: { slotPubkey: slot0H, frames: [{ joypadMask: 0, maxInsns: 25000, renderPpu: 1 }] },
+  }));
+  eq(hGameOver.status, 200, '16f bit_hopper Game Over step -> 200');
+  eq(hGameOver.json?.cartId, 'bit_hopper', '16f Game Over response cartId=bit_hopper');
+  deepEq(hGameOver.json?.tetris, { score: 950, lines: 7, level: 3, gameOver: true, freeRunJustEnded: false, runBestScore: 950 }, '16f Game Over metrics 950/7/3');
+  const hopperGameOverSig = hGameOver.json?.signature;
+  eq(hGameOver.json?.poolAvailable, 2, '16f Game Over returns slot to pool (poolAvailable=2)');
+  eq(hGameOver.json?.player?.activeSlotPubkey, null, '16f Game Over clears activeSlotPubkey');
+  eq(hGameOver.json?.player?.activeCartId, null, '16f Game Over clears activeCartId');
+  eq(hGameOver.json?.player?.txCredits, 3, '16f hopper run consumed credits (boot + 3 steps + game over) -> 3');
+  eq(hGameOver.json?.player?.bestScore, 4321, '16f players.best_score still 4321 after hopper Game Over');
+  eq(hGameOver.json?.player?.bestLines, 5, '16f players.best_lines still 5');
+  deepEq(hGameOver.json?.player?.gameBests?.bit_hopper, { bestScore: 950, bestLines: 7, bestLevel: 3, bestTxSig: hopperGameOverSig }, '16f gameBests.bit_hopper updated to Game Over peak 950/7/3');
+  eq(dbPlayer(H.sqlite, tokenH).best_score, 4321, '16f db players.best_score still 4321');
+  const hopperRow2 = H.sqlite.prepare("SELECT * FROM player_game_scores WHERE token_hash = ? AND cart_id = 'bit_hopper'").get(sha256Hex(tokenH));
+  eq(hopperRow2?.best_score, 950, '16f db bit_hopper row best_score=950');
+  eq(hopperRow2?.best_lines, 7, '16f db bit_hopper row best_lines=7');
+  eq(hopperRow2?.best_level, 3, '16f db bit_hopper row best_level=3');
+  eq(hopperRow2?.best_tx_sig, hopperGameOverSig, '16f db bit_hopper row best_tx_sig=game over sig');
+  const releasedH = dbSlot(H.sqlite, 0);
+  eq(releasedH.leased_by, null, '16f Game Over releases slot0');
+  eq(releasedH.cart_id, null, '16f Game Over clears slot0 cart_id');
+  eq(releasedH.lease_expires_at, 0, '16f Game Over resets lease_expires_at');
+  eq(releasedH.in_game_seen, 0, '16f Game Over resets in_game_seen');
+  eq(releasedH.run_best_score, 0, '16f Game Over resets run_best_score');
+  eq(releasedH.last_tx_sig, hopperGameOverSig, '16f Game Over keeps final tx sig on slot');
+
+  // 16g. Separate leaderboards: ?game=bit_hopper vs default Tetris.
+  const lbH = await call(leaderboardGet, makeCtx(H.env, { path: '/api/leaderboard?game=bit_hopper', token: null }));
+  eq(lbH.status, 200, '16g bit_hopper leaderboard -> 200');
+  eq(lbH.json?.ok, true, '16g bit_hopper leaderboard ok=true');
+  eq(lbH.json?.game, 'bit_hopper', '16g bit_hopper leaderboard game=bit_hopper');
+  eq(lbH.json?.sponsorPubkey, sponsorKp.pubkey, '16g bit_hopper leaderboard sponsorPubkey');
+  eq(lbH.json?.entries?.length, 1, '16g bit_hopper leaderboard has 1 entry');
+  const hEntry = lbH.json?.entries?.[0] || {};
+  eq(hEntry.rank, 1, '16g bit_hopper entry rank 1');
+  eq(hEntry.displayName, 'grok', '16g bit_hopper entry displayName grok');
+  eq(hEntry.senderWallet, walletH, '16g bit_hopper entry senderWallet');
+  eq(hEntry.walletShort, shortWallet(walletH), '16g bit_hopper entry walletShort');
+  eq(hEntry.score, 950, '16g bit_hopper entry score 950');
+  eq(hEntry.lines, 7, '16g bit_hopper entry lines 7');
+  eq(hEntry.level, 3, '16g bit_hopper entry level 3');
+  eq(hEntry.txSig, hopperGameOverSig, '16g bit_hopper entry txSig=game over sig');
+  eq(hEntry.statePubkey, slot0H, '16g bit_hopper entry statePubkey=slot0');
+  check(typeof hEntry.updatedAt === 'number' && hEntry.updatedAt > 0, '16g bit_hopper entry updatedAt');
+
+  const lbTDefault = await call(leaderboardGet, makeCtx(H.env, { path: '/api/leaderboard', token: null }));
+  eq(lbTDefault.status, 200, '16g default leaderboard -> 200');
+  eq(lbTDefault.json?.game, 'tetris', '16g default leaderboard game=tetris');
+  eq(lbTDefault.json?.entries?.length, 1, '16g tetris leaderboard has 1 entry');
+  eq(lbTDefault.json?.entries?.[0]?.score, 4321, '16g tetris leaderboard score=4321 (separate from hopper 950)');
+  eq(lbTDefault.json?.entries?.[0]?.lines, 5, '16g tetris leaderboard lines=5');
+  eq(lbTDefault.json?.entries?.[0]?.level, 2, '16g tetris leaderboard level=2');
+  eq(lbTDefault.json?.entries?.[0]?.txSig, tetrisBestSig, '16g tetris leaderboard txSig=tetris sig');
+  eq(lbTDefault.json?.entries?.[0]?.statePubkey, slot0H, '16g tetris leaderboard statePubkey=slot0');
+
+  const lbTExplicit = await call(leaderboardGet, makeCtx(H.env, { path: '/api/leaderboard?game=tetris', token: null }));
+  eq(lbTExplicit.json?.game, 'tetris', '16g explicit ?game=tetris game=tetris');
+  deepEq(lbTExplicit.json?.entries, lbTDefault.json?.entries, '16g explicit tetris leaderboard matches default');
+  const lbUnknown = await call(leaderboardGet, makeCtx(H.env, { path: '/api/leaderboard?game=not_a_game', token: null }));
+  eq(lbUnknown.status, 400, '16g unknown ?game -> 400');
+  eq(lbUnknown.json?.ok, false, '16g unknown ?game ok=false');
+
+  // 16h. Wallet recovery merges both per-game rows, keeping the higher best_score per cart_id.
+  H.sqlite.prepare(
+    `INSERT INTO player_game_scores (token_hash, cart_id, best_score, best_lines, best_level, best_tx_sig, best_state_pubkey, updated_at)
+     VALUES (?, 'tetris', 100, 1, 1, 'sig-low-tetris', 'pk-low-tetris', 111)`
+  ).run(sha256Hex(tokenH2));
+  H.sqlite.prepare(
+    `INSERT INTO player_game_scores (token_hash, cart_id, best_score, best_lines, best_level, best_tx_sig, best_state_pubkey, updated_at)
+     VALUES (?, 'bit_hopper', 1200, 9, 4, 'sig-high-hopper', 'pk-high-hopper', 222)`
+  ).run(sha256Hex(tokenH2));
+  const nowRec = Math.floor(Date.now() / 1000);
+  const recMsg = new TextEncoder().encode(`gameboy.hrmt.cc recover ${walletH} ${nowRec}`);
+  const recSig = toBase64(new Uint8Array(await crypto.subtle.sign('Ed25519', senderX.privateKey, recMsg)));
+  const recoveredH = await call(registerWalletPost, makeCtx(H.env, {
+    method: 'POST', path: '/api/register-wallet', token: tokenH2, ip: IP_B,
+    body: { senderWallet: walletH, recoverSignatureBase64: recSig, recoverTimestamp: nowRec },
+  }));
+  eq(recoveredH.status, 200, '16h wallet recovery -> 200');
+  eq(recoveredH.json?.player?.senderWallet, walletH, '16h recovered player owns wallet');
+  eq(recoveredH.json?.player?.displayName, 'grok', '16h recovered player keeps displayName grok');
+  eq(recoveredH.json?.player?.bestScore, 4321, '16h recovered players.best_score=4321 (higher tetris)');
+  eq(recoveredH.json?.player?.bestTxSig, tetrisBestSig, '16h recovered players.best_tx_sig=tetris sig');
+  deepEq(recoveredH.json?.player?.gameBests?.tetris, { bestScore: 4321, bestLines: 5, bestLevel: 2, bestTxSig: tetrisBestSig }, '16h gameBests.tetris keeps higher 4321 over 100');
+  deepEq(recoveredH.json?.player?.gameBests?.bit_hopper, { bestScore: 1200, bestLines: 9, bestLevel: 4, bestTxSig: 'sig-high-hopper' }, '16h gameBests.bit_hopper keeps higher 1200 over 950');
+  eq(H.sqlite.prepare('SELECT COUNT(*) AS n FROM player_game_scores WHERE token_hash = ?').get(sha256Hex(tokenH)).n, 0, '16h old owner game score rows deleted');
+  eq(H.sqlite.prepare('SELECT COUNT(*) AS n FROM player_game_scores WHERE token_hash = ?').get(sha256Hex(tokenH2)).n, 2, '16h recovered owner has 2 game score rows');
+
+  const lbAfterMerge = await call(leaderboardGet, makeCtx(H.env, { path: '/api/leaderboard?game=bit_hopper', token: null }));
+  eq(lbAfterMerge.json?.entries?.length, 1, '16h bit_hopper leaderboard still 1 entry after merge');
+  eq(lbAfterMerge.json?.entries?.[0]?.score, 1200, '16h bit_hopper leaderboard shows merged higher score 1200');
+  eq(lbAfterMerge.json?.entries?.[0]?.displayName, 'grok', '16h bit_hopper leaderboard joins recovered player displayName');
+  eq(lbAfterMerge.json?.entries?.[0]?.senderWallet, walletH, '16h bit_hopper leaderboard joins recovered wallet');
+
+  // 16i. Legacy SQLite fixture (only 0001_arcade.sql applied) self-heals player_game_scores.
+  const LEG = freshEnv({ poolSize: 1, withGameScoresMigration: false });
+  const tokenLeg = 'l'.repeat(64);
+  const legSlot = slotPubkeyFor(0);
+  eq(LEG.sqlite.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'player_game_scores'").get(), undefined, '16i legacy fixture starts without player_game_scores');
+  const legStatus = await call(statusGet, makeCtx(LEG.env, { path: '/api/status', token: tokenLeg, ip: IP_A }));
+  eq(legStatus.status, 200, '16i status on legacy fixture -> 200');
+  eq(legStatus.json?.player?.gameBests?.bit_hopper?.bestScore, 0, '16i status lazily creates schema and returns gameBests');
+  const legLb = await call(leaderboardGet, makeCtx(LEG.env, { path: '/api/leaderboard?game=bit_hopper', token: null }));
+  eq(legLb.status, 200, '16i bit_hopper leaderboard on legacy fixture -> 200');
+  deepEq(legLb.json?.entries, [], '16i legacy fixture bit_hopper leaderboard empty');
+  LEG.mock.onStep = ({ state }) => writeHopperState(state, { phase: 0, score: 0, chips: 0, speed: 0 });
+  const legBoot = await call(bootPost, makeCtx(LEG.env, {
+    method: 'POST', path: '/api/boot', token: tokenLeg, ip: IP_A, body: { cartId: 'bit_hopper', displayName: 'legacy' },
+  }));
+  eq(legBoot.status, 200, '16i bit_hopper boot on legacy fixture -> 200');
+  // Simulate a cabinet whose table vanished mid-life: the step must recreate it and retry.
+  LEG.sqlite.exec('DROP TABLE player_game_scores');
+  LEG.mock.onStep = ({ state }) => writeHopperState(state, { phase: 1, score: 777, chips: 5, speed: 2 });
+  const legStep = await call(stepPost, makeCtx(LEG.env, {
+    method: 'POST', path: '/api/step', token: tokenLeg, ip: IP_A,
+    body: { slotPubkey: legSlot, frames: [{ joypadMask: 0, maxInsns: 25000, renderPpu: 1 }] },
+  }));
+  eq(legStep.status, 200, '16i bit_hopper step self-heals missing player_game_scores -> 200');
+  eq(legStep.json?.player?.gameBests?.bit_hopper?.bestScore, 777, '16i step records hopper best 777 after schema retry');
+  const legLb2 = await call(leaderboardGet, makeCtx(LEG.env, { path: '/api/leaderboard?game=bit_hopper', token: null }));
+  eq(legLb2.json?.entries?.[0]?.score, 777, '16i leaderboard shows 777 after schema retry');
+});
+
+// ===========================================================================
+// 17. Bit Hopper real-ROM boot/gameplay, prewarm skip, and Game Over re-warm
+// ===========================================================================
+await section('17. bit_hopper real ROM + prewarm skip + Game Over re-warm', async () => {
+  // 17a. Real 2 KB Bit Hopper ROM: 1-tx boot, title -> active play -> Game Over.
+  const REAL = freshEnv({ poolSize: 1, realGameBoy: true });
+  REAL.env.SOLANA_RPC_URL = 'https://mock-hopper-real.rpc.local';
+  const tokenReal = 'p'.repeat(64);
+  const rb = await call(bootPost, makeCtx(REAL.env, {
+    method: 'POST', path: '/api/boot', token: tokenReal, ip: IP_A, body: { cartId: 'bit_hopper', displayName: 'hopper' },
+  }));
+  eq(rb.status, 200, '17a real-ROM bit_hopper boot -> 200');
+  eq(rb.json?.cartId, 'bit_hopper', '17a boot cartId=bit_hopper');
+  eq(rb.json?.bootSignatures?.length, 1, '17a real-ROM bit_hopper boot uses 1 tx');
+  eq(REAL.mock.sentTxs.length, 1, '17a real-ROM bit_hopper boot sends 1 tx');
+  const rbParsed = parseStateAccount(fromBase64(rb.json?.stateBase64 || ''));
+  eq(rbParsed.frameCount, 2, '17a real-ROM boot lands at Frame 2');
+  eq(rbParsed.romPubkey, HOPPER_ROM_PUBKEY, '17a real-ROM boot pins hopperRomPubkey');
+  eq(rbParsed.raw[HOPPER_OFFSETS.MAGIC0], 0x42, '17a real ROM writes magic 0x42');
+  eq(rbParsed.raw[HOPPER_OFFSETS.MAGIC1], 0x48, '17a real ROM writes magic 0x48');
+  const rbMetrics = parseHopperMetrics(rbParsed.raw);
+  eq(rbMetrics.phase, 0, '17a real ROM boot on title (phase 0)');
+  eq(rbMetrics.inActiveGameplay, false, '17a real ROM boot not active gameplay');
+  eq(rbMetrics.level, 1, '17a real ROM boot level 1');
+
+  // Drive the real ROM with the trace joypad masks: A at frame 7 starts play; A at frame 88 clears a chip;
+  // Game Over hits at frame 129. Frames 1-2 were already executed by boot, so start at frame 3.
+  const joyForFrame = (frame) => (frame === 7 || frame === 88 ? 0x10 : 0x00);
+  const stepRealFrames = async (startFrame, count) => {
+    const frames = Array.from({ length: count }, (_, i) => ({
+      joypadMask: joyForFrame(startFrame + i),
+      maxInsns: 25000,
+      renderPpu: i === count - 1 ? 1 : 0,
+    }));
+    return call(stepPost, makeCtx(REAL.env, {
+      method: 'POST', path: '/api/step', token: tokenReal, ip: IP_A,
+      body: { slotPubkey: slotPubkeyFor(0), frames },
+    }));
+  };
+  let realSig = null;
+  const realOutcomes = [];
+  for (let start = 3; start < 115; start += 16) {
+    const res = await stepRealFrames(start, 16);
+    eq(res.status, 200, `17a real-ROM hopper step frames ${start}..${start + 15} -> 200`);
+    eq(res.json?.cartId, 'bit_hopper', `17a step frames ${start}..${start + 15} cartId=bit_hopper`);
+    realOutcomes.push(res);
+    realSig = res.json?.signature;
+  }
+  // Frame 18: active gameplay after the frame-7 A press.
+  deepEq(realOutcomes[0].json?.tetris, { score: 1, lines: 0, level: 1, gameOver: false, freeRunJustEnded: false, runBestScore: 1 }, '17a real ROM frame 18 active gameplay (score 1)');
+  eq(parseStateAccount(fromBase64(realOutcomes[0].json?.stateBase64 || '')).frameCount, 18, '17a real ROM frameCount=18');
+  // Frame 34: score 4.
+  deepEq(realOutcomes[1].json?.tetris, { score: 4, lines: 0, level: 1, gameOver: false, freeRunJustEnded: false, runBestScore: 4 }, '17a real ROM frame 34 score 4');
+  // Frame 82: score 12, still no chips before the frame-88 jump.
+  deepEq(realOutcomes[4].json?.tetris, { score: 12, lines: 0, level: 1, gameOver: false, freeRunJustEnded: false, runBestScore: 12 }, '17a real ROM frame 82 score 12 chips 0');
+  // Frame 114: chip collected -> score 42, chips 1.
+  deepEq(realOutcomes[6].json?.tetris, { score: 42, lines: 1, level: 1, gameOver: false, freeRunJustEnded: false, runBestScore: 42 }, '17a real ROM frame 114 score 42 chips 1');
+  const realChipSig = realOutcomes[6].json?.signature;
+  deepEq(realOutcomes[6].json?.player?.gameBests?.bit_hopper, { bestScore: 42, bestLines: 1, bestLevel: 1, bestTxSig: realChipSig }, '17a real ROM gameBests.bit_hopper=42/1/1');
+  eq(realOutcomes[6].json?.player?.bestScore, 0, '17a real ROM hopper run leaves players.best_score=0');
+  // Frame 130: Game Over -> slot released, leaderboard entry recorded.
+  const realOver = await stepRealFrames(115, 16);
+  eq(realOver.status, 200, '17a real-ROM hopper Game Over step -> 200');
+  deepEq(realOver.json?.tetris, { score: 45, lines: 1, level: 2, gameOver: true, freeRunJustEnded: true, runBestScore: 45 }, '17a real ROM Game Over 45/1/2');
+  eq(realOver.json?.poolAvailable, 1, '17a real ROM Game Over releases slot0');
+  eq(realOver.json?.player?.activeSlotPubkey, null, '17a real ROM Game Over clears activeSlotPubkey');
+  eq(realOver.json?.player?.activeCartId, null, '17a real ROM Game Over clears activeCartId');
+  eq(realOver.json?.player?.bestScore, 0, '17a real ROM hopper Game Over leaves players.best_score=0');
+  deepEq(realOver.json?.player?.gameBests?.bit_hopper, { bestScore: 45, bestLines: 1, bestLevel: 2, bestTxSig: realOver.json?.signature }, '17a real ROM gameBests.bit_hopper updated to 45/1/2');
+  eq(dbSlot(REAL.sqlite, 0).leased_by, null, '17a real ROM db slot0 released');
+  const lbRealH = await call(leaderboardGet, makeCtx(REAL.env, { path: '/api/leaderboard?game=bit_hopper', token: null }));
+  eq(lbRealH.json?.entries?.length, 1, '17a real ROM bit_hopper leaderboard has 1 entry');
+  eq(lbRealH.json?.entries?.[0]?.score, 45, '17a real ROM bit_hopper leaderboard score=45');
+  eq(lbRealH.json?.entries?.[0]?.lines, 1, '17a real ROM bit_hopper leaderboard lines=1');
+  eq(lbRealH.json?.entries?.[0]?.level, 2, '17a real ROM bit_hopper leaderboard level=2');
+  eq(lbRealH.json?.entries?.[0]?.displayName, 'hopper', '17a real ROM bit_hopper leaderboard displayName=hopper');
+  deepEq(lbRealH.json?.entries?.[0]?.txSig, realOver.json?.signature, '17a real ROM bit_hopper leaderboard txSig=game over sig');
+  const lbRealT = await call(leaderboardGet, makeCtx(REAL.env, { path: '/api/leaderboard', token: null }));
+  deepEq(lbRealT.json?.entries, [], '17a real ROM tetris leaderboard stays empty');
+  check(typeof realSig === 'string' && realSig.length > 0, '17a real ROM steps returned signatures');
+
+  // 17b. A pre-warmed Tetris Frame-265 cabinet still boots Bit Hopper cold in 1 tx (skips prewarm check).
+  const PRE = freshEnv({ poolSize: 1, realGameBoy: true });
+  PRE.env.SOLANA_RPC_URL = 'https://mock-hopper-prewarm.rpc.local';
+  const preSlot = slotPubkeyFor(0);
+  const preH = await prewarmSlotToTitleScreen(PRE.env, { slotId: 0, statePubkey: preSlot });
+  eq(preH?.ok, true, '17b tetris prewarm -> ok=true');
+  const preFull = unpackStateBytes(PRE.mock.accounts.get(preSlot).data);
+  eq(Number(new DataView(preFull.buffer, preFull.byteOffset, preFull.byteLength).getBigUint64(OFF_FRAME_COUNT, true)), 265, '17b prewarm landed at Tetris Frame 265');
+  PRE.mock.onStep = () => {};
+  const sentBeforePreBoot = PRE.mock.sentTxs.length;
+  const preBoot = await call(bootPost, makeCtx(PRE.env, {
+    method: 'POST', path: '/api/boot', token: `${'w'.repeat(63)}h`, ip: IP_B, body: { cartId: 'bit_hopper', displayName: 'hopfast' },
+  }));
+  eq(preBoot.status, 200, '17b bit_hopper boot on prewarmed slot -> 200');
+  eq(preBoot.json?.cartId, 'bit_hopper', '17b response cartId=bit_hopper');
+  eq(preBoot.json?.prewarmed, undefined, '17b bit_hopper skips Tetris Frame-265 prewarm fast path');
+  eq(preBoot.json?.bootSignatures?.length, 1, '17b bit_hopper boot uses 1 tx');
+  eq(PRE.mock.sentTxs.length - sentBeforePreBoot, 1, '17b exactly 1 tx sent');
+  const preBootTx = PRE.mock.sentTxs[sentBeforePreBoot];
+  eq(preBootTx.instructions.length, 4, '17b bit_hopper boot tx = CU + Init + 2 StepFrame');
+  deepEq([...preBootTx.instructions[1].data], [0], '17b bit_hopper boot re-inits state (IX_INIT)');
+  deepEq(preBootTx.instructions[1].keys.map((k) => k.pubkey), [HOPPER_ROM_PUBKEY, preSlot, sponsorKp.pubkey], '17b bit_hopper re-init pins hopperRomPubkey');
+  const preParsed = parseStateAccount(fromBase64(preBoot.json?.stateBase64 || ''));
+  eq(preParsed.frameCount, 2, '17b bit_hopper boot lands at Frame 2 (not Frame 265+jitter)');
+  eq(preParsed.romPubkey, HOPPER_ROM_PUBKEY, '17b state pins hopperRomPubkey');
+  eq(parseHopperMetrics(preParsed.raw).phase, 0, '17b bit_hopper boot state is title screen');
+
+  // 17c. Bit Hopper Game Over still schedules background pre-warm to Tetris Frame 265.
+  const HG = freshEnv({ poolSize: 1 });
+  delete HG.env.DISABLE_PREWARM;
+  HG.env.SOLANA_RPC_URL = 'https://mock-hopper-gameover.rpc.local';
+  const tokenHG = `${'z'.repeat(63)}h`;
+  const hgSlot = slotPubkeyFor(0);
+  HG.mock.onStep = ({ state }) => writeHopperState(state, { phase: 0, score: 0, chips: 0, speed: 0 });
+  const hgBoot = await call(bootPost, makeCtx(HG.env, {
+    method: 'POST', path: '/api/boot', token: tokenHG, ip: IP_A, body: { cartId: 'bit_hopper', displayName: 'hopgo' },
+  }));
+  eq(hgBoot.status, 200, '17c bit_hopper boot -> 200');
+  eq(hgBoot.json?.slotPubkey, hgSlot, '17c bit_hopper boot claims slot0');
+  HG.mock.onStep = ({ state }) => writeHopperState(state, { phase: 1, score: 300, chips: 4, speed: 2 });
+  const hgPlay = await call(stepPost, makeCtx(HG.env, {
+    method: 'POST', path: '/api/step', token: tokenHG, ip: IP_A,
+    body: { slotPubkey: hgSlot, frames: [{ joypadMask: 0, maxInsns: 25000, renderPpu: 1 }] },
+  }));
+  eq(hgPlay.status, 200, '17c bit_hopper active step -> 200');
+  eq(hgPlay.json?.cartId, 'bit_hopper', '17c active step cartId=bit_hopper');
+  eq(dbSlot(HG.sqlite, 0).in_game_seen, 1, '17c active hopper step sets in_game_seen=1');
+  HG.mock.onStep = ({ state }) => writeHopperState(state, { phase: 2, score: 300, chips: 4, speed: 2 });
+  const hgPending = [];
+  const hgOver = await call(stepPost, makeCtx(HG.env, {
+    method: 'POST', path: '/api/step', token: tokenHG, ip: IP_A,
+    body: { slotPubkey: hgSlot, frames: [{ joypadMask: 0, maxInsns: 25000, renderPpu: 1 }] },
+    waitUntil: (p) => hgPending.push(p),
+  }));
+  eq(hgOver.status, 200, '17c bit_hopper Game Over -> 200');
+  eq(hgOver.json?.cartId, 'bit_hopper', '17c Game Over cartId=bit_hopper');
+  eq(hgOver.json?.tetris?.gameOver, true, '17c Game Over recognized');
+  eq(hgPending.length, 1, '17c bit_hopper Game Over schedules 1 prewarm via waitUntil');
+  HG.mock.onStep = () => {};
+  await Promise.all(hgPending);
+  eq(dbSlot(HG.sqlite, 0).leased_by, null, '17c background prewarm cleans up sentinel');
+  const hgFull = unpackStateBytes(HG.mock.accounts.get(hgSlot).data);
+  eq(Number(new DataView(hgFull.buffer, hgFull.byteOffset, hgFull.byteLength).getBigUint64(OFF_FRAME_COUNT, true)), 265, '17c freed cabinet re-warms to Tetris Frame 265');
 });
 
 // ---------------------------------------------------------------------------

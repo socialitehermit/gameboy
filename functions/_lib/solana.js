@@ -9,6 +9,7 @@
 export const DEFAULT_PROGRAM_ID = 'GameBoyCabB2d46jYHJtLF9njCQjzHFNd2KDZzEXBTwv';
 export const DEFAULT_SIGNER_ROM_PUBKEY = '7Z2z8t2yrFxNrEB9kvrf1EJJRFT2LxpvDiMghsw7mmro';
 export const DEFAULT_TETRIS_ROM_PUBKEY = '5kXQHvdejMopY7P84RjdgZo8VdDCNPxZmCN8EWRqa1bu';
+export const DEFAULT_HOPPER_ROM_PUBKEY = '4tY8WZZ7uLVqmhoaddxEWnPevg6LmeNytHaA1kvqqDWa';
 export const DEFAULT_RPC_URL = 'https://solana-rpc.publicnode.com';
 
 /** 0.000005 SOL = 1 transaction credit; 0.01 SOL = 2,000 credits (never expires). */
@@ -57,6 +58,16 @@ export const TETRIS_OFFSETS = Object.freeze({
   FFE1: OFF_HRAM + 0x61, // 16,769: 0x00 only during active gameplay; non-zero after game over
 });
 
+// Verified GrokBoy "Bit Hopper" RAM offsets inside StateAcct (WRAM 8,320..).
+export const HOPPER_OFFSETS = Object.freeze({
+  MAGIC0: OFF_WRAM + 0, // 8,320: 0x42 ('B')
+  MAGIC1: OFF_WRAM + 1, // 8,321: 0x48 ('H')
+  PHASE: OFF_WRAM + 2, // 8,322: 0 = title, 1 = active gameplay, 2 = Game Over
+  SCORE: OFF_WRAM + 4, // 8,324: uint32 LE (clamped to 999,999)
+  CHIPS: OFF_WRAM + 8, // 8,328: uint16 LE
+  SPEED: OFF_WRAM + 10, // 8,330: speed level byte (min 1)
+});
+
 export const IX_INIT = 0x00;
 export const IX_STEP_FRAME = 0x02;
 
@@ -75,6 +86,7 @@ export function resolveConfig(env = {}) {
     programId: env.PROGRAM_ID || DEFAULT_PROGRAM_ID,
     signerRomPubkey: env.SIGNER_ROM_PUBKEY || DEFAULT_SIGNER_ROM_PUBKEY,
     tetrisRomPubkey: env.TETRIS_ROM_PUBKEY || DEFAULT_TETRIS_ROM_PUBKEY,
+    hopperRomPubkey: env.HOPPER_ROM_PUBKEY || DEFAULT_HOPPER_ROM_PUBKEY,
     rpcUrl: env.SOLANA_RPC_URL || DEFAULT_RPC_URL,
     jitoBundleUrls: String(env.JITO_BUNDLE_URL || '')
       .split(',')
@@ -908,6 +920,50 @@ export function parseTetrisMetrics(input) {
     level,
     hramC0,
     ffe1,
+    inActiveGameplay,
+    isGameOverScreen,
+  };
+}
+
+/**
+ * Decode the verified "Bit Hopper" RAM fields from a 22,560 B StateAcct.
+ * - Magic bytes WRAM+0..1 must be 0x42 0x48 ('BH'); otherwise returns a non-gameplay sentinel
+ *   (score null, phase 0, not active, not game over).
+ * - score: uint32 LE at WRAM+4, clamped to 999,999
+ * - chips (also reported as `lines`): uint16 LE at WRAM+8
+ * - level: speed byte at WRAM+10, minimum 1
+ * - phase: WRAM+2: 0 title, 1 active gameplay, 2 Game Over
+ */
+export function parseHopperMetrics(input) {
+  const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+  if (!bytes || bytes.length < STATE_SIZE) {
+    throw new Error(`Invalid StateAcct length: ${bytes ? bytes.length : 0} (expected ${STATE_SIZE})`);
+  }
+  if (bytes[OFF_WRAM] !== 0x42 || bytes[OFF_WRAM + 1] !== 0x48) {
+    return {
+      score: null,
+      lines: 0,
+      chips: 0,
+      level: 1,
+      phase: 0,
+      inActiveGameplay: false,
+      isGameOverScreen: false,
+    };
+  }
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const phase = bytes[OFF_WRAM + 2];
+  const rawScore = dv.getUint32(OFF_WRAM + 4, true);
+  const score = rawScore <= 999999 ? rawScore : 999999;
+  const chips = dv.getUint16(OFF_WRAM + 8, true);
+  const level = Math.max(1, bytes[OFF_WRAM + 10] || 1);
+  const inActiveGameplay = phase === 0x01;
+  const isGameOverScreen = phase === 0x02;
+  return {
+    score,
+    lines: chips,
+    chips,
+    level,
+    phase,
     inActiveGameplay,
     isGameOverScreen,
   };

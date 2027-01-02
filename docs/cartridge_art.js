@@ -15,7 +15,7 @@ const STICKER = { x: 580, y: 90, w: 376, h: 308 };
 const STICKER_INNER_W = 363;
 const STICKER_INNER_H = 301;
 
-export const CARTRIDGE_IDS = ['v2_pq', 'legacy_multi_danger', 'v0_alt', 'v1', 'tetris'];
+export const CARTRIDGE_IDS = ['v2_pq', 'legacy_multi_danger', 'v0_alt', 'v1', 'tetris', 'bit_hopper'];
 
 const FONT_SANS = '"Inter", "Helvetica Neue", Arial, sans-serif';
 
@@ -260,6 +260,180 @@ const SPECS = {
       blk(30, 96, light); blk(46, 96, light); blk(62, 96, light); blk(30, 112, light);
       blk(282, 88, mid); blk(298, 88, mid); blk(298, 104, mid); blk(314, 104, mid);
       txt(g, 'GAME BOY · 1989', STICKER_INNER_W / 2, 274, `700 15px ${FONT_SANS}`, mid, 'center');
+    },
+  },
+
+  bit_hopper: {
+    shell: '#2d3822',
+    bg: '#0c1409',
+    paint(g) {
+      const light = '#c8e83c';
+      const mid = '#8bac0f';
+      const dark = '#306230';
+      const deep = '#0f380f';
+      const lime = '#c0ff01';
+      const gold = '#ffd23f';
+
+      // Subtle retro scanlines across the dark forest-olive label.
+      g.fillStyle = 'rgba(192,255,1,0.045)';
+      for (let y = 0; y < STICKER_INNER_H; y += 6) g.fillRect(0, y, STICKER_INNER_W, 2);
+
+      // Top badge: GROKBOY in bright lime.
+      g.fillStyle = '#16220f';
+      rr(g, 16, 10, 106, 24, 6);
+      g.fill();
+      g.strokeStyle = lime;
+      g.lineWidth = 2;
+      rr(g, 16, 10, 106, 24, 6);
+      g.stroke();
+      txt(g, 'GROKBOY', 69, 27, `700 14px ${FONT_SANS}`, lime, 'center');
+
+      // Bold title.
+      txt(g, 'BIT HOPPER', 14, 82, `700 44px ${FONT_SANS}`, '#f2f9dc');
+
+      // Mini 4-tone green LCD frame.
+      const sx = 16;
+      const sy = 96;
+      const sw = 331;
+      const sh = 158;
+      g.fillStyle = deep;
+      rr(g, sx, sy, sw, sh, 12);
+      g.fill();
+      g.strokeStyle = mid;
+      g.lineWidth = 3;
+      rr(g, sx, sy, sw, sh, 12);
+      g.stroke();
+
+      const ix = sx + 8;
+      const iy = sy + 8;
+      const iw = sw - 16;
+      const ih = sh - 16;
+      const horizon = iy + ih - 34;
+
+      g.save();
+      rr(g, ix, iy, iw, ih, 6);
+      g.clip();
+      g.fillStyle = light;
+      g.fillRect(ix, iy, iw, ih);
+
+      // City skyline: far towers (mid green) behind near towers (dark) with lit windows.
+      g.fillStyle = mid;
+      const farTowers = [
+        [4, 44, 24], [34, 66, 18], [58, 38, 22], [86, 72, 20], [112, 50, 26],
+        [160, 68, 18], [184, 42, 24], [214, 76, 20], [240, 54, 22], [268, 62, 26], [296, 40, 18],
+      ];
+      for (const [tx, th, tw] of farTowers) g.fillRect(ix + tx, horizon - th, tw, th);
+
+      const nearTowers = [[0, 30, 20], [46, 24, 26], [100, 34, 18], [140, 22, 26], [196, 30, 22], [248, 26, 24], [284, 34, 30]];
+      for (const [tx, th, tw] of nearTowers) {
+        g.fillStyle = dark;
+        g.fillRect(ix + tx, horizon - th, tw, th);
+        g.fillStyle = light;
+        for (let wy = horizon - th + 5; wy < horizon - 4; wy += 7) {
+          for (let wx = ix + tx + 4; wx < ix + tx + tw - 3; wx += 6) g.fillRect(wx, wy, 2, 3);
+        }
+      }
+
+      // Road strip with lane dashes.
+      g.fillStyle = dark;
+      g.fillRect(ix, horizon, iw, ih - (horizon - iy));
+      g.fillStyle = deep;
+      g.fillRect(ix, horizon, iw, 3);
+      for (let dx = ix - 12; dx < ix + iw; dx += 38) g.fillRect(dx, horizon + 18, 18, 4);
+
+      // Two dark pillars to hop over.
+      const pillar = (px, ph) => {
+        g.fillStyle = deep;
+        g.fillRect(px, horizon - ph, 22, ph);
+        g.fillStyle = dark;
+        g.fillRect(px + 4, horizon - ph + 5, 4, ph - 5);
+        g.fillStyle = light;
+        g.fillRect(px + 2, horizon - ph, 18, 3);
+      };
+      pillar(ix + 88, 62);
+      pillar(ix + 148, 80);
+
+      // GrokBoy pixel-art robot mid-jump (14x16 at 3px = 42x48).
+      const ROBOT = [
+        '.....1....1.....',
+        '......1..1......',
+        '....11111111....',
+        '...1111111111...',
+        '..111111111111..',
+        '..110011001111..',
+        '..110011001111..',
+        '..111111111111..',
+        '...1111111111...',
+        '..111111111111..',
+        '.1111.1111.1111.',
+        '.111..1111..111.',
+        '.....111111.....',
+        '....11....11....',
+      ];
+      const rs = 3;
+      const rx = ix + 182;
+      const ry = iy + 10;
+      drawPixels(g, ROBOT, rx, ry, rs, deep);
+      g.fillStyle = light;
+      for (let r = 0; r < ROBOT.length; r++) {
+        for (let c = 0; c < ROBOT[r].length; c++) {
+          if (ROBOT[r][c] === '0') g.fillRect(rx + c * rs, ry + r * rs, rs, rs);
+        }
+      }
+      // Motion streak behind the robot.
+      g.fillStyle = dark;
+      g.fillRect(rx - 16, ry + 26, 12, 3);
+      g.fillRect(rx - 22, ry + 34, 10, 3);
+
+      // Spinning gold/lime chip.
+      const cx = ix + 282;
+      const cy = iy + 44;
+      g.strokeStyle = gold;
+      g.lineWidth = 2.5;
+      g.lineCap = 'round';
+      for (let a = 0; a < 8; a++) {
+        const ang = (a / 8) * Math.PI * 2 + 0.2;
+        const r0 = 21;
+        const r1 = a % 2 ? 27 : 30;
+        g.beginPath();
+        g.moveTo(cx + Math.cos(ang) * r0, cy + Math.sin(ang) * r0);
+        g.lineTo(cx + Math.cos(ang) * r1, cy + Math.sin(ang) * r1);
+        g.stroke();
+      }
+      g.fillStyle = gold;
+      g.beginPath();
+      g.ellipse(cx, cy, 19, 15, 0, 0, Math.PI * 2);
+      g.fill();
+      g.fillStyle = lime;
+      g.beginPath();
+      g.ellipse(cx, cy, 12, 13, 0, 0, Math.PI * 2);
+      g.fill();
+      g.fillStyle = deep;
+      g.beginPath();
+      g.ellipse(cx, cy, 4, 9, 0, 0, Math.PI * 2);
+      g.fill();
+      g.fillStyle = light;
+      g.beginPath();
+      g.ellipse(cx - 6, cy - 5, 3, 5, -0.5, 0, Math.PI * 2);
+      g.fill();
+      g.strokeStyle = deep;
+      g.lineWidth = 2;
+      g.beginPath();
+      g.arc(cx, cy, 23, -0.5, 0.5);
+      g.stroke();
+      g.beginPath();
+      g.arc(cx, cy, 23, Math.PI - 0.5, Math.PI + 0.5);
+      g.stroke();
+
+      // Gentle LCD pixel grid.
+      g.fillStyle = 'rgba(15,56,15,0.09)';
+      for (let ly = iy; ly < iy + ih; ly += 4) g.fillRect(ix, ly, iw, 1);
+      g.restore();
+
+      // Bottom divider + caption.
+      g.fillStyle = 'rgba(192,255,1,0.35)';
+      g.fillRect(16, 266, 331, 2);
+      txt(g, '2 KB ON-CHAIN · SOLANA', STICKER_INNER_W / 2, 288, `700 15px ${FONT_SANS}`, lime, 'center');
     },
   },
 };
