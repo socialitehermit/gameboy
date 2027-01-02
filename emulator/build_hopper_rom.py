@@ -308,9 +308,9 @@ def build_hopper_rom() -> tuple[bytes, dict]:
     g.inc_rr("DE"); g.inc_rr("DE")     # advance 2 bytes (lo=0, hi=bitmap)
     g.dec_r("C"); g.jr_cc("NZ", "font_row_loop")
     g.dec_r("B"); g.jr_cc("NZ", "font_tile_loop")
-    # --- Copy 10 raw 2bpp tiles (160 bytes) -> VRAM 0x81B0..0x824F (DE already 0x81B0) ---
+    # --- Copy 9 raw 2bpp tiles (144 bytes) -> VRAM 0x81B0..0x823F (DE already 0x81B0) ---
     g.ld_rr_d16("HL", "tile_data")
-    g.ld_rr_d16("BC", 10 * 16)
+    g.ld_rr_d16("BC", 9 * 16)
     g.call("copy_bc")
 
     # --- BG skyline rows 10..14 (32 cols each), alternating far / mid building tiles ---
@@ -926,7 +926,7 @@ def build_hopper_rom() -> tuple[bytes, dict]:
         g.emit_bytes(font_bytes_1bpp(FONT_GLYPHS[ch]))
     for ch in LETTERS:
         g.emit_bytes(font_bytes_1bpp(FONT_GLYPHS[ch]))
-    # 12 raw 2bpp tiles -> VRAM 0x81B0..0x826F (tiles 27..38)
+    #9 raw 2bpp tiles -> VRAM 0x81B0..0x823F (tiles 27..35)
     g.label("tile_data")
     g.emit_bytes(tile_bytes(GROUND_ROWS))       # T_GROUND
     g.emit_bytes(tile_bytes(SKY_FAR_ROWS))      # T_SKY_FAR
@@ -1066,6 +1066,12 @@ def verify(rom: bytes, emit_trace: bool = True) -> dict:
     ref = RefGameBoy(rom, rom_pubkey=PK_ROM)
     assert ref.init() == 0
     ref.state[:] = bytearray(raw_c)
+    _orig_read8 = ref.read8
+    def _checked_read8(addr, *args):
+        a16 = addr & 0xFFFF
+        assert not (ROM_TARGET_BYTES <= a16 < 0x8000), f"OOB ROM read at 0x{a16:04X} >= 0x{ROM_TARGET_BYTES:04X} (Agave direct-mapping boundary)"
+        return _orig_read8(addr, *args)
+    ref.read8 = _checked_read8
     st = st_c
     digests: list[str] = []
     teles: list[dict] = []
