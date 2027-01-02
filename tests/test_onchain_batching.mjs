@@ -197,7 +197,7 @@ try {
   assert(start !== -1 && end > start, 'arcade pure helper markers present in docs/app.js');
   const block = appSource.slice(appSource.indexOf('\n', start) + 1, end);
   const helpers = new Function(
-    `${block}\nreturn { ARCADE_STORAGE_TOKEN_KEY, ARCADE_SPONSOR_PUBKEY, ARCADE_NAME_STORAGE_KEY, ARCADE_NAME_MAX, ARCADE_NAME_REQUIRED_MSG, ARCADE_COMPETE_NAME, arcadeTokenFromStorage, arcadeApiHeaders, arcadeCleanName, arcadeNameValid, arcadeGamesFromCredits, arcadeAllowanceLabel, arcadeCabinetLabel, arcadeBestLabel, arcadeTopupSummary, arcadeViewFromLocation, arcadeRecoverMessage, arcadeTopupLamports, arcadeNeedsTopup, buildArcadeFrameBatch };`,
+    `${block}\nreturn { ARCADE_STORAGE_TOKEN_KEY, ARCADE_SPONSOR_PUBKEY, ARCADE_NAME_STORAGE_KEY, ARCADE_NAME_MAX, ARCADE_NAME_REQUIRED_MSG, ARCADE_COMPETE_NAME, MAX_TRANSIENT_STEP_RETRIES, arcadeTokenFromStorage, arcadeApiHeaders, arcadeCleanName, arcadeNameValid, arcadeGamesFromCredits, arcadeAllowanceLabel, arcadeCabinetLabel, arcadeBestLabel, arcadeTopupSummary, arcadeViewFromLocation, arcadeRecoverMessage, arcadeTopupLamports, arcadeNeedsTopup, isTransientArcadeStepStatus, arcadeStepRetryDelayMs, buildArcadeFrameBatch };`,
   )();
   assert(helpers.ARCADE_STORAGE_TOKEN_KEY === 'leangb_arcade_token_v1', 'arcade token storage key');
   assert(helpers.ARCADE_SPONSOR_PUBKEY === 'Competes2zprAMzXTGK5m8UG7pC9Cx5pGUJTfHgUNhcA', 'sponsor pubkey');
@@ -282,6 +282,26 @@ try {
   assert(helpers.arcadeNeedsTopup(402, { ok: false, code: 'NEED_TOPUP' }) === true, '402 NEED_TOPUP detected');
   assert(helpers.arcadeNeedsTopup(200, { ok: true }) === false, '200 not top-up');
 
+  // Transient RPC/network blip classification, bounded retry cap, and linear backoff.
+  assert(helpers.MAX_TRANSIENT_STEP_RETRIES === 3, 'transient step retry cap is 3');
+  for (const status of [0, 429, 500, 502, 503, 504]) {
+    assert(helpers.isTransientArcadeStepStatus(status) === true, `HTTP ${status} must be transient`);
+  }
+  for (const status of [200, 400, 401, 402, 409, 422]) {
+    assert(helpers.isTransientArcadeStepStatus(status) === false, `HTTP ${status} must be deterministic`);
+  }
+  assert(helpers.arcadeStepRetryDelayMs(1) === 350, 'retry delay attempt 1 = 350ms');
+  assert(helpers.arcadeStepRetryDelayMs(2) === 700, 'retry delay attempt 2 = 700ms');
+  assert(helpers.arcadeStepRetryDelayMs(3) === 1050, 'retry delay attempt 3 = 1050ms');
+  assert(helpers.arcadeStepRetryDelayMs(4) === 1050, 'retry delay caps at 1050ms');
+
+  // app.js wires bounded transient retries into the live game loop.
+  assert(appSource.includes("arcadeApi('step'") && appSource.includes('Network error during move.'), 'arcadeStep catches network errors');
+  assert(appSource.includes('isTransientArcadeStepStatus(res.status)'), 'game loop classifies transient step status');
+  assert(appSource.includes('transientFailures') && appSource.includes('transientFailures = 0;'), 'game loop tracks and resets transient failures');
+  assert(appSource.includes('tapGameMask |= sentTap'), 'transient retry restores queued tap');
+  assert(appSource.includes('if (usedAutoSkip) autoSkipCreditsPending = true;'), 'transient retry restores Frame-255 credits skip');
+
   // Frame batching: 1..14 frames, renderPpu only on the final frame.
   const batch = helpers.buildArcadeFrameBatch({ joypadMask: 0x15, framesPerTx: 14, maxInsns: 17000 });
   assert(batch.length === 14, `frame batch length ${batch.length}`);
@@ -315,7 +335,7 @@ try {
   assert(html.includes('id="startTetrisRunBtn"') && html.includes('id="leaveCabinetBtn"'), 'start and leave cabinet buttons present');
   assert(html.includes('id="leaderboardRows"') && html.includes('id="refreshLeaderboardBtn"'), 'integrated leaderboard present');
   assert(!html.includes('id="dockCabinetsBadge"') && !app.includes('dockCabinetsBadge'), 'dock cabinet badge removed');
-  assert(html.includes('style.css?v=32') && html.includes('app.js?v=55') && html.includes('viewer3d.js?v=22'), 'cache busters bumped');
+  assert(html.includes('style.css?v=32') && html.includes('app.js?v=56') && html.includes('viewer3d.js?v=22'), 'cache busters bumped');
   assert(html.includes('id="mobileGate"') && html.includes('Please open on desktop to try!'), 'desktop-only phone gate window present');
   assert(css.includes('--col-max-h') && css.includes('scrollbar-gutter: stable'), 'Tetris card bounded to controls bottom with scrollable tx feed');
   assert(app.includes("import('./viewer3d.js?v=22')"), 'viewer3d dynamic import cache buster bumped');

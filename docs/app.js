@@ -119,6 +119,16 @@ function arcadeNeedsTopup(status, data) {
   return status === 402 || data?.code === 'NEED_TOPUP';
 }
 
+const MAX_TRANSIENT_STEP_RETRIES = 3;
+
+function isTransientArcadeStepStatus(status) {
+  return status === 0 || status === 429 || status === 500 || status === 502 || status === 503 || status === 504;
+}
+
+function arcadeStepRetryDelayMs(attempt) {
+  return 350 * Math.max(1, Math.min(3, Number(attempt) || 1));
+}
+
 function buildArcadeFrameBatch({ joypadMask = 0, framesPerTx = 1, maxInsns = 17000 } = {}) {
   const count = Math.max(1, Math.floor(Number(framesPerTx) || 1));
   const frames = [];
@@ -1041,8 +1051,12 @@ async function arcadeApi(path, { method = 'GET', body = null } = {}) {
   return { status: res.status, ok: res.ok, data };
 }
 
-function arcadeStep(payload) {
-  return arcadeApi('step', { method: 'POST', body: payload });
+async function arcadeStep(payload) {
+  try {
+    return await arcadeApi('step', { method: 'POST', body: payload });
+  } catch (err) {
+    return { status: 0, ok: false, data: { error: err?.message || 'Network error during move.' } };
+  }
 }
 
 function isValidSolanaAddress(addr) {
@@ -1589,6 +1603,7 @@ async function runArcadeGameLoop(epoch) {
   let safeCeiling = maxFramesPerTx;
   let steadyAtCeiling = 0;
   arcadeLastFrameCount = Number(bootState?.frameCount || arcadeLastFrameCount || 0);
+  let transientFailures = 0;
   while (epoch === gameLoopEpoch && gameLoopActive && arcadeRunActive && arcadeSlotPubkey === slotPubkey) {
     const sentTap = tapGameMask;
     tapGameMask = 0;
@@ -1620,10 +1635,6 @@ async function runArcadeGameLoop(epoch) {
       updateTetrisUI();
       return;
     }
-    if (res.status === 504) {
-      tapGameMask |= sentTap;
-      continue;
-    }
     const errMsg = res.data?.error || '';
     const isCuOverflow = res.data?.code === 'CU_OVERFLOW'
       || errMsg.includes('ProgramFailedToComplete')
@@ -1637,9 +1648,21 @@ async function runArcadeGameLoop(epoch) {
       tapGameMask |= sentTap;
       continue;
     }
+    if (isTransientArcadeStepStatus(res.status)) {
+      if (transientFailures < MAX_TRANSIENT_STEP_RETRIES) {
+        transientFailures++;
+        tapGameMask |= sentTap;
+        if (usedAutoSkip) autoSkipCreditsPending = true;
+        await new Promise((r) => setTimeout(r, arcadeStepRetryDelayMs(transientFailures)));
+        if (epoch !== gameLoopEpoch || !gameLoopActive || !arcadeRunActive || arcadeSlotPubkey !== slotPubkey) return;
+        continue;
+      }
+      throw new Error(errMsg || `Mainnet step failed (HTTP ${res.status})`);
+    }
     if (!res.ok || res.data?.ok !== true) {
       throw new Error(errMsg || `Mainnet step failed (HTTP ${res.status})`);
     }
+    transientFailures = 0;
     const d = res.data;
     storeArcadeStatus({ player: d.player, poolAvailable: d.poolAvailable });
     const st = parseArcadeState(d.stateBase64);
