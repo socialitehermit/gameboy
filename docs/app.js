@@ -1600,7 +1600,7 @@ function handleGameHold(name, down) {
     // Start/Select are pulse-only so holding the key keeps re-tapping them.
     if (name !== 'start' && name !== 'select') heldGameMask |= bit;
     tapGameMask |= bit;
-    arcadeMenuIdleSettle = 10;
+    arcadeMenuIdleSettle = 16;
     if (name === 'start' && arcadeLastFrameCount < 256) {
       queuedTitleStart = true;
       titleLoadingShown = true;
@@ -1705,8 +1705,8 @@ async function attemptStartTetrisRun() {
     arcadePendingFrames = [];
     arcadeInFlightCount = 0;
     arcadeSnapshots = new Map([[arcadeLastFrameCount, arcadeLocalGb.state.slice(0, 16800)]]);
-    arcadeMenuIdleSettle = 6;
     autoSkipCreditsPending = arcadeLastFrameCount < 256;
+    arcadeMenuIdleSettle = autoSkipCreditsPending ? 16 : 0;
     if (tetrisTopupDetails) tetrisTopupDetails.open = false;
     resetTetrisTxFeed();
     const bootSigs = Array.isArray(d.bootSignatures)
@@ -1824,7 +1824,7 @@ function startArcadeLocalTicker(epoch) {
       const curFfe1 = arcadeLocalGb.state[16769];
       if (!arcadeInGameSeen && !autoSkipCreditsPending && arcadeLastFrameCount >= 256 && isArcadeStaticMenuFfe1(curFfe1)) {
         if ((heldGameMask | tapGameMask) !== 0) {
-          arcadeMenuIdleSettle = 10;
+          arcadeMenuIdleSettle = 16;
         } else if (arcadeMenuIdleSettle > 0) {
           arcadeMenuIdleSettle--;
         } else {
