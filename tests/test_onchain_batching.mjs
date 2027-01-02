@@ -335,6 +335,11 @@ try {
   assert(3 * 350_000 <= helpers.ARCADE_SUBTX_CU_BUDGET && 4 * 350_000 > helpers.ARCADE_SUBTX_CU_BUDGET, 'heavy frames max 3 per sub-tx');
   assert(14 * 89_000 <= helpers.ARCADE_SUBTX_CU_BUDGET && 15 * 89_000 > helpers.ARCADE_SUBTX_CU_BUDGET, 'copyright frames max 14 per sub-tx');
   assert(7 * 175_000 <= helpers.ARCADE_SUBTX_CU_BUDGET && 8 * 175_000 > helpers.ARCADE_SUBTX_CU_BUDGET, 'gameplay frames max 7 per sub-tx');
+  // Exact realInsns estimator prevents disguised VBlank-skipped transition frames (e.g. f=281 14,992 insns = 486k CU, f=310 13,441 insns = 423k CU) from overflowing 1.4M CU.
+  assert(helpers.estimateArcadeFrameCu({ realInsns: 359, ffe1: 0x25 }) === 88_616, 'realInsns copyright frame CU');
+  assert(helpers.estimateArcadeFrameCu({ realInsns: 14992, lastInsns: 16608, ffe1: 0x0e }) === 571_776, 'disguised heavy transition frame f=281 >= 486k CU');
+  assert(helpers.estimateArcadeFrameCu({ realInsns: 13441, lastInsns: 16608, ffe1: 0x00 }) === 528_348, 'disguised playfield-init frame f=310 >= 423k CU');
+  assert(helpers.estimateArcadeFrameCu({ realInsns: 1246, lastInsns: 16608, ffe1: 0x00 }) === 186_888, 'steady gameplay frame realInsns CU');
 
   // Multi-batch packer: 35 gameplay frames -> 5 sub-txs of 7, ordered masks, renderPpu on each last frame.
   const gameplayQueue = [];
@@ -546,7 +551,7 @@ try {
   assert(html.includes('id="startTetrisRunBtn"') && html.includes('id="leaveCabinetBtn"'), 'start and leave cabinet buttons present');
   assert(html.includes('id="leaderboardRows"') && html.includes('id="refreshLeaderboardBtn"'), 'integrated leaderboard present');
   assert(!html.includes('id="dockCabinetsBadge"') && !app.includes('dockCabinetsBadge'), 'dock cabinet badge removed');
-  assert(html.includes('style.css?v=32') && html.includes('app.js?v=59') && html.includes('viewer3d.js?v=22'), 'cache busters bumped');
+  assert(html.includes('style.css?v=32') && html.includes('app.js?v=60') && html.includes('viewer3d.js?v=22'), 'cache busters bumped');
   assert(html.includes('property="og:image" content="https://gameboy.hrmt.cc/og.png?v=2"') && html.includes('name="twitter:card" content="summary_large_image"'), 'OpenGraph and Twitter large image tags wired');
   assert(html.includes('content="100% on-chain GameBoy!"') && !html.includes('sign it on-chain'), 'human OpenGraph title and updated meta description');
   const ogBytes = readFileSync(resolve(here, '../docs/og.png'));

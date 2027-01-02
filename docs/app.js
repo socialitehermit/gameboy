@@ -3,9 +3,9 @@ import {
   BTN_RIGHT, BTN_LEFT, BTN_UP, BTN_DOWN, BTN_A, BTN_B, BTN_SELECT, BTN_START,
   parseStateAccount, renderFbToRgba,
   detectBrowserWallet, b58decode,
-} from './solana_gb.js?v=18';
+} from './solana_gb.js?v=19';
 import { loadWeb3 } from './web3_loader.js?v=3';
-import { GameBoy } from './gb.js?v=3';
+import { GameBoy } from './gb.js?v=4';
 
 const REPO = 'https://github.com/socialitehermit/gameboy/blob/main/';
 const MAX_FEED_ROWS = 60;
@@ -185,7 +185,12 @@ function decodeLocalTetrisMetrics(state22560) {
   return { score, lines, level, hramC0, ffe1, inActiveGameplay, isGameOverScreen };
 }
 
-function estimateArcadeFrameCu({ lastInsns = 17000, haltFf = 0, ffe1 = 0, maxInsns = 17000 } = {}) {
+function estimateArcadeFrameCu({ realInsns = null, lastInsns = 17000, haltFf = 0, ffe1 = 0, maxInsns = 17000 } = {}) {
+  if (realInsns !== null && Number.isFinite(Number(realInsns))) {
+    const r = Math.max(0, Number(realInsns));
+    if (ffe1 === 0x25) return Math.min(620_000, 80_000 + r * 24);
+    return 152_000 + r * 28;
+  }
   if (haltFf !== 1 && lastInsns >= maxInsns - 80) return 350_000;
   if (ffe1 === 0x25) return 89_000;
   return 175_000;
@@ -1858,6 +1863,7 @@ function startArcadeLocalTicker(epoch) {
         if (oldestKey !== undefined) arcadeSnapshots.delete(oldestKey);
       }
       const estCu = estimateArcadeFrameCu({
+        realInsns: arcadeLocalGb.lastRealInsns,
         lastInsns: st.lastInsns,
         haltFf: st.haltFf,
         ffe1: m.ffe1,

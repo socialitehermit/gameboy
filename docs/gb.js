@@ -370,6 +370,7 @@ export class GameBoy {
     let vbFired = 0;
     let haltFf = 0;
     let executed = 0;
+    let skipped = 0;
     let loopTgt = -1;
     let loopCnt = 0;
     s[OFF_LOOP_READ] = 0;
@@ -414,6 +415,7 @@ export class GameBoy {
         const skip = 16416 - executed;
         if (stepsLeft >= skip) {
           stepsLeft -= skip;
+          skipped += skip;
           executed = 16416;
         }
       }
@@ -756,6 +758,7 @@ export class GameBoy {
       }
     }
 
+    this.lastRealInsns = executed - skipped;
     if (haltFf === 0) this._lyNow(executed);
 
     if (renderPpu !== 0) this.renderPpu();

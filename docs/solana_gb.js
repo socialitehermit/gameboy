@@ -4,7 +4,7 @@
  * Simulate mode runs the same on-chain ROM bytes locally via gb.js.
  */
 
-import { COMPACT_STATE_SIZE, unpackStateBytes, renderPpuInPlace } from './gb.js?v=3';
+import { COMPACT_STATE_SIZE, unpackStateBytes, renderPpuInPlace } from './gb.js?v=4';
 
 export { COMPACT_STATE_SIZE };
 
